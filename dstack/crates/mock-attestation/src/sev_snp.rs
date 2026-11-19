@@ -129,13 +129,16 @@ impl SevSnpGenerator {
         measurement: [u8; 48],
     ) -> Result<SevSnpEvidence> {
         let mut encoded = Vec::new();
-        AttestationReport::default().write_bytes(&mut encoded)?;
-        encoded[0..4].copy_from_slice(&2u32.to_le_bytes());
-        encoded[52..56].copy_from_slice(&1u32.to_le_bytes());
-        encoded[0x50..0x90].copy_from_slice(&report_data);
-        encoded[0x90..0xc0].copy_from_slice(&measurement);
-        encoded[0xc0..0xe0].copy_from_slice(&host_data);
-        encoded[0x1a0..0x1e0].copy_from_slice(&CHIP_ID);
+        let mut report = AttestationReport {
+            version: 2,
+            sig_algo: 1,
+            ..Default::default()
+        };
+        *report.report_data = report_data;
+        *report.measurement = measurement;
+        *report.host_data = host_data;
+        *report.chip_id = CHIP_ID;
+        report.write_bytes(&mut encoded)?;
         self.sign(&mut encoded)?;
         Ok(SevSnpEvidence {
             report: encoded,
