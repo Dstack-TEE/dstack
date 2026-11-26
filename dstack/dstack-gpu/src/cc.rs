@@ -8,7 +8,7 @@
 //! decided by `dstack-util setup`.
 
 use anyhow::{bail, Context, Result};
-use dstack_types::GpuDeviceState;
+use dstack_types::{GpuDeviceState, GpuState};
 use nvml_wrapper::Nvml;
 
 fn init_nvml(expected_devices: u32) -> Result<Nvml> {
@@ -22,11 +22,17 @@ fn init_nvml(expected_devices: u32) -> Result<Nvml> {
     Ok(nvml)
 }
 
-/// Read the CC and DevTools state through NVML for every expected GPU.
+/// Read the PPCIe mode, and the CC and DevTools state of every expected GPU,
+/// through NVML.
 /// NVML exposes these settings as system values through Device methods;
 /// call them for every handle so every expected device must be enumerable.
-pub(crate) fn query(expected_devices: u32) -> Result<Vec<GpuDeviceState>> {
+pub(crate) fn query(expected_devices: u32) -> Result<GpuState> {
     let nvml = init_nvml(expected_devices)?;
+    let ppcie = nvml
+        .device_by_index(0)
+        .context("failed to get first NVML GPU")?
+        .is_multi_gpu_protected_pcie_enabled()
+        .context("failed to query Protected PCIe mode")?;
     let mut devices = Vec::with_capacity(expected_devices as usize);
     for index in 0..expected_devices {
         let device = nvml
@@ -43,7 +49,7 @@ pub(crate) fn query(expected_devices: u32) -> Result<Vec<GpuDeviceState>> {
             devtools,
         });
     }
-    Ok(devices)
+    Ok(GpuState { ppcie, devices })
 }
 
 pub(crate) fn set_ready(expected_devices: u32) -> Result<()> {

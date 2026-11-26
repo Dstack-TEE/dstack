@@ -453,8 +453,16 @@ impl GpuPolicy {
     }
 }
 
-/// Confidential-computing state of one GPU, as `dstack-gpu state` reports it to
+/// Host-reported GPU state, as `dstack-gpu state` reports it to
 /// `dstack-util setup`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GpuState {
+    /// Whether the system runs in multi-GPU Protected PCIe mode.
+    pub ppcie: bool,
+    pub devices: Vec<GpuDeviceState>,
+}
+
+/// Confidential-computing state of one GPU.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct GpuDeviceState {
     pub cc_enabled: bool,
