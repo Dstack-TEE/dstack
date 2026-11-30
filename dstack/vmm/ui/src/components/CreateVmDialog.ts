@@ -223,6 +223,7 @@ const CreateVmDialogComponent = {
                 <option value="kms">KMS</option>
                 <option value="local">Local (SGX)</option>
                 <option value="sev-snp">SEV-SNP hardware</option>
+                <option value="tdx-seal">TDX hardware</option>
                 <option value="tpm">TPM</option>
               </select>
             </div>

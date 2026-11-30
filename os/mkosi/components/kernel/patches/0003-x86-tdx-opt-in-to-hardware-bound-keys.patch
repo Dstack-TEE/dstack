@@ -1,0 +1,64 @@
+From: Kevin Wang <wy721@qq.com>
+Date: Sun, 29 Nov 2026 19:46:48 -0800
+Subject: [PATCH 2/2] x86/tdx: Opt in to hardware-bound keys for TDG.MR.KEY.GET
+
+TDG.MR.KEY.GET fails with TDX_MR_KEY_GET_NOT_SUPPORTED unless the VMM
+set TD_PARAMS.CONFIG_FLAGS.SEALING at TDH.MNG.INIT or the guest set
+TDCS.TD_CTLS.ENABLE_HW_KEYS. KVM and QEMU do not set the former, so
+key derivation never works under them.
+
+TD_CTLS is guest-writable. On that status, set ENABLE_HW_KEYS and
+retry once. A VMM that enabled sealing is unaffected, and TD_CTLS is
+left untouched until the first key request.
+
+Signed-off-by: Kevin Wang <wy721@qq.com>
+---
+ arch/x86/coco/tdx/tdx.c           | 13 ++++++++++++-
+ arch/x86/include/asm/shared/tdx.h |  2 ++
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/arch/x86/coco/tdx/tdx.c b/arch/x86/coco/tdx/tdx.c
+index e03524c..351e4b2 100644
+--- a/arch/x86/coco/tdx/tdx.c
++++ b/arch/x86/coco/tdx/tdx.c
+@@ -37,6 +37,7 @@
+ #define TDCALL_RETURN_CODE(a)	((a) >> 32)
+ #define TDCALL_INVALID_OPERAND	0xc0000100
+ #define TDCALL_OPERAND_BUSY	0x80000200
++#define TDCALL_MR_KEY_GET_NOT_SUPPORTED	0xc0001004
+ 
+ #define TDREPORT_SUBTYPE_0	0
+ 
+@@ -191,8 +192,18 @@ u64 tdx_mcall_key_get(u8 *indata, u8 *outdata)
+ 		.rcx = virt_to_phys(indata),
+ 		.rdx = virt_to_phys(outdata),
+ 	};
++	u64 ret = __tdcall(TDG_MR_KEY_GET, &args);
+ 
+-	return __tdcall(TDG_MR_KEY_GET, &args);
++	/*
++	 * The VMM did not enable sealing through TD_PARAMS.CONFIG_FLAGS.SEALING.
++	 * The keys are bound to the platform either way, so opt in from the
++	 * guest side and retry.
++	 */
++	if (TDCALL_RETURN_CODE(ret) == TDCALL_MR_KEY_GET_NOT_SUPPORTED &&
++	    !tdg_vm_wr(TDCS_TD_CTLS, TD_CTLS_ENABLE_HW_KEYS, TD_CTLS_ENABLE_HW_KEYS))
++		ret = __tdcall(TDG_MR_KEY_GET, &args);
++
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(tdx_mcall_key_get);
+ 
+diff --git a/arch/x86/include/asm/shared/tdx.h b/arch/x86/include/asm/shared/tdx.h
+index 42130e5..75e3a30 100644
+--- a/arch/x86/include/asm/shared/tdx.h
++++ b/arch/x86/include/asm/shared/tdx.h
+@@ -65,6 +65,8 @@
+ #define TD_CTLS_VIRT_CPUID2		BIT_ULL(TD_CTLS_VIRT_CPUID2_BIT)
+ #define TD_CTLS_REDUCE_VE_BIT		3
+ #define TD_CTLS_REDUCE_VE		BIT_ULL(TD_CTLS_REDUCE_VE_BIT)
++#define TD_CTLS_ENABLE_HW_KEYS_BIT	4
++#define TD_CTLS_ENABLE_HW_KEYS		BIT_ULL(TD_CTLS_ENABLE_HW_KEYS_BIT)
+ #define TD_CTLS_LOCK_BIT		63
+ #define TD_CTLS_LOCK			BIT_ULL(TD_CTLS_LOCK_BIT)
+ 

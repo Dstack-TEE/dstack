@@ -16,6 +16,8 @@ mod dummy;
 
 pub use cc_eventlog as eventlog;
 
+pub mod sealing;
+
 pub type Result<T> = std::result::Result<T, TdxAttestError>;
 
 pub type TdxReportData = [u8; 64];

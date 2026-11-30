@@ -33,6 +33,7 @@ fn key_provider_kind_byte(key_provider: KeyProviderKind) -> u8 {
         KeyProviderKind::Kms => 2,
         KeyProviderKind::Tpm => 3,
         KeyProviderKind::SevSnp => 4,
+        KeyProviderKind::TdxSeal => 5,
     }
 }
 
@@ -211,6 +212,7 @@ mod tests {
             KeyProviderKind::Kms,
             KeyProviderKind::Tpm,
             KeyProviderKind::SevSnp,
+            KeyProviderKind::TdxSeal,
         ];
         for (code, provider) in providers.into_iter().enumerate() {
             assert_eq!(key_provider_kind_byte(provider), code as u8);

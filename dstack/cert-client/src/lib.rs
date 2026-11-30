@@ -226,6 +226,7 @@ impl CertRequestClient {
             KeyProvider::None { key }
             | KeyProvider::Local { key, .. }
             | KeyProvider::SevSnp { key }
+            | KeyProvider::TdxSeal { key }
             | KeyProvider::Tpm { key, .. } => {
                 let ca = CaCert::new(keys.ca_cert.clone(), key.clone())
                     .context("Failed to create CA")?;
