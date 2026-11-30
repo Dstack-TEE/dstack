@@ -22,15 +22,15 @@ struct LocalMrConfigValues<'a> {
     key_provider_id: &'a [u8],
 }
 
+// TDREPORT_STRUCT.TDINFO (offset 512): ATTRIBUTES, XFAM, MRTD, then MRCONFIGID.
+const TDREPORT_MR_CONFIG_ID: usize = 512 + 8 + 8 + 48;
+
+/// Reads the local TDREPORT, so booting does not depend on the host QGS.
 fn read_mr_config_id() -> Result<[u8; 48]> {
-    let quote = tdx_attest::get_quote(&[0u8; 64]).context("Failed to get quote")?;
-    let quote = dcap_qvl::quote::Quote::parse(&quote).context("Failed to parse quote")?;
-    let configid = quote
-        .report
-        .as_td10()
-        .context("Failed to get TD10 report")?
-        .mr_config_id;
-    Ok(configid)
+    let report = tdx_attest::get_report(&[0u8; 64]).context("Failed to get TDREPORT")?;
+    report.0[TDREPORT_MR_CONFIG_ID..TDREPORT_MR_CONFIG_ID + 48]
+        .try_into()
+        .context("Failed to read mr_config_id")
 }
 
 fn read_mr_config_document() -> Result<String> {
