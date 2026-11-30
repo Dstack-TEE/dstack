@@ -19,11 +19,12 @@ import (
 type KeyProviderKind string
 
 const (
-	KeyProviderNone   KeyProviderKind = "none"
-	KeyProviderKMS    KeyProviderKind = "kms"
-	KeyProviderLocal  KeyProviderKind = "local"
-	KeyProviderTPM    KeyProviderKind = "tpm"
-	KeyProviderSevSnp KeyProviderKind = "sev-snp"
+	KeyProviderNone    KeyProviderKind = "none"
+	KeyProviderKMS     KeyProviderKind = "kms"
+	KeyProviderLocal   KeyProviderKind = "local"
+	KeyProviderTPM     KeyProviderKind = "tpm"
+	KeyProviderSevSnp  KeyProviderKind = "sev-snp"
+	KeyProviderTdxSeal KeyProviderKind = "tdx-seal"
 )
 
 // DockerConfig represents Docker configuration

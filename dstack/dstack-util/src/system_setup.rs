@@ -99,6 +99,7 @@ mod config_id_verifier;
 mod luks;
 mod sealed_env;
 mod snp;
+mod tdx_seal;
 
 #[cfg(test)]
 use sealed_env::seal_env;
@@ -2739,6 +2740,7 @@ impl<'a> Stage0<'a> {
                 (Zeroizing::new(provision.sk), Some(provision.mr.to_vec()))
             }
             KeyProviderKind::SevSnp => (self.get_snp_seed(app_info).await?, None),
+            KeyProviderKind::TdxSeal => (self.get_tdx_seal_seed(app_info).await?, None),
             KeyProviderKind::Tpm => (self.get_tpm_seed()?, None),
             KeyProviderKind::None => {
                 info!("no key provider is enabled, generating temporary app keys");

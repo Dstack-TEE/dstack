@@ -2059,9 +2059,9 @@ def main():
     )
     compose_parser.add_argument(
         "--key-provider",
-        choices=["none", "kms", "local", "tpm", "sev-snp"],
+        choices=["none", "kms", "local", "tpm", "sev-snp", "tdx-seal"],
         default=None,
-        help="Override key provider type (none, kms, local, or tpm)",
+        help="Override key provider type",
     )
     compose_parser.add_argument(
         "--key-provider-id",

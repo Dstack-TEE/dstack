@@ -359,12 +359,21 @@ pub fn create_manifest_from_vm_config(
         bail!("tee simulator credentials are not configured on this VMM");
     }
     let key_provider = key_provider_from_compose(&request.compose_file)?;
-    if key_provider == dstack_types::KeyProviderKind::SevSnp
-        && (cvm_config.resolved_platform() != crate::config::CvmPlatform::AmdSevSnp
-            || simulated_tee.is_some()
-            || request.no_tee)
-    {
-        bail!("the SEV-SNP key provider requires a real AMD SEV-SNP platform");
+    let hardware_sealing = match key_provider {
+        dstack_types::KeyProviderKind::SevSnp => Some((
+            crate::config::CvmPlatform::AmdSevSnp,
+            "the SEV-SNP key provider requires a real AMD SEV-SNP platform",
+        )),
+        dstack_types::KeyProviderKind::TdxSeal => Some((
+            crate::config::CvmPlatform::Tdx,
+            "the tdx-seal key provider requires a real TDX platform",
+        )),
+        _ => None,
+    };
+    if let Some((platform, error)) = hardware_sealing {
+        if cvm_config.resolved_platform() != platform || simulated_tee.is_some() || request.no_tee {
+            bail!("{error}");
+        }
     }
     let swtpm = needs_swtpm(key_provider, simulated_tee);
     let disk_prealloc = disk_prealloc_from_vm_config(&request, cvm_config)?;
@@ -1926,6 +1935,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("requires a real AMD SEV-SNP platform"));
+    }
+
+    #[test]
+    fn tdx_seal_provider_requires_real_tdx_hardware() {
+        let mut request = test_vm_configuration();
+        request.compose_file = serde_json::json!({ "key_provider": "tdx-seal" }).to_string();
+        let mut config = test_cvm_config();
+        config.platform = Some(crate::config::CvmPlatform::AmdSevSnp);
+        let error = "requires a real TDX platform";
+        assert!(create_manifest_from_vm_config(request.clone(), &config)
+            .unwrap_err()
+            .to_string()
+            .contains(error));
+        config.platform = Some(crate::config::CvmPlatform::Tdx);
+        assert!(create_manifest_from_vm_config(request.clone(), &config).is_ok());
+        request.no_tee = true;
+        assert!(create_manifest_from_vm_config(request, &config)
+            .unwrap_err()
+            .to_string()
+            .contains(error));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use fs_err as fs;
 
 fn parse_key_provider(value: &str) -> std::result::Result<KeyProviderKind, String> {
     serde_json::from_value(serde_json::Value::String(value.to_string()))
-        .map_err(|_| "expected kms, local, sev-snp, tpm, or none".to_string())
+        .map_err(|_| "expected kms, local, sev-snp, tdx-seal, tpm, or none".to_string())
 }
 
 #[derive(Parser)]
@@ -121,7 +121,7 @@ enum Command {
         /// deploy in non-KMS mode (ephemeral keys; no KMS required).
         #[arg(long)]
         no_kms: bool,
-        /// key provider: kms (default), local (SGX), sev-snp, tpm, or none.
+        /// key provider: kms (default), local (SGX), sev-snp, tdx-seal, tpm, or none.
         #[arg(long, value_parser = parse_key_provider, conflicts_with = "no_kms")]
         key_provider: Option<KeyProviderKind>,
         /// register the app's compose hash in this auth-allowlist.json. Defaults

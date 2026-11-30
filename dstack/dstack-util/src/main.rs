@@ -1349,6 +1349,9 @@ fn gen_app_keys_from_seed(
         KeyProviderKind::SevSnp => KeyProvider::SevSnp {
             key: key.serialize_pem(),
         },
+        KeyProviderKind::TdxSeal => KeyProvider::TdxSeal {
+            key: key.serialize_pem(),
+        },
         KeyProviderKind::Kms => {
             anyhow::bail!("KMS keys must be fetched from the KMS server")
         }

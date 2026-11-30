@@ -767,6 +767,8 @@ pub enum KeyProviderKind {
     Tpm,
     #[serde(rename = "sev-snp")]
     SevSnp,
+    #[serde(rename = "tdx-seal")]
+    TdxSeal,
 }
 
 /// Instance identity and public recovery metadata shared by the VMM and guest.
@@ -780,6 +782,8 @@ pub struct InstanceInfo {
     pub app_id: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snp_sealing: Option<SnpSealingParameters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdx_sealing: Option<TdxSealingParameters>,
 }
 
 /// Public parameters needed to reproduce the SNP sealing seed after a restart.
@@ -794,6 +798,18 @@ pub struct SnpSealingParameters {
     pub tcb_version: u64,
 }
 
+/// Public parameters needed to reproduce the TDX sealing seed after a restart.
+/// Version 1 fixes the key policy, masks and salt in the provider.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TdxSealingParameters {
+    pub version: u32,
+    #[serde(with = "hex_bytes")]
+    pub cpusvn: [u8; 16],
+    #[serde(with = "hex_bytes")]
+    pub tee_tcb_svn: [u8; 16],
+}
+
 impl KeyProviderKind {
     /// Stable name used in measurements and key-provider events.
     pub fn measurement_name(self) -> &'static str {
@@ -803,6 +819,7 @@ impl KeyProviderKind {
             Self::Kms => "kms",
             Self::Tpm => "tpm",
             Self::SevSnp => "sev-snp",
+            Self::TdxSeal => "tdx-seal",
         }
     }
 
@@ -2494,6 +2511,9 @@ pub enum KeyProvider {
     SevSnp {
         key: String,
     },
+    TdxSeal {
+        key: String,
+    },
     Kms {
         url: String,
         #[serde(with = "hex_bytes")]
@@ -2513,6 +2533,7 @@ impl KeyProvider {
             KeyProvider::Local { .. } => KeyProviderKind::Local,
             KeyProvider::Tpm { .. } => KeyProviderKind::Tpm,
             KeyProvider::SevSnp { .. } => KeyProviderKind::SevSnp,
+            KeyProvider::TdxSeal { .. } => KeyProviderKind::TdxSeal,
             KeyProvider::Kms { .. } => KeyProviderKind::Kms,
         }
     }
@@ -2525,13 +2546,14 @@ impl KeyProvider {
     ///   (from a TPM-sealed seed) and must not be treated as a stable provider id
     ///   or measured as one. Mode is already carried by [`Self::kind`].
     /// - None: empty
-    /// - SNP: empty; the fixed hardware policy is identified by the provider kind
+    /// - SNP, TDX seal: empty; the fixed hardware policy is identified by the
+    ///   provider kind
     pub fn id(&self) -> &[u8] {
         match self {
             KeyProvider::None { .. } => &[],
             KeyProvider::Local { mr, .. } => mr,
             KeyProvider::Tpm { .. } => &[],
-            KeyProvider::SevSnp { .. } => &[],
+            KeyProvider::SevSnp { .. } | KeyProvider::TdxSeal { .. } => &[],
             KeyProvider::Kms { pubkey, .. } => pubkey,
         }
     }
@@ -2607,6 +2629,35 @@ mod key_provider_tests {
         );
         assert!(serde_json::from_str::<SnpSealingParameters>(
             r#"{"version":1,"tcb_version":"1","root_key_select":0}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tdx_seal_provider_and_metadata_encoding() {
+        let compose: AppCompose = serde_json::from_value(serde_json::json!({
+            "name": "tdx-seal-test", "runner": "docker-compose", "manifest_version": "3", "docker_compose_file": "", "key_provider": "tdx-seal"
+        }))
+        .unwrap();
+        assert_eq!(compose.key_provider(), KeyProviderKind::TdxSeal);
+        assert_eq!(compose.key_provider().measurement_name(), "tdx-seal");
+        let raw = format!(
+            r#"{{"instance_id_seed":"","instance_id":"","app_id":"","tdx_sealing":{{"version":1,"cpusvn":"{}","tee_tcb_svn":"{}"}}}}"#,
+            "08".repeat(16),
+            "09".repeat(16)
+        );
+        let info: InstanceInfo = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            info.tdx_sealing,
+            Some(TdxSealingParameters {
+                version: 1,
+                cpusvn: [8; 16],
+                tee_tcb_svn: [9; 16],
+            })
+        );
+        assert_eq!(serde_json::to_string(&info).unwrap(), raw);
+        assert!(serde_json::from_str::<TdxSealingParameters>(
+            r#"{"version":1,"cpusvn":"00","tee_tcb_svn":"00"}"#
         )
         .is_err());
     }

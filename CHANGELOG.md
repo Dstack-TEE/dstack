@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoints, rejects a stale block.
   `dstack-app/deploy-to-vmm.sh` reads the endpoints from `rpc.json` and keeps
   API keys out of the measured compose file. See [Multiple RPC providers](dstack/kms/auth-eth/README.md#multiple-rpc-providers).
+- **`key_provider: tdx-seal` derives keys from TDX hardware sealing.** The
+  guest derives its seed with `TDG.MR.KEY.GET`, bound to the OS, VM
+  configuration and app identity, so a CVM on a TDX host can recover its disk
+  without a KMS or SGX. See [TDX Hardware Key Provider](docs/tdx-seal-key-provider.md).
 
 ### Security
 
