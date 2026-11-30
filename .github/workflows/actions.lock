@@ -12,17 +12,17 @@ workflows:
         - 'actions/checkout@v5'
         - 'foundry-rs/foundry-toolchain@v1'
     '.github/workflows/gateway-cluster-tests.yml':
-        - 'actions/cache@v4'
+        - 'actions/cache@v6'
         - 'actions/checkout@v5'
         - 'actions/upload-artifact@v4'
         - 'dtolnay/rust-toolchain@v1'
     '.github/workflows/gateway-e2e-tests.yml':
-        - 'actions/cache@v4'
+        - 'actions/cache@v6'
         - 'actions/checkout@v5'
         - 'actions/upload-artifact@v4'
         - 'dtolnay/rust-toolchain@v1'
     '.github/workflows/gateway-proxy-tests.yml':
-        - 'actions/cache@v4'
+        - 'actions/cache@v6'
         - 'actions/checkout@v5'
         - 'actions/upload-artifact@v4'
         - 'dtolnay/rust-toolchain@v1'
@@ -187,9 +187,9 @@ dependencies:
         commit: 'sha1-caa296126883cff596d87d8935842f9db880ef25'
         owner_id: 44036562
         repo_id: 215566462
-    'actions/cache@v4':
-        ref: 'v4'
-        commit: 'sha1-0057852bfaa89a56745cba8c7296529d2fc39830'
+    'actions/cache@v6':
+        ref: 'v6'
+        commit: 'sha1-55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         owner_id: 44036562
         repo_id: 215566462
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
