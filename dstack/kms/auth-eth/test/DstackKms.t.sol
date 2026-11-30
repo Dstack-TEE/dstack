@@ -800,18 +800,23 @@ contract DstackKmsTest is Test {
         request.requestedRootEpoch = OptionalUint256(true, 0);
         assertEq(kms.checkKmsAppPolicy(request), "");
 
-        // A revoked image denies at the selected epoch...
-        vm.prank(owner);
-        kms.removeOsImageHashAtEpochs(0, 0, info.osImageHash);
-        assertEq(kms.checkKmsAppPolicy(request), "OS image is not allowed");
-        // ...and so does one that was never allowed.
-        request.appInfo.osImageHash = bytes32(uint256(999));
-        assertEq(kms.checkKmsAppPolicy(request), "OS image is not allowed");
-        request.appInfo.osImageHash = info.osImageHash;
-        vm.prank(owner);
-        kms.addOsImageHashAtEpochs(0, 0, info.osImageHash);
-        assertEq(kms.checkKmsAppPolicy(request), "");
+        vm.startPrank(owner);
+        registerNextRootEpoch();
+        activateNextRootEpoch();
+        vm.stopPrank();
+        assertEq(kms.checkKmsAppPolicy(request), "", "epoch zero allows the image");
+        request.requestedRootEpoch = OptionalUint256(false, 0);
+        assertEq(kms.checkKmsAppPolicy(request), "OS image is not allowed", "epoch one does not allow the image");
 
+        vm.startPrank(owner);
+        kms.removeOsImageHashAtEpochs(0, 0, info.osImageHash);
+        kms.addOsImageHashAtEpochs(1, 1, info.osImageHash);
+        vm.stopPrank();
+        assertEq(kms.checkKmsAppPolicy(request), "", "epoch one now allows the image");
+        request.requestedRootEpoch = OptionalUint256(true, 0);
+        assertEq(kms.checkKmsAppPolicy(request), "OS image is not allowed", "epoch zero no longer allows the image");
+
+        request.requestedRootEpoch = OptionalUint256(false, 0);
         request.teeVariant = "dstack-amd-sev-snp";
         assertEq(kms.checkKmsAppPolicy(request), "TEE variant not allowed");
         request.teeVariant = "dstack-gcp-tdx";
@@ -820,6 +825,10 @@ contract DstackKmsTest is Test {
         // The same request is denied on the chain path at the identity check
         // first, so the on-chain precedence is unchanged.
         assertEq(kms.authorizeApp(request).rejectionReason, "App not registered");
+
+        request.teeVariant = "dstack-tdx";
+        request.appInfo.osImageHash = bytes32(uint256(999));
+        assertEq(kms.checkKmsAppPolicy(request), "OS image is not allowed");
     }
 
     function test_AppEpochCapabilityIsOptionalButGetterFailuresPropagate() public {
