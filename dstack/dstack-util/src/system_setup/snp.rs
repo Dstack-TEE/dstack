@@ -50,9 +50,12 @@ impl Stage0<'_> {
         )?;
         app_info.instance_info.snp_sealing = Some(parameters);
 
-        // No key material is sent to the host; only public derivation metadata.
-        self.persist_sealing_parameters(KeyProviderKind::SevSnp, &app_info.instance_info)
-            .await?;
+        // An existing disk reuses the stored parameters, so only a new disk
+        // has to persist them. They are public derivation metadata.
+        if !disk_initialized {
+            self.persist_sealing_parameters(KeyProviderKind::SevSnp, &app_info.instance_info)
+                .await?;
+        }
         sev_snp_attest::sealing::derive_sealing_seed(parameters.tcb_version)
             .context("failed to derive SNP sealing seed")
     }
