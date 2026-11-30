@@ -15,7 +15,11 @@ fn parameters_for_boot(
     disk_initialized: bool,
     initial_tcb: impl FnOnce() -> Result<u64>,
 ) -> Result<SnpSealingParameters> {
-    if let Some(parameters) = stored {
+    // A new disk is always sealed to the running TCB: stored values are
+    // host-supplied, and an older TCB would stay able to derive the key.
+    if disk_initialized {
+        let parameters =
+            stored.context("snp sealing parameters are missing for an existing encrypted disk")?;
         if parameters.version != SEALING_VERSION {
             bail!(
                 "unsupported SNP sealing parameter version: {}",
@@ -23,9 +27,6 @@ fn parameters_for_boot(
             );
         }
         return Ok(parameters);
-    }
-    if disk_initialized {
-        bail!("snp sealing parameters are missing for an existing encrypted disk");
     }
     Ok(SnpSealingParameters {
         version: SEALING_VERSION,
@@ -74,7 +75,11 @@ mod tests {
 
     #[test]
     fn initializes_only_a_new_disk() {
-        let parameters = parameters_for_boot(None, false, || Ok(0x0202)).unwrap();
+        let host_supplied = SnpSealingParameters {
+            version: 1,
+            tcb_version: 0,
+        };
+        let parameters = parameters_for_boot(Some(host_supplied), false, || Ok(0x0202)).unwrap();
         assert_eq!(
             parameters,
             SnpSealingParameters {
