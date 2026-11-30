@@ -23,7 +23,7 @@ jobs:
       run:
         working-directory: dstack
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
       with:
         # The change detection below diffs against the base commit.
         fetch-depth: 0

@@ -61,7 +61,7 @@ jobs:
     # 28 tests, most of which restart nodes and then wait out a 5s sync interval.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

@@ -67,7 +67,7 @@ jobs:
     # and a 20s cluster-sync settle, so it is minutes rather than seconds.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 

@@ -20,7 +20,7 @@ jobs:
   sdk-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # The change detection below diffs against the base commit.
           fetch-depth: 0
