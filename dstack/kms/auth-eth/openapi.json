@@ -132,7 +132,8 @@
     },
     "/authorizeApp": {
       "post": {
-        "summary": "Authorize a App identity and return the current root epoch",
+        "summary": "Authorize an app identity and return the current root epoch",
+        "description": "When APP_AUTH_URL is unset, the decision is read from DstackKms. When set, auth-eth first calls DstackKms.checkKmsAppPolicy at the request's pinned block to enforce app operation scope, root epoch registration, the requested root epoch, the selected-epoch OS image allowlist, and the TEE variant policy. A chain policy denial returns HTTP 200 without calling the delegate. Otherwise, the raw request body is forwarded unchanged to the delegate at the same path, including fields not in this schema. The delegate supplies the app identity decision (authorized and rejectionReason) and currentAppEpoch. auth-eth overwrites gatewayAppId and the current and latest root epoch fields with values from the same pinned block, including for a valid delegate denial. A delegate transport error, timeout, non-2xx response, or invalid answer returns HTTP 503, not an authorization denial, and does not include chain root fields.",
         "operationId": "authorizeApp",
         "requestBody": {
           "required": true,
@@ -146,7 +147,7 @@
         },
         "responses": {
           "200": {
-            "description": "Authorization decision, including the epoch on rejection.",
+            "description": "Authorization decision, including the chain root fields on a policy denial.",
             "content": {
               "application/json": {
                 "schema": {
@@ -156,7 +157,7 @@
             }
           },
           "503": {
-            "description": "Authorization backend unavailable; no legacy fallback."
+            "description": "Chain read or delegate failure; no AuthorizationResult, chain root fields, or fallback."
           }
         }
       }
@@ -164,6 +165,7 @@
     "/app/{appId}": {
       "get": {
         "summary": "Read the current application key epoch",
+        "description": "When APP_AUTH_URL is unset, the epoch is read from DstackKms at latest, falling back to the configured confirmation depth (or one block) when the RPC providers cannot agree at the head. When APP_AUTH_URL is set, the request is forwarded to that service at the same path. A delegate failure is 503 and does not fall back to the chain or to epoch 0.",
         "parameters": [
           {
             "name": "appId",
@@ -195,6 +197,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Chain read or delegate failure; no app epoch is returned."
           }
         }
       }
@@ -477,7 +482,7 @@
           "currentAppEpoch": {
             "type": "integer",
             "minimum": 0,
-            "description": "Current application epoch; zero until app rotation is supported."
+            "description": "Current application key epoch, which can be nonzero after app key rotation. For a delegated app decision, supplied by the delegate. KMS authorization uses zero."
           },
           "latestRootEpoch": {
             "type": "integer",

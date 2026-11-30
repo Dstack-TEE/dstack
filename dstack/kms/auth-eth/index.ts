@@ -57,6 +57,16 @@ const BootResponseSchema = z.object({
 // keys of epochs 0..=rootEpoch; both absent when none is registered.
 type RootEpochInfo = { rootEpoch?: number; rootEpochHash?: Hex };
 
+const ZERO_ROOT_HASH = `0x${'00'.repeat(32)}` as Hex;
+
+type AuthorizationRoots = {
+  gatewayAppId: string;
+  currentRootEpoch: number;
+  currentRootEpochHash: Hex;
+  latestRootEpoch: number;
+  latestRootEpochHash: Hex;
+};
+
 type BootInfo = z.infer<typeof BootInfoSchema>;
 type BootResponse = z.infer<typeof BootResponseSchema>;
 
@@ -130,6 +140,9 @@ const DSTACK_KMS_ABI = [
   { name: 'currentAppEpoch', type: 'function', stateMutability: 'view', inputs: [{ name: 'appId', type: 'address' }], outputs: [{ name: '', type: 'uint256' }] },
   { ...AUTHORIZATION_ABI, name: 'authorizeKms' },
   { ...AUTHORIZATION_ABI, name: 'authorizeApp' },
+  // The KMS-owned app policy without the identity checks a delegate owns;
+  // empty string admits the request at its selected root epoch.
+  { ...AUTHORIZATION_ABI, name: 'checkKmsAppPolicy', outputs: [{ name: '', type: 'string' }] },
   {
     name: 'isKmsAllowed',
     type: 'function',
@@ -260,7 +273,7 @@ type RpcBlock = { hash: string; number: string; timestamp: string };
 
 // viem puts a one-line summary without the request URL in shortMessage.
 const errorSummary = (err: unknown): string =>
-  (err as { shortMessage?: string }).shortMessage ?? (err instanceof Error ? err.message : String(err));
+  (err as { shortMessage?: string } | null | undefined)?.shortMessage ?? (err instanceof Error ? err.message : String(err));
 
 // Only a viem error has that summary; the text of any other error stays out of the log.
 const logFailure = (what: string, err: unknown) => {
@@ -414,20 +427,26 @@ export class EthereumBackend {
 
   }
 
+  // The AuthorizationRequest tuple as the contract sees it; shared by every
+  // view that takes one.
+  private contractRequest(request: AuthorizationRequest) {
+    return {
+      appInfo: this.contractAppInfo(request),
+      operation: keccak256(toBytes(request.operation)),
+      requestedAppEpoch: { isSet: request.requestedAppEpoch !== undefined, value: BigInt(request.requestedAppEpoch ?? 0) },
+      requestedRootEpoch: { isSet: request.requestedRootEpoch !== undefined, value: BigInt(request.requestedRootEpoch ?? 0) },
+      teeVariant: request.teeVariant,
+      launchTicketHash: this.decodeHex(request.launchTicketHash ?? '', 32),
+    };
+  }
+
   async checkAuthorization(appInfo: AuthorizationRequest, method: 'authorizeKms' | 'authorizeApp') {
     const block = await this.resolveBlock();
     const result = await this.client.readContract({
       address: this.kmsContractAddr,
       abi: DSTACK_KMS_ABI,
       functionName: method,
-      args: [{
-        appInfo: this.contractAppInfo(appInfo),
-        operation: keccak256(toBytes(appInfo.operation)),
-        requestedAppEpoch: { isSet: appInfo.requestedAppEpoch !== undefined, value: BigInt(appInfo.requestedAppEpoch ?? 0) },
-        requestedRootEpoch: { isSet: appInfo.requestedRootEpoch !== undefined, value: BigInt(appInfo.requestedRootEpoch ?? 0) },
-        teeVariant: appInfo.teeVariant,
-        launchTicketHash: this.decodeHex(appInfo.launchTicketHash ?? '', 32),
-      }],
+      args: [this.contractRequest(appInfo)],
       ...block.at,
     });
     const currentRootEpoch = Number(result.currentRootEpoch);
@@ -481,33 +500,57 @@ export class EthereumBackend {
     };
   }
 
-  // The current root epoch and its chain hash; empty only when no epoch is registered.
-  async getRootEpoch(block?: Snapshot): Promise<RootEpochInfo> {
-    block ??= await this.resolveBlock();
-    const count = await this.client.readContract({
+  private readRootEpochCount(block: Snapshot) {
+    return this.client.readContract({
       address: this.kmsContractAddr,
       abi: DSTACK_KMS_ABI,
       functionName: 'rootEpochCount',
       ...block.at
     });
-    if (count === 0n) return {};
-    const [epoch, chainHash] = await this.client.readContract({
+  }
+
+  private readCurrentRootEpoch(block: Snapshot) {
+    return this.client.readContract({
       address: this.kmsContractAddr,
       abi: DSTACK_KMS_ABI,
       functionName: 'currentRootEpoch',
       ...block.at
     });
-    return { rootEpoch: Number(epoch), rootEpochHash: chainHash };
+  }
+
+  private readRootEpoch(block: Snapshot, epoch: bigint) {
+    return this.client.readContract({
+      address: this.kmsContractAddr, abi: DSTACK_KMS_ABI, functionName: 'rootEpoch',
+      args: [epoch], ...block.at,
+    });
+  }
+
+  private async readRootEpochs(block: Snapshot, { includeLatest = false } = {}) {
+    const count = await this.readRootEpochCount(block);
+    // currentRootEpoch and rootEpoch revert while the registry is empty.
+    if (count === 0n) return undefined;
+    const latest = count - 1n;
+    const [[epoch, chainHash], latestRoot] = await Promise.all([
+      this.readCurrentRootEpoch(block),
+      includeLatest ? this.readRootEpoch(block, latest) : undefined,
+    ]);
+    return {
+      current: { epoch: Number(epoch), hash: chainHash },
+      latest: latestRoot && { epoch: Number(latest), hash: latestRoot[3] },
+    };
+  }
+
+  // The current root epoch and its chain hash; empty only when no epoch is registered.
+  async getRootEpoch(block: Snapshot): Promise<RootEpochInfo> {
+    const roots = await this.readRootEpochs(block);
+    return roots ? { rootEpoch: roots.current.epoch, rootEpochHash: roots.current.hash } : {};
   }
 
   // The root CA public key (P-256 SPKI DER) of the current root epoch, which
   // signs the RPC certificate of every KMS serving it.
   async getRootCaPubkey(block: Snapshot, current: RootEpochInfo): Promise<Hex | undefined> {
     if (current.rootEpoch === undefined) return undefined;
-    const [caPubkey] = await this.client.readContract({
-      address: this.kmsContractAddr, abi: DSTACK_KMS_ABI, functionName: 'rootEpoch',
-      args: [BigInt(current.rootEpoch)], ...block.at,
-    });
+    const [caPubkey] = await this.readRootEpoch(block, BigInt(current.rootEpoch));
     return caPubkey;
   }
 
@@ -555,6 +598,39 @@ export class EthereumBackend {
     });
     return result as string;
   }
+
+  // KMS-owned app policy (operation scope, selected root epoch, OS image and
+  // TEE variant allowlists) without the app identity checks a delegate owns.
+  // Non-empty denies.
+  async checkKmsAppPolicy(request: AuthorizationRequest, block: Snapshot): Promise<string> {
+    return await this.client.readContract({
+      address: this.kmsContractAddr,
+      abi: DSTACK_KMS_ABI,
+      functionName: 'checkKmsAppPolicy',
+      args: [this.contractRequest(request)],
+      ...block.at,
+    });
+  }
+
+  // Root fields of an AuthorizationResult, all read at the request's pinned block.
+  async getAuthorizationRoots(block: Snapshot): Promise<AuthorizationRoots> {
+    const [gatewayAppId, roots] = await Promise.all([
+      this.getGatewayAppId(block),
+      this.readRootEpochs(block, { includeLatest: true }),
+    ]);
+    const currentRootEpoch = roots?.current.epoch ?? 0;
+    const latestRootEpoch = roots?.latest?.epoch ?? 0;
+    if (!Number.isSafeInteger(currentRootEpoch) || !Number.isSafeInteger(latestRootEpoch)) {
+      throw new Error('root epoch exceeds the supported range');
+    }
+    return {
+      gatewayAppId,
+      currentRootEpoch,
+      currentRootEpochHash: roots?.current.hash ?? ZERO_ROOT_HASH,
+      latestRootEpoch,
+      latestRootEpochHash: roots?.latest?.hash ?? ZERO_ROOT_HASH,
+    };
+  }
 }
 
 // initialize app
@@ -592,7 +668,123 @@ const ethereum = new EthereumBackend(
 );
 const ethRpcUrl = rpc.origins.join(',');
 
+// Keep the delegate-specific timeout below the default KMS webhook budget
+// (60s), which also has to cover the preceding chain reads.
+export const APP_AUTH_TIMEOUT_MS = 20_000;
+
+// The answer of the app-authorization delegate; the root fields of an
+// AuthorizationResult always come from the chain, never from the delegate.
+const AppEpochSchema = z.number().int().min(0).max(0xffffffff);
+const DelegatedAuthorizationSchema = z.object({
+  authorized: z.boolean(),
+  rejectionReason: z.string(),
+  currentAppEpoch: AppEpochSchema,
+});
+const AppEpochResponseSchema = DelegatedAuthorizationSchema.pick({ currentAppEpoch: true });
+
+export function parseAppAuthUrl(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new Error('APP_AUTH_URL must be an absolute http(s) URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('APP_AUTH_URL must be an absolute http(s) URL');
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error('APP_AUTH_URL must not include credentials');
+  }
+  if (url.protocol === 'http:') {
+    const host = url.hostname;
+    const isLoopback = host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+    const isServiceName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host);
+    if (!isLoopback && !isServiceName) {
+      throw new Error('APP_AUTH_URL requires HTTPS unless the host is loopback or a same-compose service name');
+    }
+  }
+  return (url.origin + url.pathname).replace(/\/$/, '');
+}
+
+const appAuthBase = parseAppAuthUrl(process.env.APP_AUTH_URL);
 const backendUnavailable = 'authorization backend unavailable';
+
+type DelegateFailure = { ok: false; reason: string };
+type DelegateCall<T> = { ok: true; data: T } | DelegateFailure;
+
+function delegateTimedOut(err: unknown): boolean {
+  return err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
+}
+
+async function callDelegate<T>(
+  url: string,
+  init: { method: string; body?: ArrayBuffer },
+  schema: z.ZodType<T>,
+): Promise<DelegateCall<T>> {
+  let body: string;
+  try {
+    const response = await fetch(url, {
+      method: init.method,
+      body: init.body,
+      headers: init.body === undefined ? undefined : { 'content-type': 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(APP_AUTH_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      return failedDelegate(`app authorization delegate returned HTTP ${response.status}`);
+    }
+    body = await response.text();
+  } catch (err) {
+    const reason = delegateTimedOut(err)
+      ? 'app authorization delegate timed out'
+      : 'app authorization delegate unavailable';
+    return failedDelegate(reason, errorSummary(err));
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(body);
+  } catch {
+    return failedDelegate('app authorization delegate returned invalid JSON');
+  }
+  const parsed = schema.safeParse(json);
+  if (!parsed.success) return failedDelegate('app authorization delegate returned an invalid response');
+  return { ok: true, data: parsed.data };
+}
+
+function failedDelegate(reason: string, detail?: string): DelegateFailure {
+  console.error(`app authorization delegate failed: ${reason}${detail ? `: ${detail}` : ''}`);
+  return { ok: false, reason };
+}
+
+function appDenial(roots: AuthorizationRoots, rejectionReason: string) {
+  return { authorized: false, rejectionReason, currentAppEpoch: 0, ...roots };
+}
+
+// App identity policy comes from the delegate; the KMS-owned policy (OS image
+// and TEE variant allowlists at the selected root epoch) and the root fields
+// come from the chain at the request's pinned block. Chain read failures
+// propagate to the route's 503 handler.
+async function delegatedAppAuthorization(
+  base: string,
+  request: AuthorizationRequest,
+  rawBody: ArrayBuffer,
+): Promise<{ status: 200 | 503; body: unknown }> {
+  const block = await ethereum.resolveBlock();
+  const [roots, kmsRejection] = await Promise.all([
+    ethereum.getAuthorizationRoots(block),
+    ethereum.checkKmsAppPolicy(request, block),
+  ]);
+  if (kmsRejection !== '') {
+    return { status: 200, body: appDenial(roots, kmsRejection) };
+  }
+  const delegated = await callDelegate(`${base}/authorizeApp`, { method: 'POST', body: rawBody }, DelegatedAuthorizationSchema);
+  if (!delegated.ok) return { status: 503, body: { status: 'error', message: delegated.reason } };
+  return { status: 200, body: { ...delegated.data, ...roots } };
+}
+
 const invalidRequest = { isAllowed: false, reason: 'invalid authorization request', gatewayAppId: '' };
 const invalidAuthorization = {
   authorized: false,
@@ -666,6 +858,11 @@ app.get('/', async (c) => {
 app.get('/app/:appId', async (c) => {
   const appId = c.req.param('appId');
   if (!/^0x[0-9a-fA-F]{40}$/.test(appId)) return c.json({ error: 'invalid app ID' }, 400);
+  if (appAuthBase) {
+    const delegated = await callDelegate(`${appAuthBase}/app/${appId}`, { method: 'GET' }, AppEpochResponseSchema);
+    if (!delegated.ok) return c.json({ error: delegated.reason }, 503);
+    return c.json(delegated.data);
+  }
   try {
     return c.json({ currentAppEpoch: await ethereum.getAppEpoch(appId) });
   } catch {
@@ -699,11 +896,26 @@ app.onError((error, c) => {
 for (const method of ['authorizeKms', 'authorizeApp'] as const) {
   app.post(`/${method}`,
     bodyLimit({ maxSize: MAX_BOOT_INFO_BYTES, onError: (c) => c.json(invalidAuthorization, 413) }),
+    async (c, next) => {
+      if (method === 'authorizeApp' && appAuthBase) {
+        // Cache the bytes before the JSON validator decodes them to text.
+        try {
+          await c.req.arrayBuffer();
+        } catch {
+          return c.json(invalidAuthorization, 400);
+        }
+      }
+      await next();
+    },
     zValidator('json', AuthorizationRequestSchema, (result, c) => {
       if (!result.success) return c.json(invalidAuthorization, 400);
     }),
     async (c) => {
       try {
+        if (method === 'authorizeApp' && appAuthBase) {
+          const result = await delegatedAppAuthorization(appAuthBase, c.req.valid('json'), await c.req.arrayBuffer());
+          return c.json(result.body, result.status);
+        }
         return c.json(await ethereum.checkAuthorization(c.req.valid('json'), method));
       } catch (err) {
         logFailure('authorization backend failed', err);
@@ -713,7 +925,9 @@ for (const method of ['authorizeKms', 'authorizeApp'] as const) {
   );
 }
 
-// app boot authentication
+// Legacy app boot. Left on chain when APP_AUTH_URL is set: KMS builds since
+// 0.6.4 do not call it, and the response has no root-epoch fields to reconcile
+// with a delegate. Do not point a pre-0.6.4 KMS at a delegated deployment.
 app.post('/bootAuth/app',
   zValidator('json', BootInfoSchema, (result, c) => {
     if (!result.success) return c.json(invalidRequest, 400);

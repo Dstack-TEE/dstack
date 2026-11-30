@@ -28,7 +28,9 @@ CVMs running in dstack support three boot modes:
 - Supports application upgrades
 - Requires control contract configuration
 - `key-provider` in RTMR: `{"type": "kms", "id": "<kms-root-pubkey>"}`
-- `app-id` is equal to the address of the deployed App Smart Contract.
+- With on-chain app policy, `app-id` is the address of the deployed app contract.
+  In [delegated mode](auth-eth/README.md#delegated-app-authorization), the delegate
+  owns app identity policy and auth-eth does not require an app contract.
 
 ## Listeners
 
@@ -129,8 +131,8 @@ for a second.
 read the app epoch from the auth backend (`/app/:appId`). The KMS caches each
 app's epoch for a second (up to 10,000 apps; failures are not cached), so
 repeated requests for one app reach the backend once. Requests for random app
-IDs still pass through and, on an Ethereum backend, cost chain RPC calls; rate
-limit them per source in the reverse proxy or gateway in front of the KMS.
+IDs still pass through and can trigger chain RPC calls or delegate lookups;
+rate limit them per source in the reverse proxy or gateway in front of the KMS.
 
 ## Public listener
 
@@ -174,7 +176,7 @@ client can choose the `remote` that the logs and the key release audit record.
    - Chain interface for permission checks
    - Two-step validation:
      1. KMS control contract check
-     2. App control contract check
+     2. App control contract check, or an external app-authorization service when `APP_AUTH_URL` is set ([delegated app authorization](auth-eth/README.md#delegated-app-authorization))
 
 3. **Authorization Contracts** ([`auth-eth`](auth-eth/))
    - `DstackKms.sol`
@@ -248,7 +250,7 @@ Once onboarded, the KMS node begins listening for app key provisioning requests.
 
 When a KMS node receives a key provisioning request, it:
 1. Validates the TDX quote of the requesting App
-2. Queries the DstackKms contract for provisioning allowance
+2. Asks the configured authorization backend whether the app may receive keys
 3. If allowed, generates and sends the keys to the App
 
 ### Attestation
@@ -295,7 +297,7 @@ Let's explain each one:
 The `GetAppKey` RPC is used by the dstack app to request an app key. In this RPC, the KMS node will:
 
 - Verify the TDX quote and extract the app ID and MRs from it
-- Query the smart contract to check if the app is authorized to request the app key
+- Ask the configured authorization backend whether the app may receive the key
 - If authorized, derive the app keys from the root key and app ID
 - Sign the app keys with the root key
 - Return the app keys to the app
@@ -326,7 +328,7 @@ The `SignCert` RPC is used by the dstack app to sign a TLS certificate. In this 
 
 - Verify the TDX quote and extract the Certificate Signing Request (CSR)
 - Verify the CSR signature
-- Query the smart contract to check if the app is authorized
+- Ask the configured authorization backend whether the app may receive a certificate
 - If authorized, sign the CSR with the CA root key and return the certificate chain to the app
 
 
@@ -337,10 +339,15 @@ Authorization uses two explicit endpoints:
 - `POST /authorizeKms` for KMS self-authorization and root-key handover.
 - `POST /authorizeApp` for application keys and certificates.
 
-The Ethereum backends call the matching `DstackKms` method. Both accept
-`AuthorizationRequest` and return `AuthorizationResult`; no caller-kind flag is
-sent. The KMS method checks the KMS policy; the app method applies registered app
-policy.
+By default, the Ethereum backends call the matching `DstackKms` method. Both
+methods accept `AuthorizationRequest` and return `AuthorizationResult`; no
+caller-kind flag is sent. The KMS method checks the KMS policy; the app method
+applies registered app policy. When auth-eth runs with `APP_AUTH_URL`, it first calls
+`DstackKms.checkKmsAppPolicy` at the pinned policy block to check the app
+operation, root epoch, OS image allowlist for the selected epoch, and TEE
+variant policy. Only if those checks pass does it ask the delegate for the
+app identity decision and current app epoch (see
+[delegated app authorization](auth-eth/README.md#delegated-app-authorization)).
 KMS callers do not fetch contract metadata to decide which policy to use.
 
 Before authorizing an SEV-SNP attestation, the KMS reads
@@ -355,8 +362,10 @@ neither has an entry for the report's CPU. See
 root epochs. Omission uses `currentAppEpoch`; explicit zero selects app epoch zero.
 Solidity uses `OptionalUint256 { isSet, value }` for both selectors. Future epochs
 are denied; historical epochs remain subject to current authorization policy.
-Rejection responses still carry the current epochs and root chain hash. See
-[application key epochs](../../docs/app-key-epochs.md) for rotation and migration.
+Policy denials still carry the chain root fields. A delegate transport error,
+timeout, non-2xx response, or invalid answer instead produces HTTP 503 without
+an `AuthorizationResult`. See [application key epochs](../../docs/app-key-epochs.md)
+for rotation and migration.
 
 `requestedRootEpoch` is optional in the JSON request. Omit it to use the epoch in
 this authorization result; an explicit `0` selects epoch 0. Solidity represents
@@ -398,7 +407,9 @@ KMS instance, even on an allowed OS image and device. The KMS sends
 none was presented. `authorizeApp` checks it for `app_get_key` and
 `app_get_cert`; `authorizeKms` checks it for `kms_import_keys`, which the source
 KMS authorizes for the joining instance. Only that import hands a KMS the root
-keys, so the other KMS operations take no ticket.
+keys, so the other KMS operations take no ticket. With delegated app
+authorization, the delegate receives `launchTicketHash` and is responsible for
+app launch ticket policy.
 
 An app CVM reads its ticket from `launch_ticket` in its sys-config, which the
 VMM writes from `--launch-ticket-file`, and sends it in `GetAppKey` and
@@ -461,14 +472,20 @@ The response is an `AuthorizationResult`:
 }
 ```
 
-Both successful and rejected decisions include the current epoch and chain hash
-from the same contract call or dstack-auth configuration snapshot. `latestRootEpoch`
-and `latestRootEpochHash` report the latest registered epoch, which may be pending
-activation; onboarding refuses a source holding epochs beyond it and, when the source
-holds it, requires its chain hash to match. Except for `kms_bootstrap`, with no
-registered epoch the result is `authorized: false`,
-`rejectionReason: "Root epoch not registered"`, epochs 0 and zero hashes. A zero hash
-never authorizes key release or requests an epoch switch.
+With on-chain authorization, the decision, app epoch, and root fields come
+from one contract call; the simple backend reads them from one `dstack-auth`
+configuration snapshot. With delegated app authorization, auth-eth trusts the
+delegate for the app identity decision and `currentAppEpoch`, but reads
+`gatewayAppId` and the current and latest root epoch fields from `DstackKms`
+at the pinned policy block. This split applies to a valid delegate denial too.
+
+`latestRootEpoch` and `latestRootEpochHash` report the latest registered epoch,
+which may be pending activation. Onboarding refuses a source holding epochs
+beyond it and, when the source holds it, requires its chain hash to match.
+Except for `kms_bootstrap`, with no registered epoch the result is
+`authorized: false`, `rejectionReason: "Root epoch not registered"`, epochs 0
+and zero hashes. A zero hash never authorizes key release or requests an epoch
+switch.
 
 The KMS holds no serving-epoch snapshot. It verifies the returned current epoch
 and chain hash against its keyring, then derives keys from `requestedRootEpoch` when
