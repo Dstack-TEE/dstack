@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Result, TdxMeasurements, TdxReport, TdxReportData};
 
@@ -40,6 +41,13 @@ const TDX_ATTEST_CONFIG_PATH: &str = "/etc/tdx-attest.conf";
 const TDX_REPORT_DATA_SIZE: usize = 64;
 const TDX_REPORT_SIZE: usize = 1024;
 const RTMR_EXTEND_DATA_SIZE: usize = 48;
+const TDX_KEY_REQUEST_SIZE: usize = 128;
+const TDX_KEY_SIZE: usize = 32;
+const TDX_OPERAND_BUSY: u64 = 0x8000_0200;
+const KEY_GET_BUSY_RETRIES: u32 = 10;
+// Returned when the CPU lacks SEAMGETKEY, and when sealing stays disabled.
+const TDX_OPERAND_INVALID_NO_OPERAND: u64 = 0xc000_0100_0000_0000;
+const TDX_MR_KEY_GET_NOT_SUPPORTED: u64 = 0xc000_1004;
 const QUOTE_BUF_SIZE: usize = 8 * 1024;
 const QUOTE_MIN_SIZE: usize = 1020;
 
@@ -96,6 +104,10 @@ fn tdx_cmd_get_report0() -> IoctlRequest {
     iowr::<TdxReportReq>(b'T', 1)
 }
 
+fn tdx_cmd_key_get() -> IoctlRequest {
+    iowr::<TdxKeyGetReq>(b'T', 5)
+}
+
 // Note: Kernel driver uses _IOR (not _IOW) for extend RTMR
 fn tdx_cmd_extend_rtmr() -> IoctlRequest {
     ior::<TdxExtendRtmrReq>(b'T', 3)
@@ -109,6 +121,19 @@ fn tdx_cmd_extend_rtmr() -> IoctlRequest {
 struct TdxReportReq {
     reportdata: [u8; TDX_REPORT_DATA_SIZE],
     tdreport: [u8; TDX_REPORT_SIZE],
+}
+
+#[repr(C)]
+struct TdxKeyGetReq {
+    tdkeyreq: [u8; TDX_KEY_REQUEST_SIZE],
+    outkey: [u8; TDX_KEY_SIZE],
+    err_code: u64,
+}
+
+impl Drop for TdxKeyGetReq {
+    fn drop(&mut self) {
+        self.outkey.zeroize();
+    }
 }
 
 #[repr(C)]
@@ -143,6 +168,8 @@ pub enum TdxAttestError {
     Busy,
     #[error("device failure: {0}")]
     DeviceFailure(String),
+    #[error("key derivation failure: {0}")]
+    KeyFailure(String),
     #[error("invalid RTMR index: {0}")]
     InvalidRtmrIndex(u32),
     #[error("unsupported attestation key ID")]
@@ -263,6 +290,51 @@ pub fn get_report(report_data: &TdxReportData) -> Result<TdxReport> {
     }
 
     Ok(TdxReport(req.tdreport))
+}
+
+/// Derive a key with `TDG.MR.KEY.GET` for a raw 128-byte `TDKEYREQUEST`.
+///
+/// Returns the 32-byte key buffer; a 128-bit key occupies its first 16 bytes.
+/// `TDX_OPERAND_BUSY` is transient, so it is retried a bounded number of times.
+pub fn get_key(request: &[u8; TDX_KEY_REQUEST_SIZE]) -> Result<Zeroizing<[u8; TDX_KEY_SIZE]>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(TDX_GUEST_DEVICE)
+        .map_err(|e| TdxAttestError::DeviceFailure(format!("open {TDX_GUEST_DEVICE}: {e}")))?;
+    let mut req = TdxKeyGetReq {
+        tdkeyreq: *request,
+        outkey: [0; TDX_KEY_SIZE],
+        err_code: 0,
+    };
+    for _ in 0..KEY_GET_BUSY_RETRIES {
+        // SAFETY: `req` matches the kernel's `struct tdx_key_get_req` and outlives the call.
+        if unsafe { libc::ioctl(file.as_raw_fd(), tdx_cmd_key_get(), &mut req) } == 0 {
+            return Ok(Zeroizing::new(req.outkey));
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EIO) if req.err_code >> 32 == TDX_OPERAND_BUSY => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Some(libc::ENOTTY) => {
+                return Err(TdxAttestError::NotSupported(
+                    "kernel lacks TDX_CMD_KEY_GET".into(),
+                ))
+            }
+            Some(libc::EIO) => break,
+            _ => return Err(TdxAttestError::KeyFailure(format!("ioctl: {err}"))),
+        }
+    }
+    let status = req.err_code;
+    if status == TDX_OPERAND_INVALID_NO_OPERAND || status >> 32 == TDX_MR_KEY_GET_NOT_SUPPORTED {
+        return Err(TdxAttestError::NotSupported(format!(
+            "the TDX module or CPU does not support hardware sealing (TDG.MR.KEY.GET status {status:#018x})"
+        )));
+    }
+    Err(TdxAttestError::KeyFailure(format!(
+        "TDG.MR.KEY.GET status {status:#018x}"
+    )))
 }
 
 /// Extend a TDX RTMR (Runtime Measurement Register).
@@ -749,6 +821,18 @@ fn parse_qgs_get_quote_response(data: &[u8]) -> Result<Vec<u8>> {
     }
 
     Ok(quote)
+}
+
+#[cfg(test)]
+mod key_get_abi_tests {
+    use super::*;
+
+    #[test]
+    fn matches_kernel_uapi() {
+        assert_eq!(std::mem::size_of::<TdxKeyGetReq>(), 168);
+        assert_eq!(std::mem::offset_of!(TdxKeyGetReq, err_code), 160);
+        assert_eq!(tdx_cmd_key_get() as u64, 0xc0a8_5405);
+    }
 }
 
 #[cfg(test)]
