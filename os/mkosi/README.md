@@ -11,7 +11,7 @@ The backend builds the same dstack services plus the pinned Yocto component
 set: Linux 6.18, NVIDIA 595.91.07 (open modules, userspace, firmware, Fabric
 Manager and NSCQ), nvattest 2026.11.23 (newer than Yocto's 2026.06.09) with
 the OCSP-freshness patch, OpenZFS 2.4.0, Sysbox 0.7.2, NVIDIA Container
-Toolkit, nerdctl, CNI plugins and stargz-snapshotter 0.18.2. Like the kernel's
+Toolkit, nerdctl, CNI plugins and stargz-snapshotter 0.19.1. Like the kernel's
 headers, the open modules' headers are in the image
 (`/usr/src/nvidia-595.91.07`), for building an out-of-tree module against the
 driver the image loads.

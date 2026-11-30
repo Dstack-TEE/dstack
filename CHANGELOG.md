@@ -56,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through symlinks while Sysbox syncs special volumes. See the
   [upstream release](https://github.com/nestybox/sysbox/releases/tag/v0.7.2)
   for the advisories.
+- **stargz-snapshotter is updated to 0.19.1.** 0.18.2 was built with Go
+  1.25.6, below the fix for CVE-2025-68121 (#1634).
 
 ### Changed
 
