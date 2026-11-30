@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Landlock in the guest kernel.** `CONFIG_SECURITY_LANDLOCK` is now built in,
+  so unprivileged sandboxes that rely on Landlock run inside CVMs. This
+  changes the guest kernel and therefore the OS image measurements.
 - **Secure TSC for AMD SEV-SNP guests.** The VMM launches an SNP guest with
   Secure TSC when `secure_time` is on, so the host cannot skew the guest
   clock.
