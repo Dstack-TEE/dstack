@@ -32,6 +32,8 @@ pub enum TdxAttestError {
     Busy,
     #[error("device failure")]
     DeviceFailure,
+    #[error("key derivation failure")]
+    KeyFailure,
     #[error("invalid RTMR index")]
     InvalidRtmrIndex,
     #[error("unsupported attestation key ID")]
@@ -43,6 +45,10 @@ pub fn get_quote(_report_data: &TdxReportData) -> Result<Vec<u8>> {
 }
 
 pub fn get_report(_report_data: &TdxReportData) -> Result<TdxReport> {
+    Err(TdxAttestError::NotSupported)
+}
+
+pub fn get_key(_request: &[u8; 128]) -> Result<zeroize::Zeroizing<[u8; 32]>> {
     Err(TdxAttestError::NotSupported)
 }
 

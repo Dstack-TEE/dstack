@@ -38,9 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoints, rejects a stale block.
   `dstack-app/deploy-to-vmm.sh` reads the endpoints from `rpc.json` and keeps
   API keys out of the measured compose file. See [Multiple RPC providers](dstack/kms/auth-eth/README.md#multiple-rpc-providers).
+- **`key_provider: tdx-seal` derives keys from TDX hardware sealing.** The
+  guest derives its seed with `TDG.MR.KEY.GET`, bound to the OS, VM
+  configuration and app identity, so a CVM on a TDX host can recover its disk
+  without a KMS or SGX. See [TDX Hardware Key Provider](docs/tdx-seal-key-provider.md).
 
 ### Security
 
+- **A new `sev-snp` disk is sealed to the running TCB.** The guest used
+  sealing parameters the host had already stored in `.instance_info`, so a host
+  could seal a new disk to an older TCB that stays able to derive its key.
 - **Sysbox is updated to 0.7.2.** It fixes read-only bind mounts being made
   writable from inside a Sysbox container, and host files being reachable
   through symlinks while Sysbox syncs special volumes. See the

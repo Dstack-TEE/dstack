@@ -23,7 +23,7 @@ from typing import Literal
 from typing import Optional
 from typing import Union
 
-KeyProviderKind = Literal["none", "kms", "local", "tpm", "sev-snp"]
+KeyProviderKind = Literal["none", "kms", "local", "tpm", "sev-snp", "tdx-seal"]
 
 
 class DockerConfig:

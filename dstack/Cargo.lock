@@ -7985,6 +7985,7 @@ dependencies = [
  "dcap-qvl",
  "fs-err",
  "hex",
+ "hkdf 0.12.4",
  "insta",
  "libc",
  "parity-scale-codec",
@@ -7996,6 +7997,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "vsock",
+ "zeroize",
 ]
 
 [[package]]

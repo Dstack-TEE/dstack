@@ -99,6 +99,7 @@ mod config_id_verifier;
 mod luks;
 mod sealed_env;
 mod snp;
+mod tdx_seal;
 
 #[cfg(test)]
 use sealed_env::seal_env;
@@ -2652,6 +2653,44 @@ impl<'a> Stage0<'a> {
         }
         Ok(())
     }
+    /// Whether the encrypted disk a hardware sealing seed unlocks already exists.
+    fn sealed_disk_initialized(&self, provider: KeyProviderKind) -> Result<bool> {
+        let provider = provider.measurement_name();
+        if !parse_dstack_options(&self.shared)?.storage_encrypted {
+            bail!("the {provider} key provider requires encrypted storage");
+        }
+        let status = Command::new("cryptsetup")
+            .arg("isLuks")
+            .arg(&self.args.device)
+            .status()
+            .with_context(|| format!("failed to inspect disk before {provider} sealing"))?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("failed to inspect disk before {provider} sealing: {status}"),
+        }
+    }
+
+    /// Persist public sealing parameters before the seed unlocks the disk. The
+    /// share is read-only in the guest, so use the acknowledged per-VM
+    /// persistence operation, and stop if it cannot persist.
+    async fn persist_sealing_parameters(
+        &self,
+        provider: KeyProviderKind,
+        instance_info: &InstanceInfo,
+    ) -> Result<()> {
+        let provider = provider.measurement_name();
+        self.shared
+            .sys_config
+            .host_api_url
+            .as_ref()
+            .with_context(|| format!("{provider} sealing requires host API persistence"))?;
+        self.vmm
+            .notify("instance.info", &serde_json::to_string(instance_info)?)
+            .await
+            .with_context(|| format!("failed to persist {provider} sealing parameters"))
+    }
+
     fn get_tpm_seed(&self) -> Result<Zeroizing<[u8; 32]>> {
         let tpm = TpmContext::detect().context("failed to detect TPM context")?;
 
@@ -2701,6 +2740,7 @@ impl<'a> Stage0<'a> {
                 (Zeroizing::new(provision.sk), Some(provision.mr.to_vec()))
             }
             KeyProviderKind::SevSnp => (self.get_snp_seed(app_info).await?, None),
+            KeyProviderKind::TdxSeal => (self.get_tdx_seal_seed(app_info).await?, None),
             KeyProviderKind::Tpm => (self.get_tpm_seed()?, None),
             KeyProviderKind::None => {
                 info!("no key provider is enabled, generating temporary app keys");

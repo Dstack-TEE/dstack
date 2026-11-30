@@ -11,7 +11,7 @@ interface SortableObject {
 }
 interface SortableArray extends Array<SortableValue> {}
 
-export type KeyProviderKind = "none" | "kms" | "local" | "tpm" | "sev-snp";
+export type KeyProviderKind = "none" | "kms" | "local" | "tpm" | "sev-snp" | "tdx-seal";
 export type RequirementPlatform =
   | "dstack-tdx"
   | "dstack-gcp-tdx"
