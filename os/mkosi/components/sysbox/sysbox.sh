@@ -8,7 +8,7 @@ COMPONENT_KERNEL_TREES=()
 component_cache_key() {
     key_value "$SYSBOX_VERSION" "$SYSBOX_REVISION" "$SYSBOX_RUNC_REVISION" \
       "$SYSBOX_FS_REVISION" "$SYSBOX_MGR_REVISION" "$SYSBOX_IPC_REVISION" \
-      "$SYSBOX_LIBS_REVISION" "$SYSBOX_FUSE_REVISION"
+      "$SYSBOX_LIBS_REVISION" "$SYSBOX_FUSE_REVISION" "$SYSBOX_GRPC_VERSION"
     key_file "$COMPONENT_PATH/sysbox-build.sh"
     key_tree os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox
     key_tools go

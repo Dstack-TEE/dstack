@@ -37,7 +37,9 @@ install -m0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/fil
   "$B/sysbox-ipc/sysboxFsGrpc/sysboxFsProtobuf/"
 install -m0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/sysboxMgrProtobuf.pb.go" \
   "$B/sysbox-ipc/sysboxMgrGrpc/sysboxMgrProtobuf/"
-for mod in sysbox-runc sysbox-fs sysbox-mgr; do (cd "$B/$mod" && go mod vendor); done
+for mod in sysbox-runc sysbox-fs sysbox-mgr; do
+  (cd "$B/$mod" && go get "google.golang.org/grpc@v$SYSBOX_GRPC_VERSION" && go mod tidy && go mod vendor)
+done
 ldflags="-buildid= -s -w -X 'main.edition=Community Edition (CE)' -X main.version=$SYSBOX_VERSION -X main.commitId=$SYSBOX_REVISION -X 'main.builtAt=1970-01-01T00:00:00Z' -X main.builtBy=dstack"
 (cd "$B/sysbox-runc" && go build -mod=vendor -buildvcs=false -trimpath -tags 'seccomp idmapped_mnt' -ldflags "$ldflags" -o "$B/sysbox-runc-bin" .)
 (cd "$B/sysbox-fs" && go build -mod=vendor -buildvcs=false -trimpath -ldflags "$ldflags" -o "$B/sysbox-fs-bin" ./cmd/sysbox-fs)
