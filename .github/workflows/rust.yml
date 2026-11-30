@@ -53,7 +53,7 @@ jobs:
         fi
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@1.92.0
+      uses: dtolnay/rust-toolchain@1.120.0
       with:
         components: clippy, rustfmt
 
