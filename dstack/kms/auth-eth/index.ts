@@ -698,10 +698,13 @@ export function parseAppAuthUrl(value: string | undefined): string | undefined {
   if (url.username !== '' || url.password !== '') {
     throw new Error('APP_AUTH_URL must not include credentials');
   }
-  // A raw '?' or '#' cannot be told apart from an empty query or fragment in
-  // the parsed URL, so reject one in the raw value.
-  if (trimmed.includes('?') || trimmed.includes('#')) {
-    throw new Error('APP_AUTH_URL must not include a query or fragment');
+  if (url.protocol === 'http:') {
+    const host = url.hostname;
+    const isLoopback = host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+    const isServiceName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host);
+    if (!isLoopback && !isServiceName) {
+      throw new Error('APP_AUTH_URL requires HTTPS unless the host is loopback or a same-compose service name');
+    }
   }
   return (url.origin + url.pathname).replace(/\/$/, '');
 }
@@ -728,7 +731,6 @@ async function callDelegate<T>(
       body: init.body,
       headers: init.body === undefined ? undefined : { 'content-type': 'application/json' },
       redirect: 'error',
-      cache: 'no-store',
       signal: AbortSignal.timeout(APP_AUTH_TIMEOUT_MS),
     });
     if (!response.ok) {

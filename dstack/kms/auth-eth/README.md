@@ -61,7 +61,7 @@ The Bun server sets `idleTimeout` to 255s (Bun's maximum). Bun's default of 10s 
 - `ETH_BLOCK_TAG` - block policy is read at: `latest`, `safe` or `finalized` (default: `finalized`). each request resolves the tag to one block and reads all state there, except `GET /app/:appId` when `APP_AUTH_URL` is unset, which serves only the env public key RPCs and reads the app epoch at `latest`, or `ETH_FINALITY_CONFIRMATIONS` blocks behind it (at least one) when the providers do not agree on the newest block. the server resolves the tag and reads at that block's hash once at startup, and refuses to start if the RPC cannot serve either. a later tag delays every policy change, including emergency revocations, until that block is reached (about 13 minutes for `finalized` on Ethereum mainnet). use `finalized` on L1. set `latest` explicitly for an OP-stack chain read through the Helios light client, which tracks only the sequencer-signed unsafe head and serves neither `safe` nor `finalized`, and for local development chains such as Anvil, which finalizes 64 blocks behind its head. see [reorgs and the block tag](#reorgs-and-the-block-tag) before using `latest` or `safe`
 - `ETH_FINALITY_CONFIRMATIONS` - read this many blocks further behind the block `ETH_BLOCK_TAG` resolves to (default: 0)
 - `ETH_MAX_BLOCK_AGE` - reject every decision if the block read is older than this many seconds by the server clock (default: unset, no check; required with more than one RPC endpoint). it bounds how far providers that withhold new blocks can hold policy back; leave room for `ETH_BLOCK_TAG`, as `finalized` on Ethereum mainnet is already about 13 minutes old
-- `APP_AUTH_URL` - optional absolute http(s) URL of an app-authorization service (default: unset). when unset, `/authorizeApp` and `GET /app/:appId` are read from `DstackKms`. when set, `GET /app/:appId` is forwarded to this URL at the same path, as is `/authorizeApp` after the on-chain KMS policy check passes. the server refuses to start if the value is not an absolute http(s) URL without credentials, a query, or a fragment. a blank value is unset. see [delegated app authorization](#delegated-app-authorization)
+- `APP_AUTH_URL` - optional absolute http(s) URL of an app-authorization service (default: unset). when unset, `/authorizeApp` and `GET /app/:appId` are read from `DstackKms`. when set, `GET /app/:appId` is forwarded to this URL at the same path, as is `/authorizeApp` after the on-chain KMS policy check passes. use an absolute URL without credentials; any query or fragment is ignored. external delegates require HTTPS. a blank value is unset. see [delegated app authorization](#delegated-app-authorization)
 
 ### Multiple RPC providers
 
@@ -310,6 +310,12 @@ policy stays on chain: before forwarding `POST /authorizeApp`, this server
 calls `DstackKms.checkKmsAppPolicy` at the request's pinned block and denies
 on a non-empty answer. Leave `APP_AUTH_URL` unset to keep the chain path.
 
+Only configure a delegate you trust to make app authorization decisions.
+External delegates require HTTPS. Use HTTP only inside the KMS CVM: on
+loopback (`localhost`, IPv4 `127.0.0.0/8`, or IPv6 `::1`) or with a
+single-label hostname that resolves to a service in the same Compose project,
+for example `APP_AUTH_URL=http://app-auth:3000`.
+
 When it is set:
 
 - `POST /authorizeApp` forwards the request body byte for byte, including
@@ -320,6 +326,7 @@ When it is set:
   `currentRootEpoch`, `currentRootEpochHash`, `latestRootEpoch`, and
   `latestRootEpochHash` with values read from `DstackKms` at the request's
   pinned block, using the same block-selection policy as `GET /`.
+- The delegate must authorize the gateway app too, because the gateway CVM's `/authorizeApp` requests are delegated.
 - A `checkKmsAppPolicy` rejection is denied without calling the delegate: a
   KMS operation posted to `/authorizeApp` (`Invalid authorization operation`),
   no registered root epoch (`Root epoch not registered`), a
@@ -346,8 +353,7 @@ delegate. A delegated deployment must be used with a KMS that calls
 `/authorizeApp`. Do not point an older KMS at `APP_AUTH_URL`: its app boots
 would still be judged by `DstackKms`.
 
-The delegate is not followed across redirects, and its responses are not
-cached.
+This server does not follow delegate redirects.
 
 ## Contracts
 

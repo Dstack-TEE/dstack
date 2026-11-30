@@ -186,8 +186,7 @@ ETH_CHAIN_ID=${ETH_CHAIN_ID:-}
 ETH_FINALITY_CONFIRMATIONS=${ETH_FINALITY_CONFIRMATIONS:-0}
 ETH_MAX_BLOCK_AGE=${ETH_MAX_BLOCK_AGE:-}
 # Quote the YAML scalar and protect literal dollars from Compose interpolation.
-# Escape U+0085 as well so YAML treats it as data, not a line break.
-APP_AUTH_URL=$(jq -nr --arg url "${APP_AUTH_URL:-}" '$url | gsub("\\$"; "$$") | @json | gsub("\u0085"; "\\u0085")')
+APP_AUTH_URL=$(jq -nr --arg url "${APP_AUTH_URL:-}" '$url | gsub("\\$"; "$$") | @json')
 # One endpoint per line of the block scalar in compose-dev.yaml.
 # shellcheck disable=SC2034  # consumed via `subvar` into compose-*.yaml
 ETH_RPC_URLS=$(jq -r '.endpoints | join("\n        ")' rpc.json)

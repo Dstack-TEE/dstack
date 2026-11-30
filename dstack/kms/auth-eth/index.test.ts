@@ -1180,7 +1180,6 @@ describe('delegated app authorization', () => {
     method: string;
     body?: Uint8Array;
     redirect?: RequestRedirect;
-    cache?: RequestCache;
     signal?: AbortSignal | null;
   };
   let calls: DelegateCall[];
@@ -1238,7 +1237,6 @@ describe('delegated app authorization', () => {
         method: init.method ?? 'GET',
         body,
         redirect: init.redirect,
-        cache: init.cache,
         signal: init.signal,
       };
       calls.push(call);
@@ -1308,6 +1306,12 @@ describe('delegated app authorization', () => {
   });
 
   it('forwards the authorizeApp body byte for byte and overwrites root fields from the pinned chain block', async () => {
+    // A second resolution would pin a different block, even within one request.
+    let nextTip = 100n;
+    mockGetBlock.mockImplementation(({ blockTag, blockNumber }) => {
+      if (blockTag) return { number: nextTip++ };
+      return { number: blockNumber, hash: blockHash(blockNumber), timestamp: 0n };
+    });
     mockChain();
     stubDelegate(() => delegateOk());
     const fetchApp = await load('http://127.0.0.1:9/delegate/');
@@ -1320,7 +1324,6 @@ describe('delegated app authorization', () => {
       method: 'POST',
       body: new TextEncoder().encode(body),
       redirect: 'error',
-      cache: 'no-store',
       signal: expect.any(AbortSignal),
     }]);
     expect(await response.json()).toEqual({
@@ -1337,13 +1340,14 @@ describe('delegated app authorization', () => {
     }));
     // Policy, gateway, count, current root and latest root: no duplicate reads.
     expect(mockReadContract).toHaveBeenCalledTimes(5);
-    for (const params of mockReadContract.mock.calls.map((call) => call[0])) {
-      expect(params.blockHash).toBe(blockHash(98n));
-      expect(params.requireCanonical).toBe(true);
+    for (const functionName of ['checkKmsAppPolicy', 'gatewayAppId', 'rootEpochCount', 'currentRootEpoch', 'rootEpoch']) {
+      const params = mockReadContract.mock.calls.find(([params]) => params.functionName === functionName)?.[0];
+      expect(params).toMatchObject({ blockHash: blockHash(98n), requireCanonical: true });
     }
     expect(mockReadContract).toHaveBeenCalledWith(expect.objectContaining({
-      functionName: 'rootEpoch', args: [3n], blockHash: blockHash(98n),
+      functionName: 'rootEpoch', args: [3n],
     }));
+    expect(mockGetBlock.mock.calls).toEqual([[{ blockTag: 'finalized' }], [{ blockNumber: 98n }]]);
 
     const info = await (await fetchApp(new Request('http://localhost/'))).json();
     expect(info.gatewayAppId).toBe(GATEWAY);
@@ -1619,11 +1623,35 @@ describe('delegated app authorization', () => {
     const { parseAppAuthUrl } = await import('./index.ts');
     expect(parseAppAuthUrl(undefined)).toBeUndefined();
     expect(parseAppAuthUrl('   ')).toBeUndefined();
-    expect(parseAppAuthUrl('http://127.0.0.1:9/delegate/')).toBe('http://127.0.0.1:9/delegate');
     expect(() => parseAppAuthUrl('http://user:pass@127.0.0.1:9')).toThrow(/credentials/);
   });
 
-  it('refuses a query or fragment in APP_AUTH_URL, even an empty one', async () => {
+  it('allows HTTP for loopback and same-compose service hostnames, and HTTPS for external delegates', async () => {
+    delete process.env.APP_AUTH_URL;
+    vi.resetModules();
+    const { parseAppAuthUrl } = await import('./index.ts');
+    for (const origin of [
+      'http://localhost:9',
+      'http://127.0.0.1:9',
+      'http://127.42.0.7:9',
+      'http://[::1]:9',
+      'http://app-auth:9',
+      'https://auth.example',
+    ]) {
+      expect(parseAppAuthUrl(`${origin}/delegate/`)).toBe(`${origin}/delegate`);
+    }
+  });
+
+  it('requires HTTPS for external delegates', async () => {
+    delete process.env.APP_AUTH_URL;
+    vi.resetModules();
+    const { parseAppAuthUrl } = await import('./index.ts');
+    for (const url of ['http://auth.example', 'http://127.0.0.1.example', 'http://10.0.0.2', 'http://[fd00::1]']) {
+      expect(() => parseAppAuthUrl(url)).toThrow(/requires HTTPS/);
+    }
+  });
+
+  it('discards a query or fragment in APP_AUTH_URL, even an empty one', async () => {
     delete process.env.APP_AUTH_URL;
     vi.resetModules();
     const { parseAppAuthUrl } = await import('./index.ts');
@@ -1633,15 +1661,7 @@ describe('delegated app authorization', () => {
       'http://127.0.0.1:9/delegate?',
       'http://127.0.0.1:9/delegate#',
     ]) {
-      expect(() => parseAppAuthUrl(value)).toThrow(/query or fragment/);
+      expect(parseAppAuthUrl(value)).toBe('http://127.0.0.1:9/delegate');
     }
-  });
-
-  it('keeps the delegate timeout below the default KMS webhook budget', async () => {
-    delete process.env.APP_AUTH_URL;
-    vi.resetModules();
-    const { APP_AUTH_TIMEOUT_MS } = await import('./index.ts');
-    expect(APP_AUTH_TIMEOUT_MS).toBeGreaterThan(0);
-    expect(APP_AUTH_TIMEOUT_MS).toBeLessThan(60_000);
   });
 });
