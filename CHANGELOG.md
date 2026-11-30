@@ -7,9 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **`secure_time` refuses a clock the host controls.** `secure_time` is on
+  unless the app compose sets it to `false`, so this applies to every app
+  that leaves it out. Such an app no longer boots on AWS, nor when the
+  clocksource is not `tsc`. On AMD SEV-SNP the VMM launches it with Secure
+  TSC, which needs QEMU >= 11.2 (not released yet), host kernel >= 6.18 and a
+  CPU that supports it; an older QEMU exits at startup on the unknown
+  `secure-tsc` property. Such a guest also needs a KMS and verifier of this
+  release. Apps with `secure_time: false` launch as before.
+
 ### Added
 
+- **Secure TSC for AMD SEV-SNP guests.** The VMM launches an SNP guest with
+  Secure TSC when `secure_time` is on, so the host cannot skew the guest
+  clock.
 - `vmm-cli compose --init-script` sets `init_script` in the app compose file.
+- **`allowed_envs` entries can constrain values.** An entry may be `NAME: spec`,
+  such as `PORT: int(1..=65535)` or `NETWORK: /mainnet|testnet/`, and the guest
+  refuses to boot when a value does not match. `dstack-util validate-env`
+  applies the same specs from an `init_script`, and `dstack-util import-env`
+  takes variables from `.user-config` under them. `vmm-cli compose --env-spec`
+  and the VMM web UI set them, and the VMM rejects malformed `int` and
+  `float` specs at deployment. See
+  [Environment value specs](docs/security/cvm-boundaries.md#environment-value-specs).
+- **The KMS auth-eth server can require several RPC providers to agree.**
+  `ETH_RPC_URLS` with `ETH_RPC_QUORUM=n/m` answers a read only with what n of
+  the m endpoints return alike, and `ETH_MAX_BLOCK_AGE`, required with several
+  endpoints, rejects a stale block.
+  `dstack-app/deploy-to-vmm.sh` reads the endpoints from `rpc.json` and keeps
+  API keys out of the measured compose file. See [Multiple RPC providers](dstack/kms/auth-eth/README.md#multiple-rpc-providers).
 
 ### Security
 
@@ -41,6 +69,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `update --compose`.
   `update --kms-encrypt-url` encrypts `--env-file` without replacing the VM's
   KMS URLs, which `--kms-url` does.
+- **`app-compose.service` rejects environment variables outside
+  `allowed_envs`.** It used to pass on whatever `.decrypted-env.json` held, so
+  an `init_script` that adds variables to that file must now have them listed
+  in `allowed_envs`. An `allowed_envs` entry that contains a `:` must now be
+  a valid `NAME: spec`; such an entry used to be a name no variable could
+  have, and now stops the boot.
+- **The KMS auth-eth server pins contract reads to a block hash.** Each
+  request reads the block it resolved by hash (EIP-1898) rather than by number,
+  so the RPC endpoint must accept a block hash in `eth_call`, which the server
+  checks at startup. HTTP redirects from the endpoint are refused. The server
+  no longer falls back to `http://localhost:8545`: it exits unless
+  `ETH_RPC_URL` or `ETH_RPC_URLS` is set.
+- A failing `init_script` is reported to the VMM as a boot error.
 - **Go SDK module moves to `github.com/Dstack-TEE/dstack/sdk/go/dstack`.**
   `go get` now targets the module rooted at the `dstack` package, so pkg.go.dev
   lists it under its product name instead of "go". The `dstack` package import
@@ -59,6 +100,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives SNP the same boot-time guarantee, and an SNP verifier checks the GPU
   requirement in the policy bound by `compose_hash` instead of the
   `gpu-attestation` event. SEV-SNP in public clouds stays unsupported.
+
+### Fixed
+
+- The guest agent answers legacy `Info` without a quote on TDX guests whose
+  kernel exposes the TSM measurement sysfs, so `Info` no longer queues behind
+  quote callers. Callers that wait more than 10 seconds for the attestation
+  queue receive HTTP 503 and can retry.
 
 ## [0.6.6] - 2026-11-20
 
