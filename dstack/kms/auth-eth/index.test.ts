@@ -1157,9 +1157,8 @@ describe('delegated app authorization', () => {
   const launchTicketHash = 'ab'.repeat(32);
   const userConfigHash = 'cd'.repeat(32);
   const appId = '0x' + '11'.repeat(20);
-  // Key order, whitespace, and the uninterpreted userConfigHash must survive
-  // the forward. A re-serialized body would drop the unknown field, reorder
-  // the rest, and drop the space after '{'.
+  // The space after '{' distinguishes forwarding from a JSON parse/stringify
+  // round trip, even if the latter preserves key order and unknown fields.
   const rawBody = [
     '{ ',
     `"userConfigHash":"${userConfigHash}",`,
@@ -1179,7 +1178,7 @@ describe('delegated app authorization', () => {
   type DelegateCall = {
     url: string;
     method: string;
-    body?: string;
+    body?: Uint8Array;
     redirect?: RequestRedirect;
     cache?: RequestCache;
     signal?: AbortSignal | null;
@@ -1233,9 +1232,7 @@ describe('delegated app authorization', () => {
   function stubDelegate(handler: (call: DelegateCall) => Response | Promise<Response>) {
     calls = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
-      const body = typeof init.body === 'string' || init.body == null
-        ? init.body ?? undefined
-        : await new Response(init.body).text();
+      const body = init.body == null ? undefined : new Uint8Array(await new Response(init.body).arrayBuffer());
       const call: DelegateCall = {
         url: String(url),
         method: init.method ?? 'GET',
@@ -1314,12 +1311,14 @@ describe('delegated app authorization', () => {
     mockChain();
     stubDelegate(() => delegateOk());
     const fetchApp = await load('http://127.0.0.1:9/delegate/');
-    const response = await postApp(fetchApp);
+    // A UTF-8 BOM is accepted by the JSON parser but would be lost by text decoding.
+    const body = '\uFEFF' + rawBody;
+    const response = await postApp(fetchApp, body);
     expect(response.status).toBe(200);
     expect(calls).toEqual([{
       url: 'http://127.0.0.1:9/delegate/authorizeApp',
       method: 'POST',
-      body: rawBody,
+      body: new TextEncoder().encode(body),
       redirect: 'error',
       cache: 'no-store',
       signal: expect.any(AbortSignal),
@@ -1336,6 +1335,8 @@ describe('delegated app authorization', () => {
     expect(mockReadContract).not.toHaveBeenCalledWith(expect.objectContaining({
       functionName: 'currentAppEpoch',
     }));
+    // Policy, gateway, count, current root and latest root: no duplicate reads.
+    expect(mockReadContract).toHaveBeenCalledTimes(5);
     for (const params of mockReadContract.mock.calls.map((call) => call[0])) {
       expect(params.blockHash).toBe(blockHash(98n));
       expect(params.requireCanonical).toBe(true);
@@ -1385,7 +1386,7 @@ describe('delegated app authorization', () => {
     const current = rawBody.replace('"requestedRootEpoch":1', '"requestedRootEpoch":2');
     expect((await postApp(fetchApp, current)).status).toBe(200);
     expect(calls).toHaveLength(1);
-    expect(calls[0].body).toBe(current);
+    expect(calls[0].body).toEqual(new TextEncoder().encode(current));
   });
 
   it('denies app authorization when no root epoch is registered, without calling the delegate', async () => {
@@ -1481,7 +1482,6 @@ describe('delegated app authorization', () => {
   });
 
   it.each([
-    ['network', () => { throw new TypeError('connect ECONNREFUSED'); }, 'app authorization delegate unavailable: connect ECONNREFUSED'],
     ['timeout', () => { throw new DOMException('The operation was timed out', 'TimeoutError'); }, 'app authorization delegate timed out'],
     ['HTTP error', () => new Response('super-secret-policy', { status: 502 }), 'app authorization delegate returned HTTP 502'],
     ['invalid JSON', () => new Response('not-json', { status: 200 }), 'app authorization delegate returned invalid JSON'],
@@ -1498,6 +1498,27 @@ describe('delegated app authorization', () => {
     // The delegate call must carry the timeout signal, whatever the failure.
     expect(calls[0].signal).toBeInstanceOf(AbortSignal);
   });
+
+  it.each(['POST /authorizeApp', 'GET /app/:appId'])(
+    'logs delegate transport errors without disclosing details on %s', async (route) => {
+      mockChain();
+      stubDelegate(() => { throw new TypeError('connect ECONNREFUSED'); });
+      const fetchApp = await load('http://127.0.0.1:9');
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const isPost = route === 'POST /authorizeApp';
+        const response = await (isPost ? postApp(fetchApp) : fetchApp(new Request(`http://localhost/app/${appId}`)));
+        expect(response.status).toBe(503);
+        const body = await response.text();
+        expect(body).not.toContain('ECONNREFUSED');
+        const reason = 'app authorization delegate unavailable';
+        expect(JSON.parse(body)).toEqual(isPost ? { status: 'error', message: reason } : { error: reason });
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('ECONNREFUSED'));
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
 
   it('does not call the delegate when the chain cannot supply root fields', async () => {
     mockChain({ fail: true });
@@ -1573,6 +1594,19 @@ describe('delegated app authorization', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it.each([
+    ['not-json', 'app authorization delegate returned invalid JSON'],
+    ['{"authorized":true}', 'app authorization delegate returned an invalid response'],
+    ['{"currentAppEpoch":4294967296}', 'app authorization delegate returned an invalid response'],
+  ])('returns 503 when the app epoch delegate answers %s', async (body, error) => {
+    stubDelegate(() => new Response(body));
+    const fetchApp = await load('http://127.0.0.1:9');
+    const response = await fetchApp(new Request(`http://localhost/app/${appId}`));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error });
+    expect(mockReadContract).not.toHaveBeenCalled();
+  });
+
   it('refuses to start when APP_AUTH_URL is not an absolute http(s) URL', async () => {
     process.env.APP_AUTH_URL = 'file:///tmp/auth';
     vi.resetModules();
@@ -1603,7 +1637,7 @@ describe('delegated app authorization', () => {
     }
   });
 
-  it('returns a delegate failure before the KMS webhook timeout', async () => {
+  it('keeps the delegate timeout below the default KMS webhook budget', async () => {
     delete process.env.APP_AUTH_URL;
     vi.resetModules();
     const { APP_AUTH_TIMEOUT_MS } = await import('./index.ts');

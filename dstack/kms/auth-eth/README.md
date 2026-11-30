@@ -13,8 +13,11 @@ On-chain authorization for the dstack KMS. This directory holds both halves:
 ## Upgrade order
 
 Upgrade the `DstackKms` contract before deploying the new auth backend or KMS.
-An empty root epoch registry is supported on the upgraded contract; there is no
-fallback for legacy contracts. Old KMS instances that omit the root epoch can
+Before enabling `APP_AUTH_URL`, make sure the pinned policy block includes the
+upgrade that adds `DstackKms.checkKmsAppPolicy`; delegated authorization returns
+503 if that method is unavailable at the pinned block. An empty root epoch
+registry is supported on the upgraded contract; there is no fallback for legacy
+contracts. Old KMS instances that omit the root epoch can
 receive app authorization only while no epoch is registered or epoch 0 is current,
 subject to the existing authorization policy.
 
@@ -58,7 +61,7 @@ The Bun server sets `idleTimeout` to 255s (Bun's maximum). Bun's default of 10s 
 - `ETH_BLOCK_TAG` - block policy is read at: `latest`, `safe` or `finalized` (default: `finalized`). each request resolves the tag to one block and reads all state there, except `GET /app/:appId` when `APP_AUTH_URL` is unset, which serves only the env public key RPCs and reads the app epoch at `latest`, or `ETH_FINALITY_CONFIRMATIONS` blocks behind it (at least one) when the providers do not agree on the newest block. the server resolves the tag and reads at that block's hash once at startup, and refuses to start if the RPC cannot serve either. a later tag delays every policy change, including emergency revocations, until that block is reached (about 13 minutes for `finalized` on Ethereum mainnet). use `finalized` on L1. set `latest` explicitly for an OP-stack chain read through the Helios light client, which tracks only the sequencer-signed unsafe head and serves neither `safe` nor `finalized`, and for local development chains such as Anvil, which finalizes 64 blocks behind its head. see [reorgs and the block tag](#reorgs-and-the-block-tag) before using `latest` or `safe`
 - `ETH_FINALITY_CONFIRMATIONS` - read this many blocks further behind the block `ETH_BLOCK_TAG` resolves to (default: 0)
 - `ETH_MAX_BLOCK_AGE` - reject every decision if the block read is older than this many seconds by the server clock (default: unset, no check; required with more than one RPC endpoint). it bounds how far providers that withhold new blocks can hold policy back; leave room for `ETH_BLOCK_TAG`, as `finalized` on Ethereum mainnet is already about 13 minutes old
-- `APP_AUTH_URL` - optional absolute http(s) URL of an app-authorization service (default: unset). when unset, `/authorizeApp` and `GET /app/:appId` are read from `DstackKms`. when set, those two routes are forwarded to this URL at the same path. the server refuses to start if the value is not an absolute http(s) URL without credentials, a query, or a fragment. a blank value is unset. see [delegated app authorization](#delegated-app-authorization)
+- `APP_AUTH_URL` - optional absolute http(s) URL of an app-authorization service (default: unset). when unset, `/authorizeApp` and `GET /app/:appId` are read from `DstackKms`. when set, `GET /app/:appId` is forwarded to this URL at the same path, as is `/authorizeApp` after the on-chain KMS policy check passes. the server refuses to start if the value is not an absolute http(s) URL without credentials, a query, or a fragment. a blank value is unset. see [delegated app authorization](#delegated-app-authorization)
 
 ### Multiple RPC providers
 
@@ -275,7 +278,8 @@ The test suite (`index.test.ts`) validates:
 
 #### Authorization endpoints
 
-`POST /authorizeKms` and `POST /authorizeApp` return `AuthorizationResult`, including `authorized`,
+`POST /authorizeKms` and `POST /authorizeApp` return HTTP 200 with an `AuthorizationResult`
+for policy decisions, including `authorized`,
 `rejectionReason`, `gatewayAppId`, `currentRootEpoch`, `currentRootEpochHash`, `currentAppEpoch`,
 `latestRootEpoch`, and `latestRootEpochHash` (the latest registered epoch, which may be pending activation).
 The selected endpoint determines the policy; the backend checks that the verified
@@ -302,11 +306,9 @@ unknown operations are rejected. Legacy `/bootAuth/*` routes are unchanged.
 Set `APP_AUTH_URL` to keep KMS policy on `DstackKms` and let another service
 decide app identity policy (registration, compose hash, app epoch). This is
 for app identities that are not `DstackApp` contracts. The KMS-owned app
-policy — the OS image allowlist at the selected root epoch and the TEE
-variant allowlist — stays on chain: before any delegate call, this server
-reads `DstackKms.checkKmsAppPolicy` at the request's pinned block and denies
-on a non-empty answer. Leave it unset to keep the chain path; the default is
-unchanged.
+policy stays on chain: before forwarding `POST /authorizeApp`, this server
+calls `DstackKms.checkKmsAppPolicy` at the request's pinned block and denies
+on a non-empty answer. Leave `APP_AUTH_URL` unset to keep the chain path.
 
 When it is set:
 
@@ -317,7 +319,7 @@ When it is set:
   and `currentAppEpoch`. This server overwrites `gatewayAppId`,
   `currentRootEpoch`, `currentRootEpochHash`, `latestRootEpoch`, and
   `latestRootEpochHash` with values read from `DstackKms` at the request's
-  pinned block, the same block `GET /` uses.
+  pinned block, using the same block-selection policy as `GET /`.
 - A `checkKmsAppPolicy` rejection is denied without calling the delegate: a
   KMS operation posted to `/authorizeApp` (`Invalid authorization operation`),
   no registered root epoch (`Root epoch not registered`), a
@@ -325,12 +327,13 @@ When it is set:
   not active`), an OS image outside the allowlist of the selected epoch
   (`OS image is not allowed`), or a disallowed TEE variant
   (`TEE variant not allowed`).
-- A delegate error, timeout (20s, under the KMS webhook timeout of 60s),
-  non-2xx response, or invalid answer is a 503, as on `GET /app/:appId`; a
-  denial (`authorized: false`) is reserved for chain-side policy, and the KMS
-  never reads the root fields of one. The delegate's body is not copied into
-  the response. If the chain itself cannot be read, the route also returns 503
-  and does not call the delegate.
+- A chain policy rejection or a valid delegate denial is HTTP 200 with
+  `authorized: false` and the chain root fields.
+- A delegate transport error, timeout (20s for the delegate call), non-2xx
+  response, or invalid answer is HTTP 503. The response includes neither the
+  chain root fields nor the delegate's error body. The KMS's 60s webhook
+  budget also covers the preceding chain reads. If the chain cannot be read,
+  the route returns 503 without calling the delegate.
 - `GET /app/:appId` is forwarded to the same path. The app id is checked before
   it is placed in the URL. A delegate failure is 503; this server does not
   invent epoch 0. The chain's `latest` read for this route applies only when

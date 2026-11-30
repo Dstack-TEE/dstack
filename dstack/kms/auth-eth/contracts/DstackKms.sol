@@ -582,7 +582,7 @@ contract DstackKms is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable, E
         returns (AuthorizationResult memory result)
     {
         address appId = request.appInfo.appId;
-        string memory rejection = _checkAppRequest(request);
+        string memory rejection = _checkAppPolicy(request, true);
         if (bytes(rejection).length == 0) {
             if (ERC165Checker.supportsInterface(appId, type(IAppEpochAuth).interfaceId)) {
                 // The policy owns the operation scope and the app epoch, so its
@@ -609,11 +609,6 @@ contract DstackKms is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable, E
         uint256 latest = _latestRootEpoch();
         result.latestRootEpoch = latest;
         result.latestRootEpochHash = _rootEpochs[latest].chainHash;
-    }
-
-    /// KMS-owned app checks; an empty string forwards the request to the app policy.
-    function _checkAppRequest(AuthorizationRequest calldata request) private view returns (string memory) {
-        return _checkAppPolicy(request, true);
     }
 
     /// The KMS-owned part of an app authorization, without the app identity
