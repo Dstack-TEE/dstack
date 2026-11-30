@@ -7,6 +7,8 @@
 
 set -e
 
+readonly LEGACY_KMS_IMAGE_DIGEST=sha256:11ac59f524a22462ccd2152219b0bec48a28ceb734e32500152d4abefab7a62a
+
 # Write rpc.json with the given endpoint unless the file exists.
 init_rpc_json() {
   [ -f rpc.json ] || jq -n --arg url "$1" '{quorum: "1/1", endpoints: [$url], keys: {}}' >rpc.json
@@ -87,8 +89,11 @@ else
 # ETH_MAX_BLOCK_AGE=
 
 # Delegate app authorization to this service instead of the on-chain app
-# contract (empty: app policy stays on chain).
-# APP_AUTH_URL=
+# contract (empty: app policy stays on chain). Requires a KMS that calls
+# /authorizeApp (v0.6.4+). The default KMS_IMAGE uses /bootAuth/app, which
+# does not delegate app key release. Before setting APP_AUTH_URL, replace
+# KMS_IMAGE with a compatible image pinned by digest.
+# APP_AUTH_URL='https://auth.example'
 
 # The Git repository to deploy
 GIT_REPOSITORY=https://github.com/Dstack-TEE/dstack.git
@@ -100,13 +105,19 @@ GIT_REV=HEAD
 OS_IMAGE=dstack-0.5.5
 
 # The dstack KMS image name to use for the KMS app
-KMS_IMAGE=dstacktee/dstack-kms@sha256:11ac59f524a22462ccd2152219b0bec48a28ceb734e32500152d4abefab7a62a
+KMS_IMAGE=dstacktee/dstack-kms@$LEGACY_KMS_IMAGE_DIGEST
 
 # The admin token for the KMS app
 ADMIN_TOKEN=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | fold -w 32 | head -n 1)
 EOF
   init_rpc_json https://rpc.phala.network
   echo "Please edit the .env file and set the required variables, then run this script again."
+  exit 1
+fi
+
+# The generated default image uses /bootAuth/app, which is never delegated.
+if [[ ${APP_AUTH_URL:-} =~ [^[:space:]] && ${KMS_IMAGE:-} == *"@$LEGACY_KMS_IMAGE_DIGEST" ]]; then
+  echo 'error: APP_AUTH_URL requires a KMS that calls /authorizeApp (v0.6.4+); set KMS_IMAGE to a compatible image pinned by digest' >&2
   exit 1
 fi
 
@@ -161,17 +172,25 @@ ADMIN_TOKEN_HASH=$(echo -n "$ADMIN_TOKEN" | sha256sum | cut -d' ' -f1)
 cp compose-dev.yaml "$COMPOSE_TMP"
 
 subvar() {
-  sed -i "s|\${$1}|${!1}|g" "$COMPOSE_TMP"
+  local value=${!1}
+  # Escape sed replacement syntax, including literal newlines in block scalars.
+  value=${value//\\/\\\\}
+  value=${value//&/\\&}
+  value=${value//|/\\|}
+  value=${value//$'\n'/$'\\\n'}
+  sed -i "s|\${$1}|$value|g" "$COMPOSE_TMP"
 }
 
 ETH_BLOCK_TAG=${ETH_BLOCK_TAG:-finalized}
 ETH_CHAIN_ID=${ETH_CHAIN_ID:-}
 ETH_FINALITY_CONFIRMATIONS=${ETH_FINALITY_CONFIRMATIONS:-0}
 ETH_MAX_BLOCK_AGE=${ETH_MAX_BLOCK_AGE:-}
-APP_AUTH_URL=${APP_AUTH_URL:-}
+# Quote the YAML scalar and protect literal dollars from Compose interpolation.
+# Escape U+0085 as well so YAML treats it as data, not a line break.
+APP_AUTH_URL=$(jq -nr --arg url "${APP_AUTH_URL:-}" '$url | gsub("\\$"; "$$") | @json | gsub("\u0085"; "\\u0085")')
 # One endpoint per line of the block scalar in compose-dev.yaml.
 # shellcheck disable=SC2034  # consumed via `subvar` into compose-*.yaml
-ETH_RPC_URLS=$(jq -r '.endpoints | join("\\n        ")' rpc.json)
+ETH_RPC_URLS=$(jq -r '.endpoints | join("\n        ")' rpc.json)
 # shellcheck disable=SC2034
 ETH_RPC_QUORUM=$(jq -r .quorum rpc.json)
 subvar ETH_RPC_URLS
@@ -180,13 +199,14 @@ subvar ETH_BLOCK_TAG
 subvar ETH_CHAIN_ID
 subvar ETH_FINALITY_CONFIRMATIONS
 subvar ETH_MAX_BLOCK_AGE
-subvar APP_AUTH_URL
 subvar KMS_CONTRACT_ADDR
 subvar GIT_REV
 subvar IMAGE_DOWNLOAD_URL
 subvar ADMIN_TOKEN_HASH
 subvar GIT_REPOSITORY
 subvar KMS_IMAGE
+# Insert the URL last so any placeholder-like path segments stay literal.
+subvar APP_AUTH_URL
 
 echo "Docker compose file:"
 cat "$COMPOSE_TMP"
