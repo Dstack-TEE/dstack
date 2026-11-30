@@ -130,7 +130,7 @@ workflows:
         - 'swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6'
     '.github/workflows/spdx-check.yml':
         - 'actions/checkout@v5'
-        - 'fsfe/reuse-action@v5'
+        - 'fsfe/reuse-action@v6'
     '.github/workflows/verifier-release.yml':
         - 'actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018'
         - 'actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09'
@@ -332,9 +332,9 @@ dependencies:
         commit: 'sha1-dba66c27052e63476d886f22216e119ba7e615bf'
         owner_id: 99892494
         repo_id: 448072613
-    'fsfe/reuse-action@v5':
-        ref: 'v5'
-        commit: 'sha1-bb774aa972c2a89ff34781233d275075cbddf542'
+    'fsfe/reuse-action@v6':
+        ref: 'v6'
+        commit: 'sha1-676e2d560c9a403aa252096d99fcab3e1132b0f5'
         owner_id: 27927890
         repo_id: 244390200
     'getplumber/plumber@v0.7.23':
