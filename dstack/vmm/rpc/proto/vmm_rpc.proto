@@ -158,6 +158,10 @@ message VmConfiguration {
   // contract must allow (see dstack/kms/README.md#launch-tickets). The VMM
   // passes it to the guest's sys-config and never returns it.
   string launch_ticket = 25;
+  // Pin the app key epoch the guest requests from the KMS. Bound into
+  // MrConfigV3 and only valid with the KMS key provider. Unset uses the
+  // app's current epoch.
+  optional uint32 app_epoch = 26;
 }
 
 // Per-VM networking configuration.
@@ -255,6 +259,10 @@ message UpdateVmRequest {
   map<string, string> annotations = 22;
   // Optional update launch ticket; an empty one removes it.
   optional string launch_ticket = 25;
+  // Optional update app epoch pin. With update_app_epoch set, an unset
+  // app_epoch removes the pin.
+  bool update_app_epoch = 26;
+  optional uint32 app_epoch = 27;
 }
 
 // Parameters for listing CVMs with pagination and filtering.
@@ -297,11 +305,19 @@ message ImageInfo {
   bool is_dev = 4;
   // Whether this guest supports SealedEnv; absent means legacy encryption only.
   bool sealed_env = 5;
+  // Whether this guest honors an app epoch pin.
+  bool app_epoch_pin = 6;
 }
 
 // App identifier used for encrypting env vars and routing telemetry.
 message AppId {
   bytes app_id = 1;
+}
+
+message SealedEnvPubKeyRequest {
+  bytes app_id = 1;
+  // App epoch of the key, at most the current one; unset means the current one.
+  optional uint32 app_epoch = 2;
 }
 
 // Response with the KMS-backed public key used for env encryption plus audit signature.
@@ -446,7 +462,7 @@ service Vmm {
 
   // Get Env encrypt public key
   rpc GetAppEnvEncryptPubKey(AppId) returns (PublicKeyResponse);
-  rpc GetSealedEnvPubKey(AppId) returns (SealedEnvPubKeyResponse);
+  rpc GetSealedEnvPubKey(SealedEnvPubKeyRequest) returns (SealedEnvPubKeyResponse);
 
   // Get VM info by ID
   rpc GetInfo(Id) returns (GetInfoResponse);

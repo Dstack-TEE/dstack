@@ -328,6 +328,7 @@ def issuedDomain : Bytes := ascii "dstack-kms-issued"
 def issuedV2Domain : Bytes := ascii "dstack-kms-issued-v2"
 def envPubkeyDomain : Bytes := ascii "dstack-env-encrypt-pubkey"
 def sealedEnvPubkeyDomain : Bytes := ascii "dstack-sealed-env-pubkey-v1"
+def sealedEnvPubkeyHistoricalDomain : Bytes := ascii "dstack-sealed-env-pubkey-historical-v1"
 
 /-- The keccak256 preimage of `crypto.rs: sign_message`. -/
 def signMessagePreimage (pre appid message : Bytes) : Bytes := pre ++ ascii ":" ++ appid ++ message
@@ -347,8 +348,11 @@ inductive Signed where
   | envPubkey (app pubkey : Bytes)
   /-- `main_service.rs: get_app_env_encrypt_pub_key`, `signature_v1`. -/
   | envPubkeyV1 (app : Bytes) (timestamp : UInt64) (pubkey : Bytes)
-  /-- `main_service.rs: get_sealed_env_pub_key`. -/
+  /-- `main_service.rs: get_sealed_env_pub_key`, current app epoch. -/
   | sealedEnvPubkey (app : Bytes) (rootEpoch appEpoch : UInt32) (pubkey : Bytes) (timestamp : UInt64)
+  /-- `main_service.rs: get_sealed_env_pub_key`, an older app epoch. -/
+  | sealedEnvPubkeyHistorical (app : Bytes) (rootEpoch appEpoch : UInt32) (pubkey : Bytes)
+      (timestamp : UInt64)
   deriving DecidableEq
 
 def Signed.preimage : Signed → Bytes
@@ -358,37 +362,42 @@ def Signed.preimage : Signed → Bytes
   | .envPubkeyV1 app ts pk => signMessageWithTimestampPreimage envPubkeyDomain app ts pk
   | .sealedEnvPubkey app r a pk ts =>
     signMessagePreimage sealedEnvPubkeyDomain app (be32 r ++ be32 a ++ pk ++ be64 ts)
+  | .sealedEnvPubkeyHistorical app r a pk ts =>
+    signMessagePreimage sealedEnvPubkeyHistoricalDomain app (be32 r ++ be32 a ++ pk ++ be64 ts)
 
 def Signed.domain : Signed → Bytes
   | .issued .. => issuedDomain
   | .issuedV2 .. => issuedV2Domain
   | .envPubkey .. | .envPubkeyV1 .. => envPubkeyDomain
   | .sealedEnvPubkey .. => sealedEnvPubkeyDomain
+  | .sealedEnvPubkeyHistorical .. => sealedEnvPubkeyHistoricalDomain
 
 def Signed.app : Signed → Bytes
   | .issued app _ | .issuedV2 app _ _ | .envPubkey app _ | .envPubkeyV1 app _ _
-  | .sealedEnvPubkey app _ _ _ _ => app
+  | .sealedEnvPubkey app _ _ _ _ | .sealedEnvPubkeyHistorical app _ _ _ _ => app
 
 def Signed.body : Signed → Bytes
   | .issued _ pk => pk
   | .issuedV2 _ e pk => be32 e ++ pk
   | .envPubkey _ pk => pk
   | .envPubkeyV1 _ ts pk => be64 ts ++ pk
-  | .sealedEnvPubkey _ r a pk ts => be32 r ++ be32 a ++ pk ++ be64 ts
+  | .sealedEnvPubkey _ r a pk ts | .sealedEnvPubkeyHistorical _ r a pk ts =>
+    be32 r ++ be32 a ++ pk ++ be64 ts
 
 /-- App ids are 20 bytes; signed public keys are SEC1-compressed k256 (33 bytes) or X25519
 (32 bytes). -/
 def Signed.WellFormed : Signed → Prop
   | .issued app pk | .issuedV2 app _ pk => app.length = 20 ∧ pk.length = 33
-  | .envPubkey app pk | .envPubkeyV1 app _ pk | .sealedEnvPubkey app _ _ pk _ =>
-    app.length = 20 ∧ pk.length = 32
+  | .envPubkey app pk | .envPubkeyV1 app _ pk | .sealedEnvPubkey app _ _ pk _
+  | .sealedEnvPubkeyHistorical app _ _ pk _ => app.length = 20 ∧ pk.length = 32
 
 theorem preimage_eq (s : Signed) : s.preimage = (s.domain ++ ascii ":") ++ (s.app ++ s.body) := by
   cases s <;> simp [Signed.preimage, Signed.domain, Signed.app, Signed.body, signMessagePreimage,
     signMessageWithTimestampPreimage]
 
 def taggedDomains : List Bytes :=
-  [issuedDomain, issuedV2Domain, envPubkeyDomain, sealedEnvPubkeyDomain].map (· ++ ascii ":")
+  [issuedDomain, issuedV2Domain, envPubkeyDomain, sealedEnvPubkeyDomain,
+    sealedEnvPubkeyHistoricalDomain].map (· ++ ascii ":")
 
 /-- With the `:` separator the signing domains are prefix-free, although `dstack-kms-issued` is
 a prefix of `dstack-kms-issued-v2`. -/
@@ -417,7 +426,7 @@ theorem preimage_injective {s s' : Signed} (hw : s.WellFormed) (hw' : s'.WellFor
   cases s <;> cases s' <;>
     simp only [Signed.WellFormed, Signed.domain, Signed.app, Signed.body, Signed.issued.injEq,
       Signed.issuedV2.injEq, Signed.envPubkey.injEq, Signed.envPubkeyV1.injEq,
-      Signed.sealedEnvPubkey.injEq] at hw hw' hdom hr ⊢ <;>
+      Signed.sealedEnvPubkey.injEq, Signed.sealedEnvPubkeyHistorical.injEq] at hw hw' hdom hr ⊢ <;>
     first
     | exact absurd hdom (by decide)
     | skip
@@ -435,6 +444,10 @@ theorem preimage_injective {s s' : Signed} (hw : s.WellFormed) (hw' : s'.WellFor
   · omega
   · obtain ⟨ht, hpk⟩ := List.append_inj hb (by simp)
     exact ⟨rfl, be64_inj ht, hpk⟩
+  · obtain ⟨h1, ht⟩ := List.append_inj hb (by simp only [List.length_append, length_be32]; omega)
+    obtain ⟨h2, hpk⟩ := List.append_inj h1 (by simp only [List.length_append, length_be32])
+    obtain ⟨hr1, ha1⟩ := List.append_inj h2 (by simp)
+    exact ⟨rfl, be32_inj hr1, be32_inj ha1, hpk, be64_inj ht⟩
   · obtain ⟨h1, ht⟩ := List.append_inj hb (by simp only [List.length_append, length_be32]; omega)
     obtain ⟨h2, hpk⟩ := List.append_inj h1 (by simp only [List.length_append, length_be32])
     obtain ⟨hr1, ha1⟩ := List.append_inj h2 (by simp)

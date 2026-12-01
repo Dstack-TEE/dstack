@@ -12,14 +12,15 @@ use dstack_types::{
 use tracing::info;
 
 #[derive(Clone, Copy)]
-struct LocalMrConfigValues<'a> {
-    compose_hash: &'a [u8; 32],
-    gpu_policy_hash: &'a [u8; 32],
-    init_script_hashes: &'a [Vec<u8>],
-    app_id: &'a [u8; 20],
-    instance_id: &'a [u8],
-    key_provider: KeyProviderKind,
-    key_provider_id: &'a [u8],
+pub struct LocalMrConfigValues<'a> {
+    pub compose_hash: &'a [u8; 32],
+    pub gpu_policy_hash: &'a [u8; 32],
+    pub init_script_hashes: &'a [Vec<u8>],
+    pub app_id: &'a [u8; 20],
+    pub instance_id: &'a [u8],
+    pub key_provider: KeyProviderKind,
+    pub key_provider_id: &'a [u8],
+    pub app_epoch: Option<u32>,
 }
 
 // TDREPORT_STRUCT.TDINFO (offset 512): ATTRIBUTES, XFAM, MRTD, then MRCONFIGID.
@@ -65,26 +66,29 @@ fn read_snp_host_data() -> Result<[u8; 32]> {
 /// - app_id: [u8; 20]
 /// - key_provider_type: u8 // 0: none, 1: local, 2: kms, 3: tpm
 /// - key_provider_id: [u8] // KMS CA pubkey, local-sgx MR, or empty for none/tpm
-pub fn verify_mr_config_id(
-    compose_hash: &[u8; 32],
-    gpu_policy_hash: &[u8; 32],
-    init_script_hashes: &[Vec<u8>],
-    app_id: &[u8; 20],
-    instance_id: &[u8],
-    key_provider: KeyProviderKind,
-    key_provider_id: &[u8],
-) -> Result<()> {
+pub fn verify_mr_config_id(local: LocalMrConfigValues<'_>) -> Result<()> {
     let mode = detect_tee_variant().context("Failed to detect attestation mode")?;
-    let local = LocalMrConfigValues {
-        compose_hash,
-        gpu_policy_hash,
-        init_script_hashes,
-        app_id,
-        instance_id,
-        key_provider,
-        key_provider_id,
-    };
     verify_mr_config_id_for_mode(mode, local)
+}
+
+/// The host-supplied MrConfigV3 document, when the launch measurement binds it.
+pub fn bound_mr_config_v3() -> Result<Option<MrConfigV3>> {
+    let document = match detect_tee_variant().context("Failed to detect attestation mode")? {
+        TeeVariant::DstackAmdSevSnp => Some(read_snp_mr_config()?),
+        TeeVariant::DstackAwsNitroTpm | TeeVariant::DstackNitroEnclave => None,
+        _ => {
+            let (mr_config_id, document) = read_tdx_mr_config()?;
+            if let Some(document) = &document {
+                if MrConfigV3::tdx_mr_config_id_from_document(document) != mr_config_id {
+                    bail!("Invalid mr_config_id");
+                }
+            }
+            document
+        }
+    };
+    document
+        .map(|document| MrConfigV3::from_document(&document).context("Invalid mr_config document"))
+        .transpose()
 }
 
 fn verify_mr_config_id_for_mode(mode: TeeVariant, local: LocalMrConfigValues<'_>) -> Result<()> {
@@ -101,15 +105,21 @@ fn verify_mr_config_id_for_mode(mode: TeeVariant, local: LocalMrConfigValues<'_>
     }
 }
 
-fn verify_tdx_mr_config_id(local: LocalMrConfigValues<'_>) -> Result<()> {
-    let read_mr_config_id = read_mr_config_id().context("Failed to read mr_config_id")?;
-    info!("mr_config_id: {}", hex::encode(read_mr_config_id));
-    let mr_config_document = if read_mr_config_id[0] == 3 {
+/// TDX MR_CONFIG_ID, and the MrConfigV3 document it names, if any.
+fn read_tdx_mr_config() -> Result<([u8; 48], Option<String>)> {
+    let mr_config_id = read_mr_config_id().context("Failed to read mr_config_id")?;
+    info!("mr_config_id: {}", hex::encode(mr_config_id));
+    let mr_config_document = if mr_config_id[0] == 3 {
         Some(read_mr_config_document().context("Failed to read mr_config")?)
     } else {
         None
     };
-    verify_tdx_mr_config_id_value(read_mr_config_id, mr_config_document.as_deref(), local)
+    Ok((mr_config_id, mr_config_document))
+}
+
+fn verify_tdx_mr_config_id(local: LocalMrConfigValues<'_>) -> Result<()> {
+    let (mr_config_id, mr_config_document) = read_tdx_mr_config()?;
+    verify_tdx_mr_config_id_value(mr_config_id, mr_config_document.as_deref(), local)
 }
 
 fn verify_tdx_mr_config_id_value(
@@ -146,13 +156,23 @@ fn verify_tdx_mr_config_id_value(
     Ok(())
 }
 
-fn verify_snp_mr_config(local: LocalMrConfigValues<'_>) -> Result<()> {
+/// The SNP MrConfigV3 document, checked against HOST_DATA.
+fn read_snp_mr_config() -> Result<String> {
     let mr_config_document = read_mr_config_document().context("Failed to read SNP mr_config")?;
-    verify_mr_config_v3_document(&mr_config_document, local)?;
     let read_host_data = read_snp_host_data().context("Failed to read SNP HOST_DATA")?;
     info!("snp host_data: {}", hex::encode(read_host_data));
     if MrConfigV3::snp_host_data_from_document(&mr_config_document) != read_host_data {
         bail!("Invalid SNP HOST_DATA");
+    }
+    Ok(mr_config_document)
+}
+
+fn verify_snp_mr_config(local: LocalMrConfigValues<'_>) -> Result<()> {
+    let mr_config = verify_mr_config_v3_document(&read_snp_mr_config()?, local)?;
+    // SEV-SNP has no runtime register, so the document is the only place that
+    // can record which app epoch the KMS served.
+    if local.key_provider == KeyProviderKind::Kms && mr_config.app_epoch.is_none() {
+        bail!("amd sev-snp mr_config must pin app_epoch for the KMS key provider");
     }
     Ok(())
 }
@@ -197,6 +217,9 @@ fn verify_mr_config_v3_document(
             bail!("Invalid mr_config key_provider_id");
         }
     }
+    if mr_config.app_epoch.is_some() && mr_config.app_epoch != local.app_epoch {
+        bail!("Invalid mr_config app_epoch");
+    }
     Ok(mr_config)
 }
 
@@ -237,6 +260,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::Kms,
             key_provider_id: &key_provider_id,
+            app_epoch: None,
         };
 
         verify_tdx_mr_config_id_value(mr_config.to_tdx_mr_config_id(), Some(&document), local)
@@ -267,6 +291,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::Kms,
             key_provider_id: &key_provider_id,
+            app_epoch: None,
         };
 
         match verify_mr_config_v3_document(&document, local) {
@@ -299,6 +324,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::Kms,
             key_provider_id: &key_provider_id,
+            app_epoch: None,
         };
 
         verify_mr_config_v3_document(&document, local)?;
@@ -326,6 +352,7 @@ mod tests {
             instance_id,
             key_provider: KeyProviderKind::Kms,
             key_provider_id: &[],
+            app_epoch: None,
         };
 
         assert!(verify_mr_config_v3_document(&document, local(&[0x44u8; 20])).is_err());
@@ -357,6 +384,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::Kms,
             key_provider_id: &key_provider_id,
+            app_epoch: None,
         };
 
         match verify_mr_config_v3_document(&document, local) {
@@ -391,6 +419,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::Kms,
             key_provider_id: &key_provider_id,
+            app_epoch: None,
         };
 
         verify_tdx_mr_config_id_value(mr_config.to_tdx_mr_config_id(), Some(&document), local)
@@ -422,6 +451,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::None,
             key_provider_id: &[],
+            app_epoch: None,
         };
 
         assert!(verify_mr_config_v3_document(&document, local)
@@ -457,6 +487,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::None,
             key_provider_id: &[],
+            app_epoch: None,
         };
 
         verify_mr_config_v3_document(&document.to_string(), local_without_scripts).unwrap();
@@ -467,6 +498,40 @@ mod tests {
             ..local_without_scripts
         };
         verify_mr_config_v3_document(&document.to_string(), local_with_script).unwrap();
+    }
+
+    #[test]
+    fn mr_config_v3_document_must_match_pinned_app_epoch() {
+        let compose_hash = [0x22u8; 32];
+        let app_id = [0x11u8; 20];
+        let document = MrConfigV3::new(
+            app_id.to_vec(),
+            compose_hash.to_vec(),
+            None,
+            KeyProviderKind::Kms,
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_app_epoch(Some(2))
+        .to_canonical_json();
+        let local = |app_epoch| LocalMrConfigValues {
+            compose_hash: &compose_hash,
+            gpu_policy_hash: &[0x55u8; 32],
+            init_script_hashes: &[],
+            app_id: &app_id,
+            instance_id: &[],
+            key_provider: KeyProviderKind::Kms,
+            key_provider_id: &[],
+            app_epoch,
+        };
+
+        assert!(verify_mr_config_v3_document(&document, local(Some(2))).is_ok());
+        for app_epoch in [Some(1), None] {
+            assert!(verify_mr_config_v3_document(&document, local(app_epoch))
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid mr_config app_epoch"));
+        }
     }
 
     #[test]
@@ -483,6 +548,7 @@ mod tests {
             instance_id: &instance_id,
             key_provider: KeyProviderKind::None,
             key_provider_id: &[],
+            app_epoch: None,
         };
 
         verify_mr_config_id_for_mode(TeeVariant::DstackNitroEnclave, local)

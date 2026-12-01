@@ -6,13 +6,15 @@
 
 use anyhow::{bail, Context, Result};
 use base64::prelude::*;
+use dstack_kms_rpc::{kms_client::KmsClient, SealedEnvPubKeyRequest};
 use dstack_types::mr_config::{MrConfig, MrConfigV3};
-use dstack_types::{gpu_policy_hash, AppCompose};
+use dstack_types::{gpu_policy_hash, AppCompose, TeeVariant};
 use fs_err as fs;
+use ra_rpc::client::RaClient;
 use sha2::{Digest, Sha256};
 
-use super::{GpuConfig, Manifest, VmWorkDir};
-use crate::config::{CvmConfig, CvmPlatform};
+use super::{GpuConfig, ImageInfo, Manifest, VmWorkDir};
+use crate::config::{Config, CvmConfig, CvmPlatform};
 
 fn bind_init_script_hashes(mut mr_config: MrConfigV3, app_compose: &AppCompose) -> MrConfigV3 {
     if app_compose.manifest_version_u32().unwrap_or_default() >= 3 {
@@ -25,6 +27,9 @@ fn bind_init_script_hashes(mut mr_config: MrConfigV3, app_compose: &AppCompose) 
     }
     mr_config
 }
+
+pub(super) const MR_CONFIG_V3_REQUIRED: &str =
+    "key provider ID and app epoch pins require MrConfigV3, but use_mrconfigid is disabled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MrConfigVersion {
@@ -44,13 +49,12 @@ pub(super) fn mr_config_version(
     if manifest.no_tee {
         return Ok(None);
     }
+    let has_pins = has_key_provider_id || manifest.app_epoch.is_some();
     match platform {
         CvmPlatform::AmdSevSnp => Ok(Some(MrConfigVersion::V3)),
-        CvmPlatform::Tdx if has_key_provider_id && !use_mrconfigid => {
-            bail!("key provider ID requires MrConfigV3, but use_mrconfigid is disabled")
-        }
+        CvmPlatform::Tdx if has_pins && !use_mrconfigid => bail!(MR_CONFIG_V3_REQUIRED),
         CvmPlatform::Tdx if !use_mrconfigid => Ok(None),
-        CvmPlatform::Tdx if has_key_provider_id => Ok(Some(MrConfigVersion::V3)),
+        CvmPlatform::Tdx if has_pins => Ok(Some(MrConfigVersion::V3)),
         CvmPlatform::Tdx => Ok(Some(MrConfigVersion::V1)),
     }
 }
@@ -101,31 +105,136 @@ pub(super) fn snp_host_data(workdir: &VmWorkDir) -> Result<String> {
     Ok(BASE64_STANDARD.encode(MrConfigV3::snp_host_data_from_document(&document)))
 }
 
+/// The MrConfig version of a launch, refusing an app epoch pin it cannot bind.
+fn launch_mr_config_version(
+    manifest: &Manifest,
+    config: &CvmConfig,
+    app_compose: &AppCompose,
+) -> Result<Option<MrConfigVersion>> {
+    let version = mr_config_version(
+        manifest,
+        config.resolved_platform(),
+        config.use_mrconfigid,
+        !app_compose.key_provider_id.is_empty(),
+    )?;
+    if manifest.app_epoch.is_some() {
+        if !app_compose.key_provider().is_kms() {
+            bail!("an app epoch pin requires the KMS key provider");
+        }
+        if version != Some(MrConfigVersion::V3) {
+            bail!("an app epoch pin requires a TEE launch that binds MrConfigV3");
+        }
+    }
+    Ok(version)
+}
+
+fn is_snp_launch(manifest: &Manifest, platform: CvmPlatform) -> bool {
+    manifest.simulated_tee == Some(TeeVariant::DstackAmdSevSnp)
+        || (!manifest.no_tee && platform == CvmPlatform::AmdSevSnp)
+}
+
+/// The app epoch a launch binds in MrConfigV3: the pin, or on SEV-SNP with KMS
+/// keys the KMS's current app epoch, since SEV-SNP has no runtime register to
+/// measure the epoch the guest is served. Images predating the field get none.
+pub(crate) async fn launch_app_epoch(
+    manifest: &Manifest,
+    config: &Config,
+    app_compose: &AppCompose,
+    image: &ImageInfo,
+) -> Result<Option<u32>> {
+    if !image.app_epoch_pin {
+        if manifest.app_epoch.is_some() {
+            bail!("image {:?} does not support app epoch pins", manifest.image);
+        }
+        return Ok(None);
+    }
+    if manifest.app_epoch.is_some()
+        || !app_compose.key_provider().is_kms()
+        || !is_snp_launch(manifest, config.cvm.resolved_platform())
+    {
+        return Ok(manifest.app_epoch);
+    }
+    let kms_urls = if manifest.kms_urls.is_empty() {
+        &config.cvm.kms_urls
+    } else {
+        &manifest.kms_urls
+    };
+    if kms_urls.is_empty() {
+        bail!("an amd sev-snp launch with KMS keys needs a KMS URL to read the app epoch");
+    }
+    let app_id = hex::decode(&manifest.app_id).context("invalid app ID")?;
+    let mut errors = vec![];
+    for url in kms_urls {
+        // The answer needs no authentication: it is measured, and the KMS
+        // policy decides whether the epoch may serve this instance. The URL is
+        // the one the guest derives (`kms_rpc_url` in dstack-util).
+        let base = url.trim_end_matches('/');
+        let url = if base.ends_with("/prpc") {
+            base.to_string()
+        } else {
+            format!("{base}/prpc")
+        };
+        let request = SealedEnvPubKeyRequest {
+            app_id: app_id.clone(),
+            app_epoch: None,
+        };
+        let response = async {
+            KmsClient::new(RaClient::new(url.clone(), true)?)
+                .get_sealed_env_pub_key(request)
+                .await
+        };
+        match response.await {
+            Ok(response) => return Ok(Some(response.app_epoch)),
+            Err(err) => errors.push(format!("{url}: {err:#}")),
+        }
+    }
+    bail!(
+        "failed to read the current app epoch from the KMS: {}",
+        errors.join("; ")
+    )
+}
+
+/// Refuse an app epoch pin at deployment rather than at the next launch.
+pub(crate) fn validate_app_epoch_pin(
+    manifest: &Manifest,
+    config: &CvmConfig,
+    compose_file: &str,
+) -> Result<()> {
+    if manifest.app_epoch.is_none() {
+        return Ok(());
+    }
+    let app_compose: AppCompose =
+        serde_json::from_str(compose_file).context("invalid app compose")?;
+    launch_mr_config_version(manifest, config, &app_compose).map(drop)
+}
+
 impl VmWorkDir {
+    /// `app_epoch` is what [`launch_app_epoch`] resolved for this launch.
     pub(crate) fn prepare_mr_config(
         &self,
         manifest: &Manifest,
         config: &CvmConfig,
         app_compose: &AppCompose,
+        app_epoch: Option<u32>,
     ) -> Result<Option<String>> {
-        let version = mr_config_version(
-            manifest,
-            config.resolved_platform(),
-            config.use_mrconfigid,
-            !app_compose.key_provider_id.is_empty(),
-        )?;
-        match version {
+        match launch_mr_config_version(manifest, config, app_compose)? {
             Some(MrConfigVersion::V3) => self
                 .prepare_mr_config_v3(
                     app_compose,
                     manifest.gpus.as_ref().is_some_and(GpuConfig::has_gpus),
+                    app_epoch,
                 )
                 .map(Some),
             Some(MrConfigVersion::V1) | None => Ok(None),
         }
     }
 
-    fn prepare_mr_config_v3(&self, app_compose: &AppCompose, has_gpus: bool) -> Result<String> {
+    fn prepare_mr_config_v3(
+        &self,
+        app_compose: &AppCompose,
+        has_gpus: bool,
+        app_epoch: Option<u32>,
+    ) -> Result<String> {
         let compose_hash = self
             .app_compose_hash()
             .context("failed to get compose hash")?;
@@ -189,7 +298,8 @@ impl VmWorkDir {
             app_compose.key_provider(),
             app_compose.key_provider_id.clone(),
             instance_id,
-        );
+        )
+        .with_app_epoch(app_epoch);
         Ok(bind_init_script_hashes(mr_config, app_compose).to_canonical_json())
     }
 }
@@ -218,7 +328,7 @@ mod tests {
             "snp_sealing": {"version": 1, "tcb_version": "257"}
         });
         fs::write(workdir.instance_info_path(), original.to_string()).unwrap();
-        workdir.prepare_mr_config_v3(&compose, false).unwrap();
+        workdir.prepare_mr_config_v3(&compose, false, None).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(workdir.instance_info_path()).unwrap()).unwrap();
         assert_eq!(saved["snp_sealing"], original["snp_sealing"]);

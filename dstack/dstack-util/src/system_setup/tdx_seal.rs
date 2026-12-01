@@ -47,7 +47,7 @@ impl Stage0<'_> {
         if detect_tee_variant()? != TeeVariant::DstackTdx {
             bail!("the tdx-seal key provider requires a dstack TDX guest");
         }
-        self.verify_app_config(app_info, KeyProviderKind::TdxSeal, &[])?;
+        self.verify_app_config(app_info, KeyProviderKind::TdxSeal, &[], None)?;
         let disk_initialized = self.sealed_disk_initialized(KeyProviderKind::TdxSeal)?;
         let parameters = parameters_for_boot(
             app_info.instance_info.tdx_sealing,

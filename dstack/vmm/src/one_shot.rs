@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::app::{
-    make_sys_config, needs_netd_interface, resolved_networks, settle_vhost,
+    launch_app_epoch, make_sys_config, needs_netd_interface, resolved_networks, settle_vhost,
     simulator_config_for_manifest, sync_tee_simulator_config, Image, VmConfig, VmWorkDir,
 };
 use crate::config::Config;
@@ -241,8 +241,9 @@ Compose file content (first 200 chars):
     let app_compose = vm_work_dir
         .app_compose()
         .context("Failed to get app compose")?;
+    let app_epoch = launch_app_epoch(&manifest, &config, &app_compose, &image.info).await?;
     let mr_config = vm_work_dir
-        .prepare_mr_config(&manifest, &config.cvm, &app_compose)
+        .prepare_mr_config(&manifest, &config.cvm, &app_compose, app_epoch)
         .context("Failed to prepare mr_config")?;
     let sys_config_str = make_sys_config(
         &config,

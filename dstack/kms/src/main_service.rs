@@ -14,8 +14,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use dstack_kms_rpc::{
     kms_server::{KmsRpc, KmsServer},
     AppId, AppKeyResponse, BootstrapResponse, GetAppKeyRequest, GetKmsKeyRequest, GetMetaResponse,
-    GetTempCaCertResponse, KmsKeyResponse, KmsKeys, PublicKeyResponse, SealedEnvPubKeyResponse,
-    SignCertRequest, SignCertResponse,
+    GetTempCaCertResponse, KmsKeyResponse, KmsKeys, PublicKeyResponse, SealedEnvPubKeyRequest,
+    SealedEnvPubKeyResponse, SignCertRequest, SignCertResponse,
 };
 use dstack_verifier::{CvmVerifier, VerificationDetails};
 use fs_err as fs;
@@ -595,6 +595,71 @@ impl RpcHandler {
         self.state.self_allowed.contains_key(&operation)
     }
 
+    /// Sign `csr` for the CVM `attestation` was verified to describe.
+    async fn sign_attested_csr(
+        &self,
+        csr: &CertSigningRequestV2,
+        attestation: &VerifiedAttestation,
+        request: &SignCertRequest,
+        cached: bool,
+    ) -> Result<SignCertResponse> {
+        let auth_api = &self.state.config.auth_api;
+        let boot_info = auth_api
+            .boot_info(attestation, true, &request.vm_config)
+            .await?;
+        let result = async {
+            // The epoch the CVM booted with, as its measurement records it, so the
+            // requester cannot choose; the current one where nothing records it.
+            let measured_app_epoch = attestation.decode_app_epoch()?;
+            let app_info = self
+                .ensure_app_attestation_allowed(
+                    attestation,
+                    boot_info.clone(),
+                    &request.vm_config,
+                    &request.launch_ticket,
+                    Operation::AppGetCert,
+                    RequestedAppEpochs {
+                        root: None,
+                        app: measured_app_epoch,
+                    },
+                )
+                .await?;
+            ensure_key_release_allowed(&app_info.boot_info, (&self.state.config).into())?;
+            let root = self.state.epoch_root(app_info.root_epoch)?;
+            let app_ca =
+                self.derive_app_ca(&app_info.boot_info.app_id, root, app_info.app_epoch)?;
+            // Stamp the identity verified above, not the requester's own claims.
+            // Runtime measurements (`false`) are what certificates have always carried.
+            let cert_app_info = attestation
+                .decode_app_info_ex(false, &request.vm_config)
+                .context("Failed to decode the verified app info")?;
+            let cert = app_ca
+                .sign_csr(
+                    csr,
+                    Some(&cert_app_info),
+                    Some(app_info.app_epoch),
+                    "app:custom",
+                )
+                .context("Failed to sign certificate")?;
+            self.audit_key_release(
+                KeyRelease::AppCert,
+                &app_info.boot_info,
+                &format!("root current app {}", epoch_label(measured_app_epoch)),
+                &format!("root {} app {}", app_info.root_epoch, app_info.app_epoch),
+                cached,
+            );
+            Ok(SignCertResponse {
+                certificate_chain: vec![
+                    cert.pem(),
+                    app_ca.pem_cert.clone(),
+                    root.ca.pem_cert.clone(),
+                ],
+            })
+        }
+        .await;
+        self.audit_denial(KeyRelease::AppCert, &boot_info, result)
+    }
+
     pub(crate) async fn handover_keys(
         self,
         release: KeyRelease,
@@ -632,6 +697,11 @@ impl RpcHandler {
                 .collect(),
         })
     }
+}
+
+/// An epoch selector for the audit log.
+fn epoch_label(epoch: Option<u32>) -> String {
+    epoch.map_or("current".into(), |epoch| epoch.to_string())
 }
 
 #[derive(Default)]
@@ -926,14 +996,13 @@ impl KmsRpc for RpcHandler {
             ensure_key_release_allowed(&boot_info, (&self.state.config).into())?;
             let root = self.state.epoch_root(root_epoch)?;
             let keys = derive_app_keys(root, &boot_info.app_id, &boot_info.instance_id, app_epoch)?;
-            let epoch = |epoch: Option<u32>| epoch.map_or("current".into(), |e| e.to_string());
             self.audit_key_release(
                 KeyRelease::AppKey,
                 &boot_info,
                 &format!(
                     "root {} app {}",
-                    epoch(request.root_epoch),
-                    epoch(request.app_epoch)
+                    epoch_label(request.root_epoch),
+                    epoch_label(request.app_epoch)
                 ),
                 &format!("root {root_epoch} app {app_epoch}"),
                 cached,
@@ -1012,12 +1081,19 @@ impl KmsRpc for RpcHandler {
         result
     }
 
-    async fn get_sealed_env_pub_key(self, request: AppId) -> Result<SealedEnvPubKeyResponse> {
+    async fn get_sealed_env_pub_key(
+        self,
+        request: SealedEnvPubKeyRequest,
+    ) -> Result<SealedEnvPubKeyResponse> {
         ensure_app_id_len(&request.app_id)?;
         let result = async {
             let epoch = self.ensure_self_allowed(Operation::KmsServe).await?;
             let root = self.state.epoch_root(epoch)?;
-            let app_epoch = self.state.app_epoch(&request.app_id).await?;
+            let current = self.state.app_epoch(&request.app_id).await?;
+            let app_epoch = request.app_epoch.unwrap_or(current);
+            if app_epoch > current {
+                bail!("app epoch {app_epoch} is beyond the current app epoch {current}");
+            }
             let secret = derive_sealed_env_key(root, &request.app_id, app_epoch)?;
             let public_key =
                 x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
@@ -1030,12 +1106,14 @@ impl KmsRpc for RpcHandler {
             message.extend_from_slice(&app_epoch.to_be_bytes());
             message.extend_from_slice(&public_key);
             message.extend_from_slice(&timestamp.to_be_bytes());
-            let signature = sign_message(
-                &root.k256,
-                b"dstack-sealed-env-pubkey-v1",
-                &request.app_id,
-                &message,
-            )?;
+            // An older epoch's key may be retired. A distinct tag keeps verifiers
+            // that expect the current key from accepting it.
+            let prefix: &[u8] = if app_epoch == current {
+                b"dstack-sealed-env-pubkey-v1"
+            } else {
+                b"dstack-sealed-env-pubkey-historical-v1"
+            };
+            let signature = sign_message(&root.k256, prefix, &request.app_id, &message)?;
             Ok(SealedEnvPubKeyResponse {
                 public_key: public_key.to_vec(),
                 root_epoch: epoch,
@@ -1136,50 +1214,8 @@ impl KmsRpc for RpcHandler {
             .verify_with_ra_pubkey(&csr.pubkey, &self.state.attestation_verifier)
             .await
             .context("Quote verification failed")?;
-        let auth_api = &self.state.config.auth_api;
-        let boot_info = auth_api
-            .boot_info(&attestation, true, &request.vm_config)
-            .await?;
-        let result = async {
-            let app_info = self
-                .ensure_app_attestation_allowed(
-                    &attestation,
-                    boot_info.clone(),
-                    &request.vm_config,
-                    &request.launch_ticket,
-                    Operation::AppGetCert,
-                    RequestedAppEpochs::default(),
-                )
-                .await?;
-            ensure_key_release_allowed(&app_info.boot_info, (&self.state.config).into())?;
-            let root = self.state.epoch_root(app_info.root_epoch)?;
-            let app_ca =
-                self.derive_app_ca(&app_info.boot_info.app_id, root, app_info.app_epoch)?;
-            // Stamp the identity verified above, not the requester's own claims.
-            // Runtime measurements (`false`) are what certificates have always carried.
-            let cert_app_info = attestation
-                .decode_app_info_ex(false, &request.vm_config)
-                .context("Failed to decode the verified app info")?;
-            let cert = app_ca
-                .sign_csr(&csr, Some(&cert_app_info), "app:custom")
-                .context("Failed to sign certificate")?;
-            self.audit_key_release(
-                KeyRelease::AppCert,
-                &app_info.boot_info,
-                "current",
-                &format!("root {} app {}", app_info.root_epoch, app_info.app_epoch),
-                cached,
-            );
-            Ok(SignCertResponse {
-                certificate_chain: vec![
-                    cert.pem(),
-                    app_ca.pem_cert.clone(),
-                    root.ca.pem_cert.clone(),
-                ],
-            })
-        }
-        .await;
-        self.audit_denial(KeyRelease::AppCert, &boot_info, result)
+        self.sign_attested_csr(&csr, &attestation, &request, cached)
+            .await
     }
 }
 
@@ -2553,12 +2589,9 @@ mod tests {
         Vec<(String, serde_json::Value)>,
         KmsState,
     ) {
-        use ra_tls::{
-            attestation::{
-                Attestation, AttestationQuote, AttestationVerifierConfig, DstackNitroQuote,
-                QuoteContentType, RootCaPaths,
-            },
-            cert::{CertConfigV2, Csr},
+        use ra_tls::attestation::{
+            Attestation, AttestationQuote, AttestationVerifierConfig, DstackNitroQuote,
+            QuoteContentType, RootCaPaths,
         };
         let dir = tempfile::tempdir().unwrap();
         let attester = mock_attestation::nsm::NsmGenerator::new().unwrap();
@@ -2595,30 +2628,9 @@ mod tests {
             report: (),
         }
         .into_versioned();
-        let csr = CertSigningRequestV2 {
-            confirm: "please sign cert:".into(),
-            pubkey,
-            config: CertConfigV2 {
-                org_name: None,
-                subject: "app.test".into(),
-                subject_alt_names: vec![],
-                usage_server_auth: true,
-                usage_client_auth: false,
-                ext_quote: false,
-                ext_app_info: false,
-                not_before: None,
-                not_after: None,
-            },
-            attestation,
-        };
-        let request = SignCertRequest {
-            api_version: 2,
-            signature: csr.signed_by(&key).unwrap(),
-            csr: csr.to_vec(),
-            vm_config: serde_json::json!({ "os_image_hash": hex::encode(os_image_hash) })
-                .to_string(),
-            ..Default::default()
-        };
+        let vm_config =
+            serde_json::json!({ "os_image_hash": hex::encode(os_image_hash) }).to_string();
+        let (_, request) = cert_request(&key, attestation, vm_config);
         let result = RpcHandler {
             state: state.clone(),
             attestation: None,
@@ -2641,6 +2653,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pem_public_key(&chain[1]), app_ca_key.public_key_der());
+        assert_eq!(leaf_app_epoch(&chain[0]), Some(1));
 
         let [(_, self_check), (route, check)] = &requests[..] else {
             panic!("unexpected auth API requests: {requests:?}");
@@ -2652,6 +2665,133 @@ mod tests {
         assert!(check.get("requestedAppEpoch").is_none());
         let metrics = state.metrics().render_prometheus();
         assert!(released(&metrics, "app_get_cert", 1), "{metrics}");
+    }
+
+    fn cert_request(
+        key: &KeyPair,
+        attestation: ra_tls::attestation::VersionedAttestation,
+        vm_config: String,
+    ) -> (CertSigningRequestV2, SignCertRequest) {
+        use ra_tls::cert::{CertConfigV2, Csr};
+        let csr = CertSigningRequestV2 {
+            confirm: "please sign cert:".into(),
+            pubkey: key.public_key_der(),
+            config: CertConfigV2 {
+                org_name: None,
+                subject: "app.test".into(),
+                subject_alt_names: vec![],
+                usage_server_auth: true,
+                usage_client_auth: false,
+                ext_quote: false,
+                ext_app_info: false,
+                not_before: None,
+                not_after: None,
+            },
+            attestation,
+        };
+        let request = SignCertRequest {
+            api_version: 2,
+            signature: csr.signed_by(key).unwrap(),
+            csr: csr.to_vec(),
+            vm_config,
+            ..Default::default()
+        };
+        (csr, request)
+    }
+
+    /// Sign a certificate for a verified SNP caller whose MrConfigV3 binds
+    /// `app_epoch`, while the auth API reports root and app epoch 1 as current.
+    async fn snp_sign_cert(
+        allowed: bool,
+        app_epoch: Option<u32>,
+    ) -> (
+        Result<SignCertResponse>,
+        Vec<(String, serde_json::Value)>,
+        KmsState,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, server) = rotated_kms(dir.path(), &[allowed], |config| {
+            config.sev_snp_key_release = true
+        })
+        .await;
+        let input = valid_snp_measurement_input();
+        let mr_config = valid_snp_mr_config().with_app_epoch(app_epoch);
+        let vm_config = snp_vm_config(&input, &mr_config);
+        let measurement = compute_expected_measurement(&input).unwrap();
+        let mut attestation = verified_snp_attestation_with_config(
+            measurement,
+            [0xab; 64],
+            vm_config.clone(),
+            &mr_config,
+        );
+        // The certificate carries app info decoded from the raw report.
+        let ra_tls::attestation::AttestationQuote::DstackAmdSevSnp(quote) = &mut attestation.quote
+        else {
+            unreachable!();
+        };
+        quote.report = mock_attestation::sev_snp::SevSnpGenerator::new()
+            .unwrap()
+            .attest_with_measurement(
+                attestation.report_data,
+                mr_config.to_snp_host_data(),
+                measurement,
+            )
+            .unwrap()
+            .report;
+        let unverified = ra_tls::attestation::Attestation {
+            quote: attestation.quote.clone(),
+            runtime_events: vec![],
+            report_data: attestation.report_data,
+            config: attestation.config.clone(),
+            report: (),
+        }
+        .into_versioned();
+        let key = KeyPair::generate_for(&ra_tls::rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let (csr, request) = cert_request(&key, unverified, vm_config);
+        let handler = RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        };
+        let result = handler
+            .sign_attested_csr(&csr, &attestation, &request, false)
+            .await;
+        (result, auth_requests(server), state)
+    }
+
+    #[rocket::async_test]
+    async fn sign_cert_issues_from_the_measured_app_epoch() {
+        let (result, requests, state) = snp_sign_cert(true, Some(0)).await;
+        let chain = result.unwrap().certificate_chain;
+        let app_ca_key = kdf::derive_p256_key_pair(
+            &state.epoch_root(1).unwrap().ca.key,
+            &[&[0x11; 20][..], b"app-ca", &app_epoch_context(0)],
+        )
+        .unwrap();
+        assert_eq!(pem_public_key(&chain[1]), app_ca_key.public_key_der());
+        assert_eq!(leaf_app_epoch(&chain[0]), Some(0));
+        let [(route, check)] = &requests[..] else {
+            panic!("unexpected auth API requests: {requests:?}");
+        };
+        assert_eq!(route, "/authorizeApp");
+        assert_eq!(check["requestedAppEpoch"], 0);
+
+        // The backend denies a measured epoch whose policy row was revoked.
+        let (result, requests, _) = snp_sign_cert(false, Some(0)).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("Authorization denied"), "{err}");
+        assert_eq!(requests[0].1["requestedAppEpoch"], 0);
+
+        // A measured epoch beyond the current one is refused.
+        let (result, _, _) = snp_sign_cert(true, Some(2)).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("requested app epoch is not active"), "{err}");
+    }
+
+    fn leaf_app_epoch(pem: &str) -> Option<u32> {
+        use ra_tls::traits::CertExt;
+        let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+        pem.parse_x509().unwrap().get_app_epoch().unwrap()
     }
 
     #[rocket::async_test]
@@ -2680,13 +2820,20 @@ mod tests {
             attestation: None,
             remote_endpoint: None,
         };
-        let request = AppId {
-            app_id: vec![0x11; 20],
-        };
+        let app_id = vec![0x11; 20];
         let result = if sealed {
-            handler.get_sealed_env_pub_key(request).await.map(drop)
+            handler
+                .get_sealed_env_pub_key(SealedEnvPubKeyRequest {
+                    app_id,
+                    app_epoch: None,
+                })
+                .await
+                .map(drop)
         } else {
-            handler.get_app_env_encrypt_pub_key(request).await.map(drop)
+            handler
+                .get_app_env_encrypt_pub_key(AppId { app_id })
+                .await
+                .map(drop)
         };
         let requests = auth_requests(server);
         assert_eq!(requests[1].0, format!("/app/0x{}", "11".repeat(20)));
@@ -2731,8 +2878,9 @@ mod tests {
             attestation: None,
             remote_endpoint: None,
         }
-        .get_sealed_env_pub_key(AppId {
+        .get_sealed_env_pub_key(SealedEnvPubKeyRequest {
             app_id: app_id.to_vec(),
+            app_epoch: None,
         })
         .await
         .unwrap();
@@ -2760,6 +2908,55 @@ mod tests {
         .unwrap();
         // The recoverable signature is deterministic (RFC 6979).
         assert_eq!(response.signature, signature);
+    }
+
+    #[rocket::async_test]
+    async fn sealed_env_pub_key_at_an_older_app_epoch() {
+        let request = |app_epoch| async move {
+            let (url, server) =
+                upgrade_authority::tests::serve(vec![AUTH_API_INFO, r#"{"currentAppEpoch":1}"#]);
+            let dir = tempfile::tempdir().unwrap();
+            let state = kms_state(dir.path(), &url);
+            let result = RpcHandler {
+                state: state.clone(),
+                attestation: None,
+                remote_endpoint: None,
+            }
+            .get_sealed_env_pub_key(SealedEnvPubKeyRequest {
+                app_id: vec![0x11; 20],
+                app_epoch,
+            })
+            .await;
+            auth_requests(server);
+            (result, state)
+        };
+        let (response, state) = request(Some(0)).await;
+        let response = response.unwrap();
+        assert_eq!(response.app_epoch, 0);
+        let root = state.epoch_root(0).unwrap();
+        let secret = derive_sealed_env_key(root, &[0x11; 20], 0).unwrap();
+        let public_key =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
+        assert_eq!(response.public_key, public_key);
+        let message = [
+            &0u32.to_be_bytes()[..],
+            &0u32.to_be_bytes(),
+            &public_key,
+            &response.timestamp.to_be_bytes(),
+        ]
+        .concat();
+        let signature = |prefix: &[u8]| sign_message(&root.k256, prefix, &[0x11; 20], &message);
+        assert_eq!(
+            response.signature,
+            signature(b"dstack-sealed-env-pubkey-historical-v1").unwrap()
+        );
+        assert_ne!(
+            response.signature,
+            signature(b"dstack-sealed-env-pubkey-v1").unwrap()
+        );
+
+        let err = request(Some(2)).await.0.unwrap_err();
+        assert!(format!("{err:#}").contains("beyond the current"), "{err:#}");
     }
 
     #[rocket::async_test]

@@ -296,6 +296,7 @@ Deploy your application with the compose file:
 - `--gateway-url`: Gateway server URL
 - `--stopped`: Create VM in stopped state (requires dstack-vmm >= 0.5.4)
 - `--launch-ticket-file`: File holding the launch ticket the guest presents to the KMS (see below)
+- `--app-epoch`: Pin the app key epoch the guest requests from the KMS; `update --app-epoch N` changes the pin and `update --no-app-epoch` removes it (see [app key epochs](app-key-epochs.md#measurement))
 
 #### Launch Tickets
 

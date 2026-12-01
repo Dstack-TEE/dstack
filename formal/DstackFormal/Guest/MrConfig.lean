@@ -26,7 +26,9 @@ Proven:
 * `v3_document_bound`: under an injective SHA-256 the attested register fixes
   the accepted document. `v3_optional_fields_unchecked`: fields omitted from a
   V3 document are not compared (`app_id`, `gpu_policy_hash`, `init_script_hashes`,
-  `key_provider_id`), while an omitted `instance_id` means empty.
+  `key_provider_id`, `app_epoch`), while an omitted `instance_id` means empty.
+  A present `app_epoch` pin is accepted only if it equals the local app epoch,
+  which is `some` only for KMS keys (`docOk_iff`).
 
 Assumptions: hashes are parameters; injectivity is an explicit hypothesis.
 Modeling gaps: `serde_json` document parsing is a parameter `parseDoc`; reading
@@ -143,6 +145,8 @@ structure Local where
   instanceId : Bytes
   keyProvider : KeyProviderKind
   keyProviderId : Bytes
+  /-- The served KMS app epoch; `none` for other key providers. -/
+  appEpoch : Option UInt32
 
 /-- `MrConfigV3` after deserialization. -/
 structure MrConfigV3 where
@@ -154,6 +158,7 @@ structure MrConfigV3 where
   keyProviderId : Option Bytes
   instanceId : Option Bytes
   initScriptHashes : Option (List Bytes)
+  appEpoch : Option UInt32
 
 /-- The comparisons of `verify_mr_config_v3_document`, in order. -/
 def docOk (m : MrConfigV3) (l : Local) : Bool :=
@@ -163,7 +168,8 @@ def docOk (m : MrConfigV3) (l : Local) : Bool :=
   m.appId.all (· == l.appId) &&
   m.instanceId.getD [] == l.instanceId &&
   m.keyProvider == l.keyProvider &&
-  m.keyProviderId.all (· == l.keyProviderId)
+  m.keyProviderId.all (· == l.keyProviderId) &&
+  m.appEpoch.all (some · == l.appEpoch)
 
 /-- `verify_mr_config_v3_document`: `parseDoc` is `MrConfigV3::from_document`. -/
 def verifyV3Document (parseDoc : Bytes → Option MrConfigV3) (doc : Bytes) (l : Local) : Bool :=
@@ -188,9 +194,13 @@ def verifyTdxValue (read : Bytes) (doc : Option Bytes) (l : Local) : Bool :=
       | some d => verifyV3Document parseDoc d l && read == v3 sha256 d
     | _ => false
 
-/-- `verify_snp_mr_config`: `hostData` is the attested SNP `HOST_DATA`. -/
+/-- `verify_snp_mr_config`: `hostData` is the attested SNP `HOST_DATA`. With KMS keys the
+document must pin the app epoch, which no SNP register records otherwise. -/
 def verifySnp (doc : Bytes) (hostData : Bytes) (l : Local) : Bool :=
-  verifyV3Document parseDoc doc l && hashDocument sha256 doc == hostData
+  match parseDoc doc with
+  | none => false
+  | some m =>
+    docOk m l && (l.keyProvider != .kms || m.appEpoch.isSome) && hashDocument sha256 doc == hostData
 
 /-- `TeeVariant`, as far as the verifier distinguishes it. -/
 inductive Mode where
@@ -220,7 +230,8 @@ theorem docOk_iff (m : MrConfigV3) (l : Local) :
       (∀ x ∈ m.initScriptHashes, x = l.initScriptHashes) ∧
       (∀ x ∈ m.appId, x = l.appId) ∧
       m.instanceId.getD [] = l.instanceId ∧ m.keyProvider = l.keyProvider ∧
-      (∀ x ∈ m.keyProviderId, x = l.keyProviderId) := by
+      (∀ x ∈ m.keyProviderId, x = l.keyProviderId) ∧
+      (∀ x ∈ m.appEpoch, some x = l.appEpoch) := by
   simp [docOk, Option.all_eq_true, and_assoc]
 
 /-- The TDX verifier accepts exactly a zero id, the V1/V2 encoding of the
@@ -280,11 +291,12 @@ theorem verifyTdxValue_iff (read : Bytes) (doc : Option Bytes) (l : Local) :
 
 theorem verifySnp_iff (doc hostData : Bytes) (l : Local) :
     verifySnp sha256 parseDoc doc hostData l = true ↔
-      ∃ m, parseDoc doc = some m ∧ docOk m l = true ∧ hashDocument sha256 doc = hostData := by
-  unfold verifySnp verifyV3Document
+      ∃ m, parseDoc doc = some m ∧ docOk m l = true ∧
+        (l.keyProvider ≠ .kms ∨ m.appEpoch.isSome) ∧ hashDocument sha256 doc = hostData := by
+  unfold verifySnp
   split
   · next hm => simp [hm]
-  · next m hm => simp [hm]
+  · next m hm => simp [hm, and_assoc]
 
 /-- Under an injective SHA-256, the attested V3 register determines the
 accepted document: two accepted documents for one register are equal. -/
@@ -312,16 +324,18 @@ theorem verifyTdxValue_zero (doc : Option Bytes) (l : Local) :
 end
 
 /-- Omitted optional V3 fields are not compared: a document without `app_id`,
-`gpu_policy_hash`, `init_script_hashes` and `key_provider_id` accepts any
+`gpu_policy_hash`, `init_script_hashes`, `key_provider_id` and `app_epoch` accepts any
 values for them. An omitted `instance_id`, in contrast, only matches an empty
 measured instance id. -/
 theorem v3_optional_fields_unchecked (m : MrConfigV3) (l : Local)
-    (hm : m.appId = none ∧ m.gpuPolicyHash = none ∧ m.initScriptHashes = none ∧ m.keyProviderId = none)
-    (a g : Bytes) (s : List Bytes) (k : Bytes) :
-    docOk m l = docOk m { l with appId := a, gpuPolicyHash := g, initScriptHashes := s, keyProviderId := k } ∧
+    (hm : m.appId = none ∧ m.gpuPolicyHash = none ∧ m.initScriptHashes = none ∧ m.keyProviderId = none ∧
+      m.appEpoch = none)
+    (a g : Bytes) (s : List Bytes) (k : Bytes) (e : Option UInt32) :
+    docOk m l =
+      docOk m { l with appId := a, gpuPolicyHash := g, initScriptHashes := s, keyProviderId := k, appEpoch := e } ∧
     (m.instanceId = none → docOk m l = true → l.instanceId = []) := by
-  obtain ⟨h1, h2, h3, h4⟩ := hm
-  refine ⟨by simp [docOk, h1, h2, h3, h4], fun hi hok => ?_⟩
+  obtain ⟨h1, h2, h3, h4, h5⟩ := hm
+  refine ⟨by simp [docOk, h1, h2, h3, h4, h5], fun hi hok => ?_⟩
   have := ((docOk_iff m l).mp hok).2.2.2.2.2.1
   rw [hi] at this
   exact this.symm
@@ -329,10 +343,10 @@ theorem v3_optional_fields_unchecked (m : MrConfigV3) (l : Local)
 /-! ## Mirrors of Rust unit tests -/
 
 def sampleDoc (instanceId : Option Bytes) (appId : Option Bytes) : MrConfigV3 :=
-  ⟨3, appId, List.replicate 32 0x22, none, .kms, none, instanceId, none⟩
+  ⟨3, appId, List.replicate 32 0x22, none, .kms, none, instanceId, none, none⟩
 
 def sampleLocal (instanceId appId : Bytes) : Local :=
-  ⟨List.replicate 32 0x22, List.replicate 32 0x55, [], appId, instanceId, .kms, []⟩
+  ⟨List.replicate 32 0x22, List.replicate 32 0x55, [], appId, instanceId, .kms, [], none⟩
 
 /-- `mr_config_v3_treats_missing_instance_id_as_empty`. -/
 example : docOk (sampleDoc none (some (List.replicate 20 0x11)))
@@ -346,5 +360,12 @@ example : docOk (sampleDoc (some (List.replicate 20 0x44)) (some (List.replicate
     (sampleLocal (List.replicate 20 0x44) (List.replicate 20 0x12)) = false := by decide
 example : docOk (sampleDoc (some (List.replicate 20 0x44)) none)
     (sampleLocal (List.replicate 20 0x44) (List.replicate 20 0x12)) = true := by decide
+
+/-- `mr_config_v3_document_must_match_pinned_app_epoch`. -/
+example : docOk { sampleDoc none none with appEpoch := some 2 } { sampleLocal [] [] with appEpoch := some 2 } =
+    true := by decide
+example : docOk { sampleDoc none none with appEpoch := some 2 } { sampleLocal [] [] with appEpoch := some 1 } =
+    false := by decide
+example : docOk { sampleDoc none none with appEpoch := some 2 } (sampleLocal [] []) = false := by decide
 
 end DstackFormal.Guest.MrConfig

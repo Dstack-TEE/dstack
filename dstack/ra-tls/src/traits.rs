@@ -7,7 +7,9 @@
 use anyhow::{Context, Result};
 use dstack_attest::attestation::AppInfo;
 
-use crate::oids::{PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO, PHALA_RATLS_CERT_USAGE};
+use crate::oids::{
+    PHALA_RATLS_APP_EPOCH, PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO, PHALA_RATLS_CERT_USAGE,
+};
 
 /// Types that can get custom cert extensions from.
 pub trait CertExt {
@@ -46,5 +48,18 @@ pub trait CertExt {
         let app_info = rmp_serde::from_slice(&app_info_bytes)
             .context("failed to decode app info as msgpack")?;
         Ok(app_info)
+    }
+
+    /// Get the app key epoch the certificate was issued under. `None` means it was
+    /// issued without one, by a local CA or a KMS predating this extension.
+    fn get_app_epoch(&self) -> Result<Option<u32>> {
+        let Some(bytes) = self.get_extension_bytes(PHALA_RATLS_APP_EPOCH)? else {
+            return Ok(None);
+        };
+        let bytes = bytes
+            .try_into()
+            .ok()
+            .context("app epoch must be a 4-byte big-endian integer")?;
+        Ok(Some(u32::from_be_bytes(bytes)))
     }
 }

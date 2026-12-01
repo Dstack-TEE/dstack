@@ -45,6 +45,7 @@ against the returned evidence.
     "tcb_status": "UpToDate",             // surfaced, not gated: is_valid ignores it
     "advisory_ids": [],
     "key_provider": { "name": "kms", "id": "hex-string" },  // decoded; null if absent
+    "app_epoch": 0,                       // measured app key epoch; null where nothing records it
     "app_info": {
       "app_id": "hex-string",
       "compose_hash": "hex-string",
@@ -163,6 +164,10 @@ that:
    full-image path, which needs an image download that this cert mode does not
    perform — use `/verify` for that path. Only trust `os_image_hash` when
    `os_image_hash_verified` is `true`.
+
+Both `/verify` and this mode report `app_epoch`, the app key epoch the
+measurement binds, or `null` where nothing records it (older guests, Nitro
+Enclave, keys not provided by a KMS).
 
 Clients, gateways, or release validators should combine this certificate-level
 check with the policy fields emitted by `/verify`: accepted OS image,

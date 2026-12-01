@@ -258,6 +258,7 @@ impl VmInfo {
                     annotations: self.manifest.annotations.clone().into_iter().collect(),
                     // A secret the VMM passes to the guest and never returns.
                     launch_ticket: String::new(),
+                    app_epoch: self.manifest.app_epoch,
                 })
             },
             app_url: self

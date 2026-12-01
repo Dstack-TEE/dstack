@@ -24,6 +24,12 @@ message AppId {
   bytes app_id = 1;
 }
 
+message SealedEnvPubKeyRequest {
+  bytes app_id = 1;
+  // App epoch of the key, at most the current one; unset means the current one.
+  optional uint32 app_epoch = 2;
+}
+
 message SealedEnvPubKeyResponse {
   bytes public_key = 1;
   uint32 root_epoch = 2;
@@ -140,7 +146,7 @@ service KMS {
   rpc GetKmsKey(GetKmsKeyRequest) returns (KmsKeyResponse);
   // Request the app environment encryption public key given the app id
   rpc GetAppEnvEncryptPubKey(AppId) returns (PublicKeyResponse);
-  rpc GetSealedEnvPubKey(AppId) returns (SealedEnvPubKeyResponse);
+  rpc GetSealedEnvPubKey(SealedEnvPubKeyRequest) returns (SealedEnvPubKeyResponse);
   // Request the KMS instance metadata for use as a probe and health check.
   rpc GetMeta(google.protobuf.Empty) returns (GetMetaResponse);
   // Compatibility for existing OS images and tokenless legacy onboarding.
@@ -155,7 +161,7 @@ service KMS {
 service ReadOnly {
   rpc GetMeta(google.protobuf.Empty) returns (GetMetaResponse);
   rpc GetAppEnvEncryptPubKey(AppId) returns (PublicKeyResponse);
-  rpc GetSealedEnvPubKey(AppId) returns (SealedEnvPubKeyResponse);
+  rpc GetSealedEnvPubKey(SealedEnvPubKeyRequest) returns (SealedEnvPubKeyResponse);
 }
 
 // The KMS admin RPC service. Served on a separate admin listener

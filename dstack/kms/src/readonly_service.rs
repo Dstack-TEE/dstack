@@ -8,7 +8,7 @@ use anyhow::Result;
 use dstack_kms_rpc::{
     kms_server::KmsRpc,
     read_only_server::{ReadOnlyRpc, ReadOnlyServer},
-    AppId, GetMetaResponse, PublicKeyResponse, SealedEnvPubKeyResponse,
+    AppId, GetMetaResponse, PublicKeyResponse, SealedEnvPubKeyRequest, SealedEnvPubKeyResponse,
 };
 use ra_rpc::{CallContext, RpcCall};
 
@@ -25,7 +25,10 @@ impl ReadOnlyRpc for ReadOnlyRpcHandler {
         self.0.get_app_env_encrypt_pub_key(request).await
     }
 
-    async fn get_sealed_env_pub_key(self, request: AppId) -> Result<SealedEnvPubKeyResponse> {
+    async fn get_sealed_env_pub_key(
+        self,
+        request: SealedEnvPubKeyRequest,
+    ) -> Result<SealedEnvPubKeyResponse> {
         self.0.get_sealed_env_pub_key(request).await
     }
 }

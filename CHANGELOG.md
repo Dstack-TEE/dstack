@@ -17,6 +17,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CPU that supports it; an older QEMU exits at startup on the unknown
   `secure-tsc` property. Such a guest also needs a KMS and verifier of this
   release. Apps with `secure_time: false` launch as before.
+- **RTMR3 of KMS apps changes.** Guests of this release add an `app-epoch`
+  runtime event, so the runtime RTMR3 (PCR14 on TPM platforms) of every app with
+  KMS keys differs from earlier images. Boot-time measurements are unchanged.
+- **Certificates follow the measured app epoch.** `SignCert` signs under the
+  app epoch the CVM's attestation records, so after an app epoch rotation a
+  running CVM of this release keeps getting certificates from the old epoch,
+  under that epoch's policy row, until it restarts; once that row is revoked,
+  its certificate renewals are denied until then. Where nothing records it
+  (older guests, Nitro Enclave) the current epoch is used as before.
+- **SEV-SNP apps with KMS keys: upgrade the KMS, gateways and verifiers
+  first.** SEV-SNP has no runtime register, so the VMM now binds the app epoch
+  in MrConfigV3 at every launch, asking the KMS for the current one when no pin
+  is set, and the guest refuses to boot without it. Older KMS, gateways and
+  verifiers reject such a document, so upgrade them before the VMM and the
+  guest images. The VMM binds the epoch only for images whose `metadata.json`
+  sets `app_epoch_pin`, so older images launch as before. A new SEV-SNP image
+  does not boot under an older VMM, and the VMM must reach the VM's KMS URLs at
+  every cold start and automatic restart.
 
 ### Added
 
@@ -27,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Secure TSC when `secure_time` is on, so the host cannot skew the guest
   clock.
 - `vmm-cli compose --init-script` sets `init_script` in the app compose file.
+- **The app key epoch is measured.** A guest with KMS keys records its app
+  epoch in an `app-epoch` runtime event after `key-provider`, and certificates
+  from the KMS `SignCert` carry it in the `PHALA_RATLS_APP_EPOCH` extension. A
+  deployment can pin the app epoch with the MrConfigV3 field `app_epoch`
+  (`vmm-cli deploy --app-epoch` or the VMM web UI), and `GetSealedEnvPubKey`
+  takes an optional `app_epoch` to seal an env for such a VM. dstack-verifier
+  reports the measured epoch as `app_epoch`. Older guests refuse a document
+  with the field; on SEV-SNP, older KMS and verifiers do too. See
+  [Measurement](docs/app-key-epochs.md#measurement).
 - **`allowed_envs` entries can constrain values.** An entry may be `NAME: spec`,
   such as `PORT: int(1..=65535)` or `NETWORK: /mainnet|testnet/`, and the guest
   refuses to boot when a value does not match. `dstack-util validate-env`

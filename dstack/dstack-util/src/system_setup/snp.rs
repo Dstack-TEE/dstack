@@ -41,7 +41,7 @@ impl Stage0<'_> {
         }
         // HOST_DATA is host-supplied. The measured OS must validate its binding
         // to the actual app/config before deriving or using a sealing seed.
-        self.verify_app_config(app_info, KeyProviderKind::SevSnp, &[])?;
+        self.verify_app_config(app_info, KeyProviderKind::SevSnp, &[], None)?;
         let disk_initialized = self.sealed_disk_initialized(KeyProviderKind::SevSnp)?;
         let parameters = parameters_for_boot(
             app_info.instance_info.snp_sealing,

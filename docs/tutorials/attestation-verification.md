@@ -314,6 +314,7 @@ In the output, look for the **X509v3 extensions** section. You'll see custom ext
 | `1.3.6.1.4.1.62397.1.2` | Event Log | Detailed event log for RTMR3 replay verification |
 | `1.3.6.1.4.1.62397.1.3` | App ID / Compose Hash | Application identity and configuration hash |
 | `1.3.6.1.4.1.62397.1.4` | Custom Claims | Optional application-defined claims |
+| `1.3.6.1.4.1.62397.1.10` | App Epoch | App key epoch the KMS signed under, as an OCTET STRING holding a 4-byte big-endian integer |
 
 ### Verify the certificate chain
 
@@ -491,6 +492,7 @@ These are the standard events you'll see in the log:
 | `os-image-hash` | Guest OS image hash | Should match `tcb_info.os_image_hash` |
 | `gpu-attestation` | Verified GPU state, aggregate `dbgstat`/`secboot`, and digest of the boot-time `nvattest` JSON | Required for an attested GPU launch; verify as described below |
 | `key-provider` | Key provider type | e.g., `kms` |
+| `app-epoch` | KMS keys only: the app key epoch as a 4-byte big-endian integer | Should match the app epoch you expect |
 | `storage-fs` | Storage filesystem type | Storage configuration |
 | `storage-encrypted` | `1` when the data disk is LUKS-encrypted, `0` when it is not | `0` means the host can read the application's data at rest |
 | `system-ready` | System ready marker | Always present at end |
