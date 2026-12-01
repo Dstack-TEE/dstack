@@ -36,10 +36,21 @@ pub struct RaClientConfig {
     tls_client_cert: Option<String>,
     tls_client_key: Option<String>,
     tls_ca_cert: Option<String>,
+    /// Instead of a CA chain, require at the handshake a server certificate
+    /// issued as `PinnedIssuer` says.
+    tls_pinned_issuer: Option<PinnedIssuer>,
     #[builder(default = true)]
     tls_built_in_root_certs: bool,
     pccs_url: Option<String>,
     cert_validator: Option<CertValidator>,
+}
+
+/// A server certificate a client accepts: a valid leaf with special usage
+/// `usage`, signed by `pubkey` (SPKI DER).
+#[derive(Debug, Clone)]
+pub struct PinnedIssuer {
+    pub pubkey: Vec<u8>,
+    pub usage: String,
 }
 
 impl RaClientConfig {
@@ -53,10 +64,18 @@ impl RaClientConfig {
         if self.cert_validator.is_some() {
             builder = builder.tls_info(true);
         }
-        if self.tls_no_check {
+        if self.tls_pinned_issuer.is_some() {
+            // Without TLS, or past a redirect, the request skips the pin.
+            if !self.remote_uri.starts_with("https://") {
+                bail!("a pinned issuer requires an https URL");
+            }
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if self.tls_no_check || self.tls_pinned_issuer.is_some() {
             builder = builder.use_preconfigured_tls(attestation_tls_config(
                 self.tls_client_cert.as_deref(),
                 self.tls_client_key.as_deref(),
+                self.tls_pinned_issuer,
             )?);
         } else if let (Some(cert_pem), Some(key_pem)) = (self.tls_client_cert, self.tls_client_key)
         {
@@ -82,18 +101,45 @@ impl RaClientConfig {
 
 /// Attestation is checked on the response, but TLS must still prove possession
 /// of the attested certificate key. Reqwest's no-verifier also skips that proof.
+///
+/// With `pinned`, the server certificate must also match it, so that nothing
+/// is sent to a server that fails the pin.
 #[derive(Debug)]
-struct AttestationServerVerifier(Arc<rustls::crypto::CryptoProvider>);
+struct AttestationServerVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    pinned: Option<PinnedIssuer>,
+}
+
+fn matches_pin(pin: &PinnedIssuer, end_entity: &[u8]) -> bool {
+    use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo, X509Certificate};
+    let Ok((_, cert)) = X509Certificate::from_der(end_entity) else {
+        return false;
+    };
+    let Ok((_, pubkey)) = SubjectPublicKeyInfo::from_der(&pin.pubkey) else {
+        return false;
+    };
+    !cert.is_ca()
+        && cert.validity().is_valid()
+        && cert.get_special_usage().ok().flatten().as_deref() == Some(pin.usage.as_str())
+        && cert.verify_signature(Some(&pubkey)).is_ok()
+}
 
 impl rustls::client::danger::ServerCertVerifier for AttestationServerVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Some(pin) = &self.pinned {
+            if !matches_pin(pin, end_entity) {
+                return Err(rustls::Error::General(
+                    "server certificate does not match the pinned issuer".into(),
+                ));
+            }
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -107,7 +153,7 @@ impl rustls::client::danger::ServerCertVerifier for AttestationServerVerifier {
             message,
             cert,
             signature,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -121,16 +167,22 @@ impl rustls::client::danger::ServerCertVerifier for AttestationServerVerifier {
             message,
             cert,
             signature,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
-fn attestation_tls_config(cert: Option<&str>, key: Option<&str>) -> Result<rustls::ClientConfig> {
+fn attestation_tls_config(
+    cert: Option<&str>,
+    key: Option<&str>,
+    pinned: Option<PinnedIssuer>,
+) -> Result<rustls::ClientConfig> {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
@@ -138,7 +190,7 @@ fn attestation_tls_config(cert: Option<&str>, key: Option<&str>) -> Result<rustl
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AttestationServerVerifier(provider)));
+        .with_custom_certificate_verifier(Arc::new(AttestationServerVerifier { provider, pinned }));
     match (cert, key) {
         (Some(cert), Some(key)) => builder
             .with_client_auth_cert(
