@@ -91,7 +91,7 @@
   "dependencies": {
     "@hpke/core": "^1.10.0",
     "@hpke/dhkem-x25519": "^1.8.0",
-    "@noble/curves": "^1.8.1",
+    "@noble/curves": "^2.4.0",
     "@noble/hashes": "^1.6.1"
   },
   "devDependencies": {
