@@ -130,6 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kernel exposes the TSM measurement sysfs, so `Info` no longer queues behind
   quote callers. Callers that wait more than 10 seconds for the attestation
   queue receive HTTP 503 and can retry.
+- A guest agent restart, such as a crash or a watchdog kill, no longer stops
+  and restarts the app containers. The app, docker and containerd still do not
+  start until the guest agent has come up, so containers with a restart policy
+  no longer start before it under the `nerdctl-compose` runner either.
 
 ## [0.6.6] - 2026-11-20
 
