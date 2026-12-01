@@ -77,5 +77,30 @@ contract ManageScriptTest is Test {
         teeScript.setUp();
         vm.expectRevert(bytes("this app predates TEE variant policies"));
         teeScript.run();
+
+        // App OS image rows take app epochs, and exist only in current apps; the
+        // switch covers every epoch, so it refuses one.
+        bytes32 imageHash = bytes32(uint256(0x1a));
+        vm.setEnv("OS_IMAGE_HASH", vm.toString(imageHash));
+        AddAppOsImage imageScript = new AddAppOsImage();
+        imageScript.setUp();
+        vm.expectRevert(bytes("this app predates OS image policies"));
+        imageScript.run();
+        vm.setEnv("APP_CONTRACT_ADDR", vm.toString(current));
+        imageScript = new AddAppOsImage();
+        imageScript.setUp();
+        imageScript.run();
+        assertTrue(DstackApp(current).allowedOsImagesAtEpoch(0, imageHash));
+        SetAllowAnyAppOsImage anyImageScript = new SetAllowAnyAppOsImage();
+        anyImageScript.setUp();
+        vm.setEnv("ALLOW_ANY_OS_IMAGE", "false");
+        vm.expectRevert(
+            bytes("allowAnyOsImage covers every app epoch: unset APP_EPOCH, FROM_APP_EPOCH and TO_APP_EPOCH")
+        );
+        anyImageScript.run();
+        RemoveAppOsImage removeImageScript = new RemoveAppOsImage();
+        removeImageScript.setUp();
+        removeImageScript.run();
+        assertFalse(DstackApp(current).allowedOsImagesAtEpoch(0, imageHash));
     }
 }

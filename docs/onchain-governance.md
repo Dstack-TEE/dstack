@@ -167,8 +167,8 @@ The central governance contract that manages OS image whitelisting, app registra
 
 ### DstackApp (Per-App Contract)
 
-Each app has its own contract controlling which compose hashes and devices are allowed,
-per app epoch. Every setter names the app epoch rows it writes: one epoch, or a range up
+Each app has its own contract controlling which compose hashes, devices and OS images are
+allowed, per app epoch. Every setter names the app epoch rows it writes: one epoch, or a range up
 to the next epoch. Removing a value from rows `0` through the current epoch revokes it.
 
 | Function | Description |
@@ -179,6 +179,9 @@ to the next epoch. Removing a value from rows `0` through the current epoch revo
 | `removeDeviceAtEpoch(uint256,bytes32)` / `removeDeviceAtEpochs(uint256,uint256,bytes32)` | Remove a device |
 | `setAllowAnyDevice(bool)` | Allow any device to run this app, at every app epoch |
 | `setAllowAnyTeeVariant(bool)` / `setAllowedTeeVariants(string[])` | Allow any TEE platform, or only the listed ones (e.g. `dstack-tdx`), at every app epoch. Set the list before restricting: a restricted empty list refuses every platform |
+| `addOsImageHashAtEpoch(uint256,bytes32)` / `addOsImageHashAtEpochs(uint256,uint256,bytes32)` | Allow an OS image for this app in one app epoch or a range |
+| `removeOsImageHashAtEpoch(uint256,bytes32)` / `removeOsImageHashAtEpochs(uint256,uint256,bytes32)` | Remove an OS image from one app epoch or a range |
+| `setAllowAnyOsImage(bool)` | Allow any OS image the `DstackKms` allows (the default), or only the app's own list, at every app epoch. The KMS allowlist applies either way, so the app list can only narrow it. Add the images before restricting: a restricted empty row refuses every image |
 | `currentAppEpoch()` | The app epoch new keys are derived for |
 | `isAppAllowed(AppBootInfo)` | Check if app can boot with given config (app epoch 0 only) |
 | `disableUpgrades()` | Permanently disable contract upgrades |

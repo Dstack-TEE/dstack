@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Secure TSC when `secure_time` is on, so the host cannot skew the guest
   clock.
 - `vmm-cli compose --init-script` sets `init_script` in the app compose file.
+- **Apps can restrict the OS images they boot on.** `DstackApp` keeps a
+  per-app-epoch OS image list (`addOsImageHashAtEpoch(s)`,
+  `removeOsImageHashAtEpoch(s)`, `allowedOsImagesAtEpoch`) that applies once
+  the owner calls `setAllowAnyOsImage(false)`, so an app can refuse images the
+  `DstackKms` allowlist still admits, such as development or vulnerable
+  releases. `allowAnyOsImage` is on by default and after upgrading a proxy, so
+  existing apps keep their decisions; the KMS allowlist applies either way.
 - **`allowed_envs` entries can constrain values.** An entry may be `NAME: spec`,
   such as `PORT: int(1..=65535)` or `NETWORK: /mainnet|testnet/`, and the guest
   refuses to boot when a value does not match. `dstack-util validate-env`
