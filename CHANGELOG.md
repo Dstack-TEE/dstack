@@ -56,8 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through symlinks while Sysbox syncs special volumes. See the
   [upstream release](https://github.com/nestybox/sysbox/releases/tag/v0.7.2)
   for the advisories.
-- **Sysbox is built with grpc 1.83.2.** Upstream Sysbox vendors grpc 1.75.1,
-  which is affected by CVE-2026-33186 (#1634).
+- **Sysbox is built with grpc 1.83.2.** Upstream sysbox-mgr and sysbox-runc
+  require grpc 1.75.1, which is affected by CVE-2026-33186 (#1634).
 
 ### Changed
 
