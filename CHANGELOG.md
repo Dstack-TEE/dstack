@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through symlinks while Sysbox syncs special volumes. See the
   [upstream release](https://github.com/nestybox/sysbox/releases/tag/v0.7.2)
   for the advisories.
+- **CNI plugins are updated to 1.10.0.** 1.3.0 was built with Go 1.20.4,
+  which accounts for 36 of the 52 fixable critical Go findings in the 0.6.5
+  guest image (#1634).
 
 ### Changed
 

@@ -4,9 +4,9 @@ cryptography==50.0.2
 cytoolz==1.2.0
 eth-hash==0.8.0
 eth-keys==0.8.0
-eth-typing==5.2.1
+eth-typing==6.0.0
 eth-utils==6.0.0
-pycparser==2.22
+pycparser==3.12
 pyhpke==0.6.5
 pydantic==2.14.4
 pydantic_core==2.50.5
