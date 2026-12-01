@@ -111,6 +111,8 @@ path = [
     "dstack/dstack-attest/tests/sev_snp_attestation.bin",
     "dstack/dstack-attest/tests/sev_snp_ask.pem",
     "dstack/dstack-attest/tests/sev_snp_vcek.pem",
+    "dstack/dstack-attest/tests/tdx_quote.bin",
+    "dstack/dstack-attest/tests/tdx_quote_collateral.json",
     "dstack/sev-snp-qvl/testdata/amd-milan.crl",
     "dstack/nsm-attest/tests/nitro_attestation.bin",
     "dstack/nsm-qvl/tests/nitro_attestation.bin",

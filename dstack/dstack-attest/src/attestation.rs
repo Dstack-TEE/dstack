@@ -1020,6 +1020,8 @@ impl AttestationV1 {
     #[errify::errify("decode app info")]
     pub fn decode_app_info_ex(&self, boottime_mr: bool, vm_config: &str) -> Result<AppInfo> {
         let runtime_events = self.stack.runtime_events();
+        // Same value the verified path derives, so `Info` and the verifier agree.
+        let device_id = sha256(unverified_device_id(&self.platform).unwrap_or_default()).to_vec();
 
         let non_snp_context = || -> Result<(Vec<u8>, [u8; 32], Vec<u8>)> {
             let key_provider_info = if boottime_mr {
@@ -1045,7 +1047,7 @@ impl AttestationV1 {
             AppInfo {
                 app_id: find_event_payload(runtime_events, "app-id").unwrap_or_default(),
                 instance_id: find_event_payload(runtime_events, "instance-id").unwrap_or_default(),
-                device_id: sha256(Vec::<u8>::new()).to_vec(),
+                device_id: device_id.clone(),
                 mr_system: mrs.mr_system,
                 mr_aggregated: mrs.mr_aggregated,
                 key_provider_info,
@@ -1670,6 +1672,42 @@ impl<T> Attestation<T> {
             .and_then(|q| Quote::parse(&q.quote).ok())
             .and_then(|quote| quote.report.as_td10().cloned())
     }
+}
+
+/// The raw device id the verified path reads from each platform's report
+/// (see `GetDeviceId`), taken from the unverified evidence. SEV-SNP derives
+/// its device id separately; `None` keeps the previous empty value.
+fn unverified_device_id(platform: &PlatformEvidence) -> Option<Vec<u8>> {
+    match platform {
+        PlatformEvidence::Tdx { quote, .. } | PlatformEvidence::GcpTdx { quote, .. } => {
+            tdx_ppid(quote)
+        }
+        PlatformEvidence::NitroEnclave { nsm_quote } => {
+            nsm_attest::AttestationDocument::from_cose(nsm_quote)
+                .ok()?
+                .pcrs
+                .get(&4)
+                .cloned()
+        }
+        PlatformEvidence::AwsNitroTpm { attestation_doc } => {
+            let cose = nsm_qvl::CoseSign1::from_bytes(attestation_doc).ok()?;
+            let doc = nsm_qvl::AttestationDocument::from_cbor(&cose.payload).ok()?;
+            Some(doc.module_id.into_bytes())
+        }
+        PlatformEvidence::SevSnp { .. } => None,
+    }
+}
+
+/// The PPID from the PCK certificate embedded in a TDX quote, which the
+/// verifier hashes into the device id. `None` when the quote carries no PCK
+/// chain: the verifier then fetches the certificate from PCCS, which an
+/// unverified decode cannot do.
+fn tdx_ppid(quote: &[u8]) -> Option<Vec<u8>> {
+    let quote = Quote::parse(quote).ok()?;
+    let chain = quote.raw_cert_chain().ok()?;
+    dcap_qvl::intel::parse_pck_extension_from_pem(chain)
+        .ok()
+        .map(|ext| ext.ppid)
 }
 
 pub trait GetDeviceId {
@@ -2718,6 +2756,18 @@ pub struct AppInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unverified_tdx_device_id_matches_verifier() {
+        // Sample quote and collateral from dcap-qvl 0.7.0 (`sample/tdx_quote*`).
+        let quote = include_bytes!("../tests/tdx_quote.bin");
+        let collateral: dcap_qvl::QuoteCollateralV3 =
+            serde_json::from_slice(include_bytes!("../tests/tdx_quote_collateral.json")).unwrap();
+        // 2025-06-20, inside the collateral's validity.
+        let verified = dcap_qvl::verify::verify(quote, &collateral, 1_750_414_563).unwrap();
+        assert_eq!(tdx_ppid(quote), Some(verified.ppid));
+        assert_eq!(tdx_ppid(&[]), None);
+    }
 
     #[test]
     fn app_info_defaults_missing_init_script_hashes() {
