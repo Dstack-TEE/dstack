@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through symlinks while Sysbox syncs special volumes. See the
   [upstream release](https://github.com/nestybox/sysbox/releases/tag/v0.7.2)
   for the advisories.
+- **CNI plugins are updated to 1.10.0.** 1.3.0 was built with Go 1.20.4,
+  which accounts for 36 of the 52 fixable critical Go findings in the 0.6.5
+  guest image (#1634).
 - **stargz-snapshotter is updated to 0.19.1.** 0.18.2 was built with Go
   1.25.6, below the fix for CVE-2025-68121 (#1634).
 
@@ -120,6 +123,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ports:` works under the `nerdctl-compose` runner.** The mkosi guest
+  kernel now builds `xt_multiport`, which the CNI portmap plugin needs, and
+  the runner accepts DNATed connections that Docker's `FORWARD` policy
+  dropped, so published ports are reachable from outside the CVM. The kernel
+  change alters the OS image measurements (#1690).
 - The guest agent answers legacy `Info` without a quote on TDX guests whose
   kernel exposes the TSM measurement sysfs, so `Info` no longer queues behind
   quote callers. Callers that wait more than 10 seconds for the attestation

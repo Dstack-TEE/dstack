@@ -53,6 +53,7 @@ mkosi.
 | ebtables matches | `BRIDGE_EBT_ARP`, `_IP`, `_IP6`, `_AMONG`, `_LIMIT`, `_VLAN` | yes | yes | 0.6.0 |
 | ebtables legacy tables | `BRIDGE_NF_EBTABLES_LEGACY`, `BRIDGE_EBT_T_*` | **no** | **no** | — |
 | CHECKSUM target | `NETFILTER_XT_TARGET_CHECKSUM` | yes | yes | 0.6.0 (mkosi) |
+| multiport match | `NETFILTER_XT_MATCH_MULTIPORT` | yes | yes | unreleased (mkosi) |
 | IPv4 tables | `IP_NF_IPTABLES` | yes | built in | 0.5.x |
 | IPv4 legacy tables | `IP_NF_IPTABLES_LEGACY` | yes | **no** | — |
 | IPv6 tables | `IP6_NF_IPTABLES` | yes | built in | 0.6.0 (Yocto) |

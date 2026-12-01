@@ -16,17 +16,17 @@
   },
   "dependencies": {
     "@hono/zod-validator": "0.9.1",
-    "hono": "4.13.16",
-    "viem": "2.57.5",
+    "hono": "4.13.21",
+    "viem": "2.58.4",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "1.4.2",
-    "@types/node": "24.19.2",
-    "oxlint": "1.88.0",
-    "typescript": "5.9.3",
-    "vite": "8.3.3",
-    "vitest": "5.0.4"
+    "@types/bun": "1.4.5",
+    "@types/node": "26.6.6",
+    "oxlint": "1.94.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vitest": "5.1.1"
   },
   "type": "module",
   "overrides": {

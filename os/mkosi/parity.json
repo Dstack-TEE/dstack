@@ -165,7 +165,8 @@
     "CONFIG_NET_ACT_POLICE=y",
     "CONFIG_CHECKPOINT_RESTORE=y",
     "CONFIG_MACVLAN=y",
-    "CONFIG_NETFILTER_XT_MATCH_COMMENT=m"
+    "CONFIG_NETFILTER_XT_MATCH_COMMENT=m",
+    "CONFIG_NETFILTER_XT_MATCH_MULTIPORT=m"
   ],
   "prod_forbidden_paths": [
     "usr/bin/dstack-tee-simulator",
