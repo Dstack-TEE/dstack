@@ -6,7 +6,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7ca
 SRC_URI = "https://github.com/containerd/stargz-snapshotter/releases/download/v${PV}/stargz-snapshotter-v${PV}-linux-amd64.tar.gz;subdir=${BP} \
            file://containerd-stargz-grpc.service \
 "
-SRC_URI[sha256sum] = "515a3c3af0012f192ace31fb79e910597977c77227e976680aeaaef6e9ae50a9"
+SRC_URI[sha256sum] = "0e963599d7da5179810dcfaa1095e3d562660b7f6d526a9fb791a5e30f252680"
 
 S = "${UNPACKDIR}/${BP}"
 
