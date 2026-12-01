@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DstackKms` allowlist still admits, such as development or vulnerable
   releases. `allowAnyOsImage` is on by default and after upgrading a proxy, so
   existing apps keep their decisions; the KMS allowlist applies either way.
+  `dstack-auth` takes the same narrowing as an optional `apps.<appId>.osImages`.
 - **`allowed_envs` entries can constrain values.** An entry may be `NAME: spec`,
   such as `PORT: int(1..=65535)` or `NETWORK: /mainnet|testnet/`, and the guest
   refuses to boot when a value does not match. `dstack-util validate-env`
