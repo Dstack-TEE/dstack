@@ -1334,6 +1334,7 @@ dependencies = [
  "ra-rpc",
  "ra-tls",
  "serde_json",
+ "x509-parser",
 ]
 
 [[package]]

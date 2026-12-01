@@ -5,7 +5,7 @@
 use anyhow::{bail, Context, Result};
 use dstack_kms_rpc::{kms_client::KmsClient, AppKeyResponse, GetAppKeyRequest, SignCertRequest};
 use dstack_types::{AppKeys, KeyProvider, SysConfig};
-use ra_rpc::client::{CertInfo, RaClient, RaClientConfig};
+use ra_rpc::client::{CertInfo, PinnedIssuer, RaClient, RaClientConfig};
 use ra_tls::cert::{generate_ra_cert, CaCert, CertSigningRequestV2};
 
 /// The usage the KMS stamps on its own RPC certificate.
@@ -32,6 +32,24 @@ fn validate_kms_rpc_cert(cert: Option<CertInfo>) -> Result<()> {
         bail!("invalid server cert usage: {usage}");
     }
     Ok(())
+}
+
+/// Pin the KMS at the TLS handshake: its RPC certificate must carry `kms:rpc`
+/// and be signed directly by `pubkey` (SPKI DER), so a request carrying a launch
+/// ticket is never sent to any other server.
+pub fn kms_rpc_pin(pubkey: Vec<u8>) -> PinnedIssuer {
+    PinnedIssuer {
+        pubkey,
+        usage: KMS_RPC_CERT_USAGE.into(),
+    }
+}
+
+/// The public key (SPKI DER) of a PEM root CA.
+pub fn ca_pubkey(ca: &str) -> Result<Vec<u8>> {
+    let (_, pem) =
+        x509_parser::pem::parse_x509_pem(ca.as_bytes()).context("invalid KMS root CA")?;
+    let root = pem.parse_x509().context("invalid KMS root CA")?;
+    Ok(root.public_key().raw.to_vec())
 }
 
 pub enum CertRequestClient {
@@ -142,6 +160,7 @@ impl CertRequestClient {
                     .tls_client_cert(client_cert.cert_pem)
                     .tls_client_key(client_cert.key_pem)
                     .tls_ca_cert(keys.ca_cert.clone())
+                    .tls_pinned_issuer(kms_rpc_pin(ca_pubkey(&keys.ca_cert)?))
                     .tls_built_in_root_certs(false)
                     .maybe_pccs_url(pccs_url.map(|s| s.to_string()))
                     // Root pin plus `kms:rpc` already identify the KMS; re-verifying

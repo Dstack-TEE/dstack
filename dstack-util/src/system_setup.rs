@@ -48,7 +48,7 @@ use crate::{
         deserialize_json_file, sha256, sha256_file, AppCompose, AppKeys, KeyProviderKind, SysConfig,
     },
 };
-use cert_client::CertRequestClient;
+use cert_client::{ca_pubkey, kms_rpc_pin, CertRequestClient};
 use cmd_lib::run_fun as cmd;
 use dstack_gateway_rpc::{
     gateway_client::GatewayClient, PortAttrs as RpcPortAttrs, PortPolicy as RpcPortPolicy,
@@ -439,6 +439,15 @@ impl HostShared {
                 .await
                 .context("Failed to get temp ca cert")?
         };
+        // The temp CA response is unauthenticated, so the KMS is pinned to the
+        // CA this boot established, else to the compose's key provider id,
+        // before the request carrying the launch ticket is sent.
+        let key_provider_id = &self.app_compose.key_provider_id;
+        let pinned_issuer = match trusted_ca.as_deref() {
+            Some(ca) => Some(kms_rpc_pin(ca_pubkey(ca)?)),
+            None if !key_provider_id.is_empty() => Some(kms_rpc_pin(key_provider_id.clone())),
+            None => None,
+        };
         let root_ca = trusted_ca.unwrap_or(tmp_ca.ca_cert);
         let cert_pair = generate_ra_cert(tmp_ca.temp_ca_cert.clone(), tmp_ca.temp_ca_key.clone())?;
         let ra_client = RaClientConfig::builder()
@@ -448,6 +457,7 @@ impl HostShared {
             .tls_client_cert(cert_pair.cert_pem)
             .tls_client_key(cert_pair.key_pem)
             .tls_ca_cert(root_ca.clone())
+            .maybe_tls_pinned_issuer(pinned_issuer)
             .maybe_pccs_url(self.sys_config.pccs_url.clone())
             .cert_validator(Box::new(move |cert| {
                 let Some(cert) = cert else {
@@ -497,10 +507,7 @@ impl HostShared {
                 .context("Failed to extend os-image-hash to RTMR3")?;
         }
 
-        let (_, ca_pem) = x509_parser::pem::parse_x509_pem(root_ca.as_bytes())
-            .context("Failed to parse ca cert")?;
-        let x509 = ca_pem.parse_x509().context("Failed to parse ca cert")?;
-        let root_pubkey = x509.public_key().raw.to_vec();
+        let root_pubkey = ca_pubkey(&root_ca)?;
 
         Ok(AppKeys {
             ca_cert: root_ca,
