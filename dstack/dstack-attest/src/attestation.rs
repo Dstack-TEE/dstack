@@ -1021,13 +1021,7 @@ impl AttestationV1 {
     pub fn decode_app_info_ex(&self, boottime_mr: bool, vm_config: &str) -> Result<AppInfo> {
         let runtime_events = self.stack.runtime_events();
         // Same value the verified path derives, so `Info` and the verifier agree.
-        let device_id = sha256(
-            self.platform
-                .tdx_quote()
-                .and_then(tdx_ppid)
-                .unwrap_or_default(),
-        )
-        .to_vec();
+        let device_id = sha256(unverified_device_id(&self.platform).unwrap_or_default()).to_vec();
 
         let non_snp_context = || -> Result<(Vec<u8>, [u8; 32], Vec<u8>)> {
             let key_provider_info = if boottime_mr {
@@ -1677,6 +1671,30 @@ impl<T> Attestation<T> {
         self.tdx_quote()
             .and_then(|q| Quote::parse(&q.quote).ok())
             .and_then(|quote| quote.report.as_td10().cloned())
+    }
+}
+
+/// The raw device id the verified path reads from each platform's report
+/// (see `GetDeviceId`), taken from the unverified evidence. SEV-SNP derives
+/// its device id separately; `None` keeps the previous empty value.
+fn unverified_device_id(platform: &PlatformEvidence) -> Option<Vec<u8>> {
+    match platform {
+        PlatformEvidence::Tdx { quote, .. } | PlatformEvidence::GcpTdx { quote, .. } => {
+            tdx_ppid(quote)
+        }
+        PlatformEvidence::NitroEnclave { nsm_quote } => {
+            nsm_attest::AttestationDocument::from_cose(nsm_quote)
+                .ok()?
+                .pcrs
+                .get(&4)
+                .cloned()
+        }
+        PlatformEvidence::AwsNitroTpm { attestation_doc } => {
+            let cose = nsm_qvl::CoseSign1::from_bytes(attestation_doc).ok()?;
+            let doc = nsm_qvl::AttestationDocument::from_cbor(&cose.payload).ok()?;
+            Some(doc.module_id.into_bytes())
+        }
+        PlatformEvidence::SevSnp { .. } => None,
     }
 }
 
