@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sets `app_epoch_pin`, so older images launch as before. A new SEV-SNP image
   does not boot under an older VMM, and the VMM must reach the VM's KMS URLs at
   every cold start and automatic restart.
+- **GPU apps: accept claims version `4.0`.** nvattest 2026.11.23 reports
+  `x-nvidia-gpu-claims-version: "4.0"`, so app Rego that pins the claims
+  version fails until it accepts it.
 
 ### Added
 
@@ -74,6 +77,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guest derives its seed with `TDG.MR.KEY.GET`, bound to the OS, VM
   configuration and app identity, so a CVM on a TDX host can recover its disk
   without a KMS or SGX. See [TDX Hardware Key Provider](docs/tdx-seal-key-provider.md).
+- **The KMS auth-eth server can delegate app authorization.** With
+  `APP_AUTH_URL` set, `/authorizeApp` and `GET /app/:appId` go to that service
+  after `DstackKms` has checked the policy it owns (operation scope, root
+  epoch, OS image), and the root epoch fields still come from the chain. A
+  delegate failure is HTTP 503, not a denial. Upgrade `DstackKms` to an
+  implementation with `checkKmsAppPolicy` before setting it. See
+  [delegated app authorization](dstack/kms/auth-eth/README.md#delegated-app-authorization) (#1648).
+- **`GetMeta` forwards the auth backend's info.** `auth_api_info` carries what
+  the auth API reports as `authApiInfo`, unchanged; auth-eth reports its
+  contract, chain, RPC URL without credentials, block tag, finality
+  confirmations and policy block, so clients can tell when a policy change
+  takes effect. `kms_contract_address`, `chain_id` and
+  `app_auth_implementation` are deprecated in its favor (#1639).
+- **The guest image ships the NVIDIA open modules' headers.** They are under
+  `/usr/src/nvidia-<driver>` with the modules' `Module.symvers`, and in
+  `kernel-devel.tar.gz` and the kernel-builder image at `$NVIDIA_HEADERS`, so
+  out-of-tree modules that call into `nvidia.ko` can be built. See
+  [Kernel headers for out-of-tree modules](docs/building-guest-os.md#kernel-headers-for-out-of-tree-modules) (#1655).
 
 ### Security
 
@@ -92,6 +113,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guest image (#1634).
 - **stargz-snapshotter is updated to 0.19.1.** 0.18.2 was built with Go
   1.25.6, below the fix for CVE-2025-68121 (#1634).
+- **The guest authenticates the KMS before it sends a launch ticket.** First
+  contact and every failover are pinned to the compose `key_provider_id` and
+  a `kms:rpc` certificate during the handshake, and a supplied KMS CA also
+  requires a directly signed `kms:rpc` leaf, so the request never reaches a
+  server that is not the intended KMS (#1656).
 
 ### Changed
 
@@ -151,6 +177,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives SNP the same boot-time guarantee, and an SNP verifier checks the GPU
   requirement in the policy bound by `compose_hash` instead of the
   `gpu-attestation` event. SEV-SNP in public clouds stays unsupported.
+- **nvattest is updated to 2026.11.23.** GPU drivers from CUDA 13.5 use an
+  evidence format only this release parses. GPU claims now report
+  `x-nvidia-gpu-claims-version: "4.0"` and add fields, so app Rego that pins
+  the claims version must accept `4.0`; `measres` now fails when a device's
+  firmware SVN is below the minimum its RIM declares (#1646).
 
 ### Fixed
 
@@ -167,6 +198,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and restarts the app containers. The app, docker and containerd still do not
   start until the guest agent has come up, so containers with a restart policy
   no longer start before it under the `nerdctl-compose` runner either.
+- The KMS auth-eth server reads the app epoch for env public keys at the
+  `latest` block, so a newly registered app gets its env key at once instead
+  of after finality, and an advanced app epoch never hands out the retired key.
+  Key release still reads the policy block (#1644).
 
 ## [0.6.6] - 2026-11-20
 
