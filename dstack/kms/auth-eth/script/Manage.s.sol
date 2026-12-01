@@ -329,6 +329,42 @@ contract SetTeeVariants is BaseScript {
     }
 }
 
+contract SetAllowAnyAppOsImage is BaseScript {
+    function run() external {
+        bool allow = vm.envBool("ALLOW_ANY_OS_IMAGE");
+        require(address(legacyApp()) == address(0), "this app predates OS image policies");
+        require(
+            !vm.envExists("APP_EPOCH") && !vm.envExists("FROM_APP_EPOCH") && !vm.envExists("TO_APP_EPOCH"),
+            "allowAnyOsImage covers every app epoch: unset APP_EPOCH, FROM_APP_EPOCH and TO_APP_EPOCH"
+        );
+        vm.broadcast(vm.envUint("PRIVATE_KEY"));
+        app.setAllowAnyOsImage(allow);
+        console.log("Set allowAnyOsImage to:", allow);
+    }
+}
+
+contract AddAppOsImage is BaseScript {
+    function run() external {
+        bytes32 imageHash = vm.envBytes32("OS_IMAGE_HASH");
+        require(address(legacyApp()) == address(0), "this app predates OS image policies");
+        (uint256 from, uint256 to) = appEpochs();
+        vm.broadcast(vm.envUint("PRIVATE_KEY"));
+        app.addOsImageHashAtEpochs(from, to, imageHash);
+        console.log("Added app OS image hash:", vm.toString(imageHash));
+    }
+}
+
+contract RemoveAppOsImage is BaseScript {
+    function run() external {
+        bytes32 imageHash = vm.envBytes32("OS_IMAGE_HASH");
+        require(address(legacyApp()) == address(0), "this app predates OS image policies");
+        (uint256 from, uint256 to) = appEpochs();
+        vm.broadcast(vm.envUint("PRIVATE_KEY"));
+        app.removeOsImageHashAtEpochs(from, to, imageHash);
+        console.log("Removed app OS image hash:", vm.toString(imageHash));
+    }
+}
+
 contract RequireLaunchTicket is BaseScript {
     function run() external {
         bool required = vm.envBool("REQUIRE_LAUNCH_TICKET");

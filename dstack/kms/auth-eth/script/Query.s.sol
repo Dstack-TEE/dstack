@@ -253,6 +253,7 @@ contract GetAppSettings is BaseQueryScript {
         console.log("Owner:", app.owner());
         console.log("Allow Any Device:", app.allowAnyDevice());
         logTeeVariants(app.allowAnyTeeVariant(), app.allowedTeeVariants());
+        console.log("Allow Any OS Image:", app.allowAnyOsImage());
 
         // Check implementation via storage
         bytes32 implSlot = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;

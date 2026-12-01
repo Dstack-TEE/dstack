@@ -61,6 +61,25 @@ contract UpgradesWithPluginTest is Test {
         assertEq(app.currentAppEpoch(), 0);
         assertTrue(app.allowedComposeHashesAtEpoch(0, composeHash));
         assertTrue(app.allowedDeviceIdsAtEpoch(0, deviceId));
+
+        // The upgraded app keeps admitting any OS image until its owner restricts it.
+        IAppAuth.AppInfo memory info;
+        info.appId = proxy;
+        info.composeHash = composeHash;
+        info.deviceId = deviceId;
+        info.osImageHash = bytes32(uint256(0x1a));
+        info.tcbStatus = "UpToDate";
+        assertTrue(app.allowAnyOsImage());
+        (bool allowed,) = app.isAppAllowed(info);
+        assertTrue(allowed);
+        vm.startPrank(owner);
+        app.setAllowAnyOsImage(false);
+        (allowed,) = app.isAppAllowed(info);
+        assertFalse(allowed);
+        app.addOsImageHashAtEpoch(0, info.osImageHash);
+        vm.stopPrank();
+        (allowed,) = app.isAppAllowed(info);
+        assertTrue(allowed);
     }
 
     function test_ReleasedKmsDeploysAppsOnceItsAppImplementationIsCurrent() public {
