@@ -118,11 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **nerdctl can publish ports on mkosi images.** The guest kernel now builds
-  `xt_multiport`, which the CNI portmap plugin uses, so `nerdctl run -p` and
-  `ports:` under the `nerdctl-compose` runner no longer fail. Yocto images
-  already had it. This changes the guest kernel and therefore the OS image
-  measurements (#1690).
+- **`ports:` works under the `nerdctl-compose` runner.** The mkosi guest
+  kernel now builds `xt_multiport`, which the CNI portmap plugin needs, and
+  the runner accepts DNATed connections that Docker's `FORWARD` policy
+  dropped, so published ports are reachable from outside the CVM. The kernel
+  change alters the OS image measurements (#1690).
 - The guest agent answers legacy `Info` without a quote on TDX guests whose
   kernel exposes the TSM measurement sysfs, so `Info` no longer queues behind
   quote callers. Callers that wait more than 10 seconds for the attestation
