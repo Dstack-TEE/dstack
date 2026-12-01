@@ -59,6 +59,21 @@ test('seals JSON bytes with HPKE, binds epoch, and rejects tampering', async () 
   }
 });
 
+test('requests the key of a pinned app epoch and refuses another', async () => {
+  const { pair, response } = await recipient();
+  const client = (appEpoch) => ({
+    getSealedEnvPubKey: async (request) => {
+      assert.deepEqual(request, { app_id: appId, app_epoch: 2 });
+      return { ...response, app_epoch: appEpoch };
+    },
+    getAppEnvEncryptPubKey: noLegacy,
+  });
+  const payload = await encryptEnvPayload(client(2), envs, appId, noLegacy, true, 2);
+  assert.equal(JSON.parse(new TextDecoder().decode(payload.sealed_env)).app_epoch, 2);
+  assert.deepEqual(await open(pair, payload.sealed_env), { env: envs });
+  await assert.rejects(encryptEnvPayload(client(3), envs, appId, noLegacy, true, 2), /instead of the pinned 2/);
+});
+
 test('value specs go to allowed_envs and never into the encrypted payload', async () => {
   const withSpecs = [{ key: 'PORT', value: '8080', spec: ' int(1..=65535) ' }, { key: 'TOKEN', value: 't', spec: '' }];
   const sent = withSpecs.map(({ key, value }) => ({ key, value }));

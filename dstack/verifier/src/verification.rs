@@ -684,8 +684,11 @@ impl CvmVerifier {
             }
         };
         details.os_image_hash_verified = true;
-        match verified_attestation.decode_app_info_ex(false, &request_vm_config) {
-            Ok(mut info) => {
+        let app_info = verified_attestation
+            .decode_app_info_ex(false, &request_vm_config)
+            .and_then(|info| Ok((info, verified_attestation.decode_app_epoch()?)));
+        match app_info {
+            Ok((mut info, app_epoch)) => {
                 info.os_image_hash = vm_config.os_image_hash;
                 details.boot_info = Some(policy_boot_info_from_verified_app_info(
                     &verified_attestation,
@@ -693,6 +696,7 @@ impl CvmVerifier {
                 ));
                 details.event_log_verified = true;
                 details.key_provider = decode_key_provider_info(&info.key_provider_info);
+                details.app_epoch = app_epoch;
                 details.app_info = Some(info);
             }
             Err(e) => {

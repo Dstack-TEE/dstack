@@ -255,9 +255,10 @@ signing trust, wallets, and permissions by reading old keys with an explicit
 `root_epoch` before releasing business services. The guest agent fetches an
 older epoch's app root from the KMS the first time GetKey names it and keeps it
 in memory; old roots are not stored in the keys file. The frozen v0 surface
-always uses the current epoch. A per-app epoch, if added later, follows the same convention. SignCert
-retains existing checks and signs under current roots; GetMeta is not a trust
-anchor. Change CVM/gateway certificate trust in both directions. Public ACME
+always uses the current epoch. The app epoch follows the same convention. SignCert
+signs under the current root and the app epoch the CVM's attestation records, so a
+running CVM keeps that app epoch's certificates, and needs its policy row, until it
+restarts; GetMeta is not a trust anchor. Change CVM/gateway certificate trust in both directions. Public ACME
 certificates remain separate. Orchestration gates all business activity, including
 outbound workers, until readiness.
 

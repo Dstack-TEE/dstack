@@ -14,9 +14,9 @@ use dstack_vmm_rpc::vmm_server::{VmmRpc, VmmServer};
 use dstack_vmm_rpc::{
     AppId, ComposeHash as RpcComposeHash, GatewaySettings, GetInfoResponse, GetMetaResponse, Id,
     ImageInfo as RpcImageInfo, ImageListResponse, KmsSettings, ListGpusResponse, PublicKeyResponse,
-    ReloadVmsResponse, ResizeVmRequest, ResourcesSettings, SealedEnvPubKeyResponse, StatusRequest,
-    StatusResponse, SvListResponse, SvProcessInfo, UpdateVmRequest, VersionResponse,
-    VmConfiguration,
+    ReloadVmsResponse, ResizeVmRequest, ResourcesSettings, SealedEnvPubKeyRequest,
+    SealedEnvPubKeyResponse, StatusRequest, StatusResponse, SvListResponse, SvProcessInfo,
+    UpdateVmRequest, VersionResponse, VmConfiguration,
 };
 use fs_err as fs;
 use path_absolutize::Absolutize;
@@ -24,9 +24,9 @@ use ra_rpc::{CallContext, RpcCall};
 use tracing::{info, warn};
 
 use crate::app::{
-    mode_carries_ingress, needs_swtpm, resolve_networking, validate_resolved_network,
-    validate_resolved_networks, App, AttachMode, GpuConfig, GpuSpec, Image, Manifest, PortMapping,
-    VmWorkDir,
+    mode_carries_ingress, needs_swtpm, resolve_networking, validate_app_epoch_pin,
+    validate_resolved_network, validate_resolved_networks, App, AttachMode, GpuConfig, GpuSpec,
+    Image, Manifest, PortMapping, VmWorkDir,
 };
 use crate::config::{
     CvmConfig, DiskPrealloc, Networking, NetworkingMode, NicNetworking, PortMappingConfig,
@@ -380,7 +380,7 @@ pub fn create_manifest_from_vm_config(
     validate_disk_prealloc_against_compose(disk_prealloc, &request.compose_file)?;
     validate_allowed_envs(&allowed_envs_from_compose(&request.compose_file)?)?;
 
-    Ok(Manifest {
+    let manifest = Manifest {
         id,
         name: request.name.clone(),
         app_id,
@@ -403,7 +403,10 @@ pub fn create_manifest_from_vm_config(
         disk_prealloc,
         annotations: annotations_from_proto(&request.annotations)?,
         launch_ticket: launch_ticket_from_proto(&request.launch_ticket)?,
-    })
+        app_epoch: request.app_epoch,
+    };
+    validate_app_epoch_pin(&manifest, cvm_config, &request.compose_file)?;
+    Ok(manifest)
 }
 
 /// Refuse a ticket the KMS would refuse, so the mistake surfaces here rather
@@ -993,6 +996,20 @@ impl RpcHandler {
         Ok(true)
     }
 
+    /// Refuse an app epoch pin the target image would reject at boot.
+    fn validate_app_epoch_image(&self, manifest: &Manifest) -> Result<()> {
+        if manifest.app_epoch.is_none() {
+            return Ok(());
+        }
+        let image_dir = self.app.config.image.image_dir(&manifest.image)?;
+        let image = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {:?}", manifest.image))?;
+        if !image.info.app_epoch_pin {
+            bail!("image {:?} does not support app epoch pins", manifest.image);
+        }
+        Ok(())
+    }
+
     fn validate_env_image(
         &self,
         work_dir: &VmWorkDir,
@@ -1065,6 +1082,7 @@ impl VmmRpc for RpcHandler {
     async fn create_vm(self, request: VmConfiguration) -> Result<Id> {
         let manifest = create_manifest_from_vm_config(request.clone(), &self.app.config.cvm)?;
         self.validate_port_mapping_conflicts(None, &manifest.port_map)?;
+        self.validate_app_epoch_image(&manifest)?;
         let id = manifest.id.clone();
         info!(vm_id = %id, "create_vm RPC called");
         let app_id = manifest.app_id.clone();
@@ -1152,6 +1170,7 @@ impl VmmRpc for RpcHandler {
                     description: serde_json::to_string(&info).unwrap_or_default(),
                     version: info.version,
                     sealed_env: info.sealed_env,
+                    app_epoch_pin: info.app_epoch_pin,
                     is_dev: info.is_dev,
                 })
                 .collect(),
@@ -1238,6 +1257,9 @@ impl VmmRpc for RpcHandler {
         if let Some(ticket) = &request.launch_ticket {
             manifest.launch_ticket = launch_ticket_from_proto(ticket)?;
         }
+        if request.update_app_epoch {
+            manifest.app_epoch = request.app_epoch;
+        }
         if request.update_annotations {
             manifest.annotations = annotations_from_proto(&request.annotations)?;
         }
@@ -1279,6 +1301,8 @@ impl VmmRpc for RpcHandler {
             key_provider_from_compose(&compose_file)?,
             manifest.simulated_tee,
         );
+        validate_app_epoch_pin(&manifest, &self.app.config.cvm, &compose_file)?;
+        self.validate_app_epoch_image(&manifest)?;
 
         Self::grow_disk_if_needed(&vm_work_dir, &manifest, old_disk_size).await?;
         if request.update_networking {
@@ -1334,11 +1358,15 @@ impl VmmRpc for RpcHandler {
         })
     }
 
-    async fn get_sealed_env_pub_key(self, request: AppId) -> Result<SealedEnvPubKeyResponse> {
+    async fn get_sealed_env_pub_key(
+        self,
+        request: SealedEnvPubKeyRequest,
+    ) -> Result<SealedEnvPubKeyResponse> {
         let kms = self.kms_client()?;
         let response = kms
-            .get_sealed_env_pub_key(dstack_kms_rpc::AppId {
+            .get_sealed_env_pub_key(dstack_kms_rpc::SealedEnvPubKeyRequest {
                 app_id: request.app_id,
+                app_epoch: request.app_epoch,
             })
             .await?;
         Ok(SealedEnvPubKeyResponse {
@@ -1399,6 +1427,7 @@ impl VmmRpc for RpcHandler {
             request.image.as_deref(),
         )
         .await?;
+        self.validate_app_epoch_image(&manifest)?;
         Self::grow_disk_if_needed(&vm_work_dir, &manifest, old_disk_size).await?;
         vm_work_dir
             .put_manifest(&manifest)
@@ -1627,6 +1656,36 @@ mod tests {
             disk_prealloc: None,
             annotations: Default::default(),
             launch_ticket: String::new(),
+            app_epoch: None,
+        }
+    }
+
+    #[test]
+    fn app_epoch_pin_needs_kms_and_a_bound_mr_config() {
+        let compose = |key_provider: &str| {
+            serde_json::json!({
+                "manifest_version": 2,
+                "name": "test",
+                "runner": "docker-compose",
+                "key_provider": key_provider,
+            })
+            .to_string()
+        };
+        let request = |compose_file: String, no_tee: bool| VmConfiguration {
+            compose_file,
+            no_tee,
+            app_epoch: Some(1),
+            ..test_vm_configuration()
+        };
+        for (request, error) in [
+            (
+                request(compose("none"), false),
+                "requires the KMS key provider",
+            ),
+            (request(compose("kms"), true), "binds MrConfigV3"),
+        ] {
+            let err = create_manifest_from_vm_config(request, &test_cvm_config()).unwrap_err();
+            assert!(err.to_string().contains(error), "{err:#}");
         }
     }
 

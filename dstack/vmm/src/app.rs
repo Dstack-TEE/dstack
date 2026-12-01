@@ -43,6 +43,7 @@ use supervisor_client::SupervisorClient;
 use tracing::{debug, error, info, warn};
 
 pub use image::{Image, ImageInfo};
+pub(crate) use mr_config::{launch_app_epoch, validate_app_epoch_pin};
 pub(crate) use network::{
     filters_bridge_traffic, mode_carries_ingress, needs_netd_interface, resolve_networking,
     resolved_networks, settle_vhost, stranded_ingress, validate_resolved_network,
@@ -151,6 +152,9 @@ pub struct Manifest {
     /// Written to the guest's sys-config, never returned by the RPCs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_ticket: Option<String>,
+    /// App key epoch pinned in MrConfigV3; see `VmConfiguration.app_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_epoch: Option<u32>,
 }
 
 impl Manifest {
@@ -548,16 +552,20 @@ impl App {
             }
             is_running = false;
         }
-        self.sync_dynamic_config(id)?;
-        self.set_started(id, true)?;
-        // Adopting a running guest leaves its boot's window as it is: open only
-        // while a boot this VMM launched has not reached application code, and
-        // closed for a guest it did not launch, which may already run it.
+        // Launch inputs are written for a launch only. A running guest copied
+        // its own at boot and never reads these again, so rewriting them from
+        // a manifest edited since would only make the host's copy disagree
+        // with the measured one. Adopting it also leaves its boot's env window
+        // as it is: open only while a boot this VMM launched has not reached
+        // application code, and closed for a guest it did not launch.
         let env_update = if is_running {
             None
         } else {
+            let app_epoch = self.launch_app_epoch(id).await?;
+            self.sync_dynamic_config(id, app_epoch)?;
             Some(self.sha256_of_env(id)?)
         };
+        self.set_started(id, true)?;
         let vm_config = {
             let mut state = self.lock();
             let vm_state = state.get_mut(id).context("VM not found")?;
@@ -1772,7 +1780,19 @@ impl App {
         Ok(work_dir)
     }
 
-    pub(crate) fn sync_dynamic_config(&self, id: &str) -> Result<()> {
+    async fn launch_app_epoch(&self, id: &str) -> Result<Option<u32>> {
+        let work_dir = self.work_dir(id)?;
+        let manifest = work_dir.manifest().context("Failed to read manifest")?;
+        let app_compose = work_dir
+            .app_compose()
+            .context("Failed to get app compose")?;
+        let image_dir = self.config.image.image_dir(&manifest.image)?;
+        let image = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {:?}", manifest.image))?;
+        launch_app_epoch(&manifest, &self.config, &app_compose, &image.info).await
+    }
+
+    pub(crate) fn sync_dynamic_config(&self, id: &str, app_epoch: Option<u32>) -> Result<()> {
         let work_dir = self.work_dir(id)?;
         let shared_dir = self.shared_dir(id)?;
         let manifest = work_dir.manifest().context("Failed to read manifest")?;
@@ -1782,7 +1802,7 @@ impl App {
             .app_compose()
             .context("Failed to get app compose")?;
         let mr_config = work_dir
-            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose)
+            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, app_epoch)
             .context("Failed to prepare mr_config")?;
         let sys_config_str = make_sys_config(
             cfg,
@@ -2471,7 +2491,7 @@ pub(crate) fn needs_swtpm(
 
 #[cfg(test)]
 mod tests {
-    use super::mr_config::{mr_config_version, MrConfigVersion};
+    use super::mr_config::{mr_config_version, MrConfigVersion, MR_CONFIG_V3_REQUIRED};
     use super::*;
 
     fn test_app() -> App {
@@ -4104,7 +4124,48 @@ mod tests {
             disk_prealloc: DiskPrealloc::Off,
             annotations: Default::default(),
             launch_ticket: None,
+            app_epoch: None,
         }
+    }
+
+    #[rocket::async_test]
+    async fn launch_app_epoch_pins_sev_snp_kms_launches() -> Result<()> {
+        let mut config: Config = Figment::from(load_config_figment(None)).extract()?;
+        config.cvm.platform = Some(CvmPlatform::AmdSevSnp);
+        config.cvm.kms_urls = vec!["http://127.0.0.1:1".into()];
+        let image = |capable: bool| -> ImageInfo {
+            serde_json::from_value(serde_json::json!({
+                "kernel": "bzImage", "initrd": "initrd", "app_epoch_pin": capable,
+            }))
+            .unwrap()
+        };
+        let compose = |key_provider: &str| -> AppCompose {
+            serde_json::from_value(serde_json::json!({
+                "manifest_version": 2, "name": "test", "runner": "docker-compose",
+                "key_provider": key_provider,
+            }))
+            .unwrap()
+        };
+        let config = &config;
+        let epoch = |app_epoch: Option<u32>, key_provider: &'static str, capable: bool| async move {
+            let manifest = Manifest {
+                app_epoch,
+                ..test_manifest(2048)
+            };
+            launch_app_epoch(&manifest, config, &compose(key_provider), &image(capable)).await
+        };
+
+        // Older images get no pin, and refuse an explicit one.
+        assert_eq!(epoch(None, "kms", false).await?, None);
+        let err = epoch(Some(2), "kms", false).await.unwrap_err();
+        assert!(err.to_string().contains("does not support"), "{err:#}");
+        // Without KMS keys there is no app epoch to bind.
+        assert_eq!(epoch(None, "none", true).await?, None);
+        assert_eq!(epoch(Some(2), "kms", true).await?, Some(2));
+        // SEV-SNP with KMS keys asks the KMS for the current epoch.
+        let err = epoch(None, "kms", true).await.unwrap_err();
+        assert!(err.to_string().contains("current app epoch"), "{err:#}");
+        Ok(())
     }
 
     #[test]
@@ -4130,7 +4191,19 @@ mod tests {
             mr_config_version(&manifest, CvmPlatform::Tdx, false, true)
                 .err()
                 .map(|error| error.to_string()),
-            Some("key provider ID requires MrConfigV3, but use_mrconfigid is disabled".to_string())
+            Some(MR_CONFIG_V3_REQUIRED.to_string())
+        );
+        let mut pinned = manifest.clone();
+        pinned.app_epoch = Some(1);
+        assert_eq!(
+            mr_config_version(&pinned, CvmPlatform::Tdx, true, false)?,
+            Some(MrConfigVersion::V3)
+        );
+        assert_eq!(
+            mr_config_version(&pinned, CvmPlatform::Tdx, false, false)
+                .err()
+                .map(|error| error.to_string()),
+            Some(MR_CONFIG_V3_REQUIRED.to_string())
         );
 
         let mut no_tee = manifest.clone();
@@ -4180,6 +4253,7 @@ mod tests {
         Image {
             info: ImageInfo {
                 sealed_env: false,
+                app_epoch_pin: false,
                 cmdline: None,
                 kernel: "kernel".to_string(),
                 initrd: "initrd".to_string(),
@@ -4518,6 +4592,7 @@ mod tests {
             disk_prealloc: DiskPrealloc::Off,
             annotations: Default::default(),
             launch_ticket: Some("t".repeat(32)),
+            app_epoch: None,
         };
 
         let mr_config = MrConfigV3::new(

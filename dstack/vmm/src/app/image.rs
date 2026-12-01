@@ -39,6 +39,10 @@ pub struct ImageInfo {
     /// Whether this guest supports SealedEnv. Missing metadata means legacy only.
     #[serde(default)]
     pub sealed_env: bool,
+    /// Whether this guest understands the MrConfigV3 `app_epoch` pin. Older
+    /// guests reject a document carrying it.
+    #[serde(default)]
+    pub app_epoch_pin: bool,
     #[serde(default)]
     pub is_dev: bool,
     /// OVMF measurement layout declared by the image. Older metadata.json files

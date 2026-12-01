@@ -78,12 +78,54 @@ class UpdateVmTests(unittest.TestCase):
             [params["launch_ticket"] for _, params in calls], ["t" * 32, ""]
         )
 
+    def test_app_epoch_is_pinned_and_removed(self) -> None:
+        """Pin epoch zero, then remove the pin; refuse before any change lands."""
+        cli = VMM_CLI.VmmCLI("http://127.0.0.1:8080")
+        updates: list[dict] = []
+        supported = True
+
+        def rpc(method, params=None):
+            if method == "GetInfo":
+                return {"found": True, "info": {"configuration": {"image": "img"}}}
+            if method == "ListImages":
+                return {"images": [{"name": "img", "app_epoch_pin": supported}]}
+            updates.append(params)
+            return {}
+
+        cli.rpc_call = rpc
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.update_vm("vm-id", vcpu=2, app_epoch=0)
+            cli.update_vm("vm-id", no_app_epoch=True)
+            with self.assertRaises(ValueError):
+                cli.update_vm("vm-id", app_epoch=-1)
+            supported = False
+            with self.assertRaisesRegex(Exception, "does not support app epoch pins"):
+                cli.update_vm("vm-id", vcpu=4, app_epoch=1)
+
+        self.assertEqual(
+            updates,
+            [
+                # The resize rides on the same request as the pin.
+                {"id": "vm-id", "vcpu": 2, "update_app_epoch": True, "app_epoch": 0},
+                {"id": "vm-id", "update_app_epoch": True},
+            ],
+        )
+
+    def test_env_is_sealed_only_at_a_typed_app_epoch(self) -> None:
+        """Never seal at an epoch only the host reports."""
+        seal = VMM_CLI.VmmCLI.sealing_app_epoch
+        self.assertIsNone(seal("vm", {}, None, False))
+        self.assertEqual(seal("vm", {"app_epoch": 1}, 1, False), 1)
+        self.assertIsNone(seal("vm", {"app_epoch": 1}, None, True))
+        with self.assertRaisesRegex(Exception, "pass --app-epoch 1"):
+            seal("vm", {"app_epoch": 1}, None, False)
+
     def test_compose_is_sent_as_is_with_env(self) -> None:
         """Send the rendered compose unchanged, refusing envs it does not allow."""
         cli = VMM_CLI.VmmCLI("http://127.0.0.1:8080")
         cli.rpc_call = Mock(return_value={"found": True, "info": {"app_id": "app"}})
         cli.encrypt_env_payload = Mock(return_value={"encrypted_env": "00"})
-        cli.image_supports_sealed_env = Mock(return_value=False)
+        cli.image_supports = Mock(return_value=False)
         compose = '{"allowed_envs": ["A"]}'
 
         with (
@@ -115,7 +157,7 @@ class UpdateVmTests(unittest.TestCase):
         }
         cli.rpc_call = Mock(return_value={"found": True, "info": info})
         cli.encrypt_env_payload = Mock(return_value={"encrypted_env": "00"})
-        cli.image_supports_sealed_env = Mock(return_value=False)
+        cli.image_supports = Mock(return_value=False)
 
         with (
             patch.object(VMM_CLI, "parse_env_file", return_value={"A": "1"}),
@@ -134,7 +176,7 @@ class UpdateVmTests(unittest.TestCase):
         cli = VMM_CLI.VmmCLI("http://127.0.0.1:8080")
         cli.rpc_call = Mock(return_value={"found": True, "info": {"app_id": "app"}})
         cli.encrypt_env_payload = Mock(return_value={})
-        cli.image_supports_sealed_env = Mock(return_value=False)
+        cli.image_supports = Mock(return_value=False)
         token_hash = hashlib.sha256(b"token").hexdigest()
 
         def update(token: str) -> None:
@@ -326,16 +368,22 @@ class SealedEnvTests(unittest.TestCase):
 
     def test_app_epoch_is_signed_and_used_for_sealing(self):
         """Bind the app epoch in both the signature and HPKE context."""
+
+        def sign(prefix: bytes) -> None:
+            digest = keccak(
+                prefix
+                + bytes.fromhex(self.app_id)
+                + self.epoch.to_bytes(4, "big")
+                + (2).to_bytes(4, "big")
+                + bytes.fromhex(self.response["public_key"])
+                + self.timestamp.to_bytes(8, "big")
+            )
+            self.response["signature"] = (
+                self.signer.sign_msg_hash(digest).to_bytes().hex()
+            )
+
         self.response["app_epoch"] = 2
-        digest = keccak(
-            b"dstack-sealed-env-pubkey-v1:"
-            + bytes.fromhex(self.app_id)
-            + self.epoch.to_bytes(4, "big")
-            + (2).to_bytes(4, "big")
-            + bytes.fromhex(self.response["public_key"])
-            + self.timestamp.to_bytes(8, "big")
-        )
-        self.response["signature"] = self.signer.sign_msg_hash(digest).to_bytes().hex()
+        sign(b"dstack-sealed-env-pubkey-v1:")
         payload = self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
         envelope = json.loads(bytes.fromhex(payload["sealed_env"]))
         self.assertEqual(envelope["version"], 1)
@@ -349,6 +397,19 @@ class SealedEnvTests(unittest.TestCase):
         self.assertEqual(
             plaintext, {"env": [{"key": k, "value": v} for k, v in self.envs.items()]}
         )
+        self.cli.encrypt_env_payload(self.envs, self.app_id, None, True, 2)
+        self.assertEqual(
+            self.cli.client.request.call_args.kwargs["body"],
+            {"app_id": self.app_id, "app_epoch": 2},
+        )
+        # A KMS predating app epoch selection serves the current epoch instead.
+        with self.assertRaisesRegex(Exception, "instead of the pinned 1"):
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, True, 1)
+        # A retired epoch's key is accepted only for the epoch the caller pinned.
+        sign(b"dstack-sealed-env-pubkey-historical-v1:")
+        self.cli.encrypt_env_payload(self.envs, self.app_id, None, True, 2)
+        with self.assertRaises(ValueError):
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
         self.response["app_epoch"] = 1
         with self.assertRaises(ValueError):
             self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
@@ -567,6 +628,7 @@ class SealedEnvTests(unittest.TestCase):
             no_tee=False,
             annotation=None,
             launch_ticket_file=None,
+            app_epoch=None,
             disk_prealloc=None,
             simulated_tee=None,
             swap=None,
@@ -588,7 +650,11 @@ class SealedEnvTests(unittest.TestCase):
                     "found": True,
                     "info": {
                         "app_id": self.app_id,
-                        "configuration": {"compose_file": compose, "image": "image"},
+                        "configuration": {
+                            "compose_file": compose,
+                            "image": "image",
+                            "app_epoch": args.app_epoch,
+                        },
                     },
                 }
             return {"id": "vm"}
@@ -619,6 +685,20 @@ class SealedEnvTests(unittest.TestCase):
                         else:
                             self.assertIn("encrypted_env", payload)
                             self.assertNotIn("sealed_env", payload)
+
+            # A pin is sent only to an image the VMM reports honoring it.
+            args.env_file, args.app_epoch = None, 0
+            for capability in [{"app_epoch_pin": True}, {}]:
+                self.cli.rpc_call.reset_mock()
+                if capability:
+                    self.cli.create_vm(args)
+                    method, payload = self.cli.rpc_call.call_args.args
+                    self.assertEqual((method, payload["app_epoch"]), ("CreateVm", 0))
+                else:
+                    with self.assertRaisesRegex(Exception, "does not support"):
+                        self.cli.create_vm(args)
+                    methods = [c.args[0] for c in self.cli.rpc_call.call_args_list]
+                    self.assertNotIn("CreateVm", methods)
 
 
 if __name__ == "__main__":

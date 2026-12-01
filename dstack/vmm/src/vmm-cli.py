@@ -348,8 +348,14 @@ def validate_uint(value: int, bits: int, name: str) -> None:
         raise ValueError(f"{name} must be a uint{bits}")
 
 
-def verify_sealed_env_pubkey(response: Dict, app_id: str) -> None:
-    """Authenticate a SealedEnv key against the locally pinned epoch signers."""
+def verify_sealed_env_pubkey(
+    response: Dict, app_id: str, pinned_app_epoch: Optional[int] = None
+) -> None:
+    """Authenticate a SealedEnv key against the locally pinned epoch signers.
+
+    With a pinned epoch, only that epoch's key is accepted; the KMS signs the
+    key of an app epoch older than the current one with a separate tag.
+    """
     if not CRYPTO_AVAILABLE:
         raise ImportError("Install the VMM CLI requirements to verify SealedEnv keys")
     app_id_bytes = bytes.fromhex(app_id.removeprefix("0x"))
@@ -360,6 +366,11 @@ def verify_sealed_env_pubkey(response: Dict, app_id: str) -> None:
     validate_uint(response_app_epoch, 32, "app_epoch")
     validate_uint(epoch, 32, "root_epoch")
     validate_uint(timestamp, 64, "timestamp")
+    if pinned_app_epoch is not None and response_app_epoch != pinned_app_epoch:
+        raise ValueError(
+            f"the KMS returned the key of app epoch {response_app_epoch} instead of "
+            f"the pinned {pinned_app_epoch}; it may predate app epoch selection"
+        )
     now = int(time.time())
     if now - timestamp > 300:
         raise ValueError("SealedEnv public key timestamp is stale")
@@ -367,19 +378,25 @@ def verify_sealed_env_pubkey(response: Dict, app_id: str) -> None:
         raise ValueError("SealedEnv public key timestamp is in the future")
     if len(app_id_bytes) != 20 or len(public_key) != 32 or len(signature) != 65:
         raise ValueError("Invalid SealedEnv app ID, public key or signature length")
-    digest = keccak(
-        b"dstack-sealed-env-pubkey-v1:"
-        + app_id_bytes
+    message = (
+        app_id_bytes
         + epoch.to_bytes(4, "big")
         + response_app_epoch.to_bytes(4, "big")
         + public_key
         + timestamp.to_bytes(8, "big")
     )
-    signer = keys.Signature(signature_bytes=signature).recover_public_key_from_msg_hash(
-        digest
-    )
+    prefixes = [b"dstack-sealed-env-pubkey-v1:"]
+    if pinned_app_epoch is not None:
+        prefixes.append(b"dstack-sealed-env-pubkey-historical-v1:")
     pins = {bytes.fromhex(pin.removeprefix("0x")) for pin in load_whitelist()}
-    if signer.to_compressed_bytes() not in pins:
+    signature = keys.Signature(signature_bytes=signature)
+    if not any(
+        signature.recover_public_key_from_msg_hash(
+            keccak(prefix + message)
+        ).to_compressed_bytes()
+        in pins
+        for prefix in prefixes
+    ):
         raise ValueError(
             "SealedEnv signer is not pinned; configure a trusted epoch signer with kms add"
         )
@@ -878,22 +895,31 @@ class VmmCLI:
         rows = [[img["name"], img.get("version", "-")] for img in images]
         print(format_table(rows, headers))
 
-    def image_supports_sealed_env(self, image: Optional[str]) -> bool:
-        """Read the selected image capability, treating missing metadata as legacy."""
+    def image_supports(self, image: Optional[str], capability: str) -> bool:
+        """Read an image capability, treating missing metadata as legacy."""
         if not image:
             return False
         images = self.rpc_call("ListImages").get("images", [])
         return any(
-            item.get("name") == image and item.get("sealed_env") is True
+            item.get("name") == image and item.get(capability) is True
             for item in images
         )
+
+    def ensure_app_epoch_pin(self, image: Optional[str]) -> None:
+        """Refuse a pin before any change lands; a VMM predating pins reports no image supporting them."""
+        if not self.image_supports(image, "app_epoch_pin"):
+            raise Exception(
+                f"image {image} does not support app epoch pins, "
+                "or the VMM predates them (needs dstack-vmm >= 0.6.7)"
+            )
 
     def get_sealed_env_pub_key(
         self,
         app_id: str,
         kms_url: Optional[str] = None,
+        app_epoch: Optional[int] = None,
     ) -> Dict:
-        """Return the authenticated current key; never downgrade on an unsigned error."""
+        """Return the authenticated key of `app_epoch` (default current); never downgrade on an unsigned error."""
         # KMS RA-TLS is authenticated by the pinned signer below. The VMM
         # path retains its configured TLS verification and authentication.
         client = VmmClient(kms_url, verify_tls=False) if kms_url else self.client
@@ -901,13 +927,15 @@ class VmmCLI:
             "POST",
             "/prpc/GetSealedEnvPubKey?json",
             headers={"Content-Type": "application/json"},
-            body={"app_id": app_id},
+            body={"app_id": app_id}
+            if app_epoch is None
+            else {"app_id": app_id, "app_epoch": app_epoch},
         )
         if status != 200:
             raise RuntimeError(f"GetSealedEnvPubKey failed with HTTP {status}")
         if not isinstance(response, dict):
             raise ValueError("Invalid GetSealedEnvPubKey response")
-        verify_sealed_env_pubkey(response, app_id)
+        verify_sealed_env_pubkey(response, app_id, app_epoch)
         return response
 
     def encrypt_env_payload(
@@ -916,11 +944,12 @@ class VmmCLI:
         app_id: str,
         kms_url: Optional[str],
         supports_sealed_env: bool,
+        app_epoch: Optional[int] = None,
     ) -> Dict:
         """Select encryption using the target image capability and KMS RPC support."""
         envs_list = [{"key": k, "value": v} for k, v in envs.items()]
         if supports_sealed_env:
-            key = self.get_sealed_env_pub_key(app_id, kms_url)
+            key = self.get_sealed_env_pub_key(app_id, kms_url, app_epoch)
             return {
                 "sealed_env": seal_env(
                     envs_list,
@@ -1175,6 +1204,10 @@ class VmmCLI:
         }
         if args.launch_ticket_file:
             params["launch_ticket"] = read_launch_ticket(args.launch_ticket_file)
+        if args.app_epoch is not None:
+            validate_uint(args.app_epoch, 32, "app_epoch")
+            self.ensure_app_epoch_pin(args.image)
+            params["app_epoch"] = args.app_epoch
         if args.disk_prealloc:
             params["disk_prealloc"] = args.disk_prealloc
         if args.simulated_tee:
@@ -1219,12 +1252,29 @@ class VmmCLI:
                     envs,
                     app_id,
                     encrypt_url,
-                    self.image_supports_sealed_env(args.image),
+                    self.image_supports(args.image, "sealed_env"),
+                    args.app_epoch,
                 )
             )
         response = self.rpc_call("CreateVm", params)
-        print(f"Created VM with ID: {response.get('id')}")
-        return response.get("id")
+        vm_id = response.get("id")
+        print(f"Created VM with ID: {vm_id}")
+        return vm_id
+
+    @staticmethod
+    def sealing_app_epoch(
+        vm_id: str, configuration: Dict, app_epoch: Optional[int], no_app_epoch: bool
+    ) -> Optional[int]:
+        """Return the app epoch to seal at, never one only the host reports."""
+        if app_epoch is not None or no_app_epoch:
+            return app_epoch
+        pinned = configuration.get("app_epoch")
+        if pinned is not None:
+            raise Exception(
+                f"VM {vm_id} is pinned to app epoch {pinned}; "
+                f"pass --app-epoch {pinned} to seal the env at it"
+            )
+        return None
 
     def update_vm_user_config(self, vm_id: str, user_config: str) -> None:
         """Update user config for a VM."""
@@ -1263,8 +1313,17 @@ class VmmCLI:
         net_queues: Optional[Union[int, str]] = None,
         annotations: Optional[Dict[str, str]] = None,
         launch_ticket: Optional[str] = None,
+        app_epoch: Optional[int] = None,
+        no_app_epoch: bool = False,
     ) -> None:
         """Update multiple aspects of a VM in one command."""
+        if app_epoch is not None:
+            validate_uint(app_epoch, 32, "app_epoch")
+            target_image = image
+            if target_image is None:
+                info = self.rpc_call("GetInfo", {"id": vm_id}).get("info") or {}
+                target_image = (info.get("configuration") or {}).get("image")
+            self.ensure_app_epoch_pin(target_image)
         encrypt_url = kms_encrypt_url or (kms_urls[0] if kms_urls else None)
         if env_file and not encrypt_url:
             raise Exception(
@@ -1289,13 +1348,16 @@ class VmmCLI:
             resize_params["image"] = image
             updates.append(f"image: {image}")
 
-        if resize_params and not env_file:
+        # Applied together with an env or pin change, so a rejected update
+        # leaves the VM unchanged.
+        atomic = env_file or app_epoch is not None or no_app_epoch
+        if resize_params and not atomic:
             resize_params["id"] = vm_id
             self.rpc_call("ResizeVm", resize_params)
 
         # handle upgrade operations (compose, env, user_config, ports, gpu)
         upgrade_params = {"id": vm_id}
-        if env_file:
+        if atomic:
             upgrade_params.update(resize_params)
 
         if app_compose is not None:
@@ -1342,10 +1404,14 @@ class VmmCLI:
                         envs,
                         vm_info_response["info"]["app_id"],
                         encrypt_url,
-                        self.image_supports_sealed_env(
+                        self.image_supports(
                             image
                             if image is not None
-                            else vm_configuration.get("image")
+                            else vm_configuration.get("image"),
+                            "sealed_env",
+                        ),
+                        self.sealing_app_epoch(
+                            vm_id, vm_configuration, app_epoch, no_app_epoch
                         ),
                     )
                 )
@@ -1477,6 +1543,16 @@ class VmmCLI:
                 "launch ticket" if launch_ticket else "launch ticket removed"
             )
 
+        if app_epoch is not None or no_app_epoch:
+            upgrade_params["update_app_epoch"] = True
+            if app_epoch is not None:
+                upgrade_params["app_epoch"] = app_epoch
+            updates.append(
+                f"app epoch: {app_epoch}"
+                if app_epoch is not None
+                else "app epoch unpinned"
+            )
+
         if no_tee is not None:
             upgrade_params["no_tee"] = no_tee
             updates.append("TEE disabled" if no_tee else "TEE enabled")
@@ -1512,6 +1588,8 @@ class VmmCLI:
         print(f"App ID:        {info.get('app_id', '-')}")
         print(f"Instance ID:   {info.get('instance_id', '-') or '-'}")
         print(f"Launch Ticket: {info.get('launch_ticket_hash') or '-'}")
+        app_epoch = config.get("app_epoch")
+        print(f"App Epoch:     {'-' if app_epoch is None else app_epoch}")
         print(f"App URL:       {info.get('app_url', '-') or '-'}")
         print(f"Image:         {config.get('image', '-')}")
         print(f"Image Version: {info.get('image_version', '-')}")
@@ -2183,6 +2261,12 @@ def main():
         "(requires dstack-vmm >= 0.6.5)",
     )
     deploy_parser.add_argument(
+        "--app-epoch",
+        type=int,
+        help="Pin the app key epoch the guest requests from the KMS "
+        "(requires dstack-vmm >= 0.6.7)",
+    )
+    deploy_parser.add_argument(
         "--disk-prealloc",
         choices=["off", "metadata", "falloc", "full"],
         default=None,
@@ -2452,6 +2536,15 @@ def main():
     launch_ticket_group.add_argument(
         "--no-launch-ticket", action="store_true", help="Remove the launch ticket"
     )
+    app_epoch_group = update_parser.add_mutually_exclusive_group()
+    app_epoch_group.add_argument(
+        "--app-epoch",
+        type=int,
+        help="Pin the app key epoch (requires dstack-vmm >= 0.6.7)",
+    )
+    app_epoch_group.add_argument(
+        "--no-app-epoch", action="store_true", help="Remove the app epoch pin"
+    )
 
     launch_ticket_parser = subparsers.add_parser(
         "launch-ticket", help="Create launch tickets and print their on-chain hash"
@@ -2559,6 +2652,8 @@ def main():
                 else args.launch_ticket_file
                 and read_launch_ticket(args.launch_ticket_file)
             ),
+            app_epoch=args.app_epoch,
+            no_app_epoch=args.no_app_epoch,
         )
     elif args.command == "kms":
         if not args.kms_action:

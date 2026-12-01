@@ -2172,6 +2172,36 @@ impl<T: GetDeviceId> Attestation<T> {
 }
 
 impl<T> Attestation<T> {
+    /// The app key epoch the launch measurement binds, if any.
+    ///
+    /// It is the boot-time `app-epoch` event where a register replays the runtime
+    /// events, and the MrConfigV3 pin on SEV-SNP, whose `HOST_DATA` binds the
+    /// document. Nitro Enclave binds neither.
+    pub fn decode_app_epoch(&self) -> Result<Option<u32>> {
+        match &self.quote {
+            AttestationQuote::DstackAmdSevSnp(q) => Ok(MrConfigV3::from_document(&q.mr_config)
+                .context("invalid amd sev-snp mr_config")?
+                .app_epoch),
+            AttestationQuote::DstackNitroEnclave(_) => Ok(None),
+            AttestationQuote::DstackTdx(_)
+            | AttestationQuote::DstackGcpTdx(_)
+            | AttestationQuote::DstackAwsNitroTpm(_) => {
+                match find_event_payloads(&self.runtime_events, "app-epoch").as_slice() {
+                    [] => Ok(None),
+                    [payload] => {
+                        let epoch = payload
+                            .as_slice()
+                            .try_into()
+                            .ok()
+                            .context("app-epoch event must be a 4-byte big-endian integer")?;
+                        Ok(Some(u32::from_be_bytes(epoch)))
+                    }
+                    _ => bail!("multiple app-epoch events"),
+                }
+            }
+        }
+    }
+
     /// Decode the quote
     pub fn decode_tdx_quote(&self) -> Result<Quote> {
         let Some(tdx_quote) = self.tdx_quote() else {
@@ -2916,6 +2946,80 @@ mod tests {
             config: "{}".into(),
             report: (),
         }
+    }
+
+    #[test]
+    fn app_epoch_comes_from_the_boot_time_event() {
+        let with_events = |events: Vec<RuntimeEvent>| Attestation {
+            runtime_events: events,
+            ..dummy_tdx_attestation([0; 64])
+        };
+        let epoch = |epoch: u32| v1_event("app-epoch".into(), epoch.to_be_bytes().to_vec());
+        let ready = || v1_event("system-ready".into(), Vec::new());
+
+        assert_eq!(with_events(vec![]).decode_app_epoch().unwrap(), None);
+        assert_eq!(
+            with_events(vec![epoch(3), ready()])
+                .decode_app_epoch()
+                .unwrap(),
+            Some(3)
+        );
+        // Events after system-ready are the application's own.
+        assert_eq!(
+            with_events(vec![ready(), epoch(3)])
+                .decode_app_epoch()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            with_events(vec![epoch(3), ready(), epoch(1)])
+                .decode_app_epoch()
+                .unwrap(),
+            Some(3)
+        );
+        assert!(with_events(vec![epoch(3), epoch(1)])
+            .decode_app_epoch()
+            .is_err());
+        assert!(with_events(vec![v1_event("app-epoch".into(), vec![1])])
+            .decode_app_epoch()
+            .is_err());
+    }
+
+    #[test]
+    fn app_epoch_without_a_runtime_register() {
+        let with_quote = |quote| Attestation {
+            quote,
+            // A runtime event never stands in for the bound document.
+            runtime_events: vec![v1_event("app-epoch".into(), 3u32.to_be_bytes().to_vec())],
+            ..dummy_tdx_attestation([0; 64])
+        };
+        let snp = |mr_config: String| {
+            with_quote(AttestationQuote::DstackAmdSevSnp(SnpQuote {
+                report: Vec::new(),
+                cert_chain: Vec::new(),
+                mr_config,
+            }))
+        };
+        let document = |app_epoch| {
+            MrConfigV3::new(
+                vec![0x11; 20],
+                vec![0x22; 32],
+                None,
+                dstack_types::KeyProviderKind::Kms,
+                vec![0x33; 33],
+                vec![0x44; 20],
+            )
+            .with_app_epoch(app_epoch)
+            .to_canonical_json()
+        };
+
+        assert_eq!(snp(document(Some(1))).decode_app_epoch().unwrap(), Some(1));
+        assert_eq!(snp(document(None)).decode_app_epoch().unwrap(), None);
+        assert!(snp("{}".into()).decode_app_epoch().is_err());
+        let nitro = with_quote(AttestationQuote::DstackNitroEnclave(DstackNitroQuote {
+            nsm_quote: Vec::new(),
+        }));
+        assert_eq!(nitro.decode_app_epoch().unwrap(), None);
     }
 
     fn tdx_event(imr: u32, event_type: u32, event_payload: &[u8]) -> TdxEvent {

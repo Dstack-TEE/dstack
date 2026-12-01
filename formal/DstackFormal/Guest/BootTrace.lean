@@ -23,7 +23,7 @@ policy gate, `app_id` defaulting to the truncated compose hash and its
 20-byte check, instance-id seed regeneration, `no_instance_id`, platform
 binding on/off and SNP, any number of init scripts, GPU gate fail/pass with or
 without a `gpu-attestation` payload, every key-provider kind (KMS with
-`os-image-hash`; SEV-SNP with its early `verify_app_config` and encrypted-storage
+`os-image-hash` and `app-epoch`; SEV-SNP with its early `verify_app_config` and encrypted-storage
 requirement), key-provider failure, empty disk key, config-id and key-provider
 pin checks, cmdline parse failure, mount, env decryption, env-window closing.
 
@@ -31,8 +31,9 @@ Proven:
 * `emitNames_run_prefix`, `appStarted_spec`: the runtime events of
   any run are a prefix of `system-preparing, app-id, compose-hash,
   init-script-hash*, gpu-policy-hash, instance-id, boot-mr-done,
-  [os-image-hash], [gpu-attestation], key-provider, storage-fs,
-  storage-encrypted, system-ready`, and exactly that on success.
+  [os-image-hash], [gpu-attestation], key-provider, [app-epoch], storage-fs,
+  storage-encrypted, system-ready`, and exactly that on success (the bracketed
+  `os-image-hash` and `app-epoch` appear exactly for KMS keys).
 * Ordering: keys are requested only after `boot-mr-done`
   (`requestKeys_after_bootMrDone`); the config-id check, the `key-provider`
   measurement and both storage events precede the mount
@@ -55,7 +56,9 @@ sync, swap, gateway registration (non-fatal in Rust) and file linking are
 omitted. `keys.key_provider.kind()` is modeled as the requested kind, which
 holds for every branch of `request_app_keys` / `gen_app_keys_from_seed`. The
 host-supplied env ciphertext and disk contents are not modeled; they are
-authenticated by keys, not measured.
+authenticated by keys, not measured. The MrConfigV3 `app_epoch` pin sent with
+the KMS key request is not modeled either: only the check of the served epoch
+against the pin in `verify_app_config` is.
 -/
 
 namespace DstackFormal.Guest.BootTrace
@@ -89,6 +92,7 @@ inductive Ev where
   | osImageHash
   | gpuAttestation
   | keyProvider
+  | appEpoch
   | storageFs
   | storageEncrypted
   | systemReady
@@ -106,6 +110,7 @@ def Ev.name : Ev → String
   | .osImageHash => "os-image-hash"
   | .gpuAttestation => "gpu-attestation"
   | .keyProvider => "key-provider"
+  | .appEpoch => "app-epoch"
   | .storageFs => "storage-fs"
   | .storageEncrypted => "storage-encrypted"
   | .systemReady => "system-ready"
@@ -136,6 +141,8 @@ structure Keys where
   diskKey : Bytes
   providerId : Bytes
   osImageHash : Bytes
+  /-- `KeyProvider::Kms { app_epoch, .. }` (unused for other providers). -/
+  appEpoch : UInt32
 
 /-- `LocalMrConfigValues` passed to `verify_mr_config_id`. -/
 structure LocalValues where
@@ -146,6 +153,7 @@ structure LocalValues where
   instanceId : Bytes
   keyProvider : KeyProviderKind
   keyProviderId : Bytes
+  appEpoch : Option UInt32
 
 /-- Inputs of the AWS `MrConfig::V2` extended into PCR8. -/
 structure ConfigPcrInput where
@@ -206,17 +214,30 @@ def emitAll (l : List (Ev × Bytes)) : List Step := l.map fun x => .act (.emit x
 /-- Payload of `storage-encrypted`: `b"1"` or `b"0"`. -/
 def encFlag (enc : Bool) : Bytes := if enc then [0x31] else [0x30]
 
+/-- `u32::to_be_bytes`. -/
+def be32 (x : UInt32) : Bytes :=
+  [(x >>> 24).toUInt8, (x >>> 16).toUInt8, (x >>> 8).toUInt8, x.toUInt8]
+
+#guard be32 0x01020304 = [1, 2, 3, 4]
+
+/-- The local app epoch of `verify_app`: the served epoch for KMS keys only. -/
+def localAppEpoch (kind : KeyProviderKind) (k : Keys) : Option UInt32 :=
+  if kind = .kms then some k.appEpoch else none
+
 /-- `Stage0::setup_fs` after `request_app_keys`, then `Stage1::setup`. -/
 def afterKeys (F : Fns) (h : Host) (p : Platform) (c : AppCompose)
-    (loc : KeyProviderKind → Bytes → LocalValues) (gpuEv : Option Bytes)
+    (loc : KeyProviderKind → Bytes → Option UInt32 → LocalValues) (gpuEv : Option Bytes)
     (kind : KeyProviderKind) (k : Keys) : List Step :=
   [.check !k.diskKey.isEmpty] ++
   (match gpuEv with
    | some ev => [.act (.emit .gpuAttestation ev)]
    | none => []) ++
-  [.act (.checkConfig (loc kind k.providerId)), .check (p.configOk (loc kind k.providerId)),
+  [.act (.checkConfig (loc kind k.providerId (localAppEpoch kind k))),
+   .check (p.configOk (loc kind k.providerId (localAppEpoch kind k))),
    .check (c.keyProviderId.isEmpty || c.keyProviderId == k.providerId),
-   .act (.emit .keyProvider (F.keyProviderInfo kind k.providerId)), .act .writeKeys] ++
+   .act (.emit .keyProvider (F.keyProviderInfo kind k.providerId))] ++
+  (if kind = .kms then [.act (.emit .appEpoch (be32 k.appEpoch))] else []) ++
+  [.act .writeKeys] ++
   match h.cmdline with
   | none => [.fail]
   | some (enc, fs0) =>
@@ -231,10 +252,10 @@ def afterKeys (F : Fns) (h : Host) (p : Platform) (c : AppCompose)
 /-- `request_app_keys` (with the SEV-SNP pre-checks of `get_snp_seed` and the
 `os-image-hash` emission of `request_app_keys_from_kms`), then `afterKeys`. -/
 def keyPhase (F : Fns) (h : Host) (p : Platform) (c : AppCompose) (log : List (Ev × Bytes))
-    (loc : KeyProviderKind → Bytes → LocalValues) (gpuEv : Option Bytes) : List Step :=
+    (loc : KeyProviderKind → Bytes → Option UInt32 → LocalValues) (gpuEv : Option Bytes) : List Step :=
   let kind := c.keyProvider
   (if kind = .sevSnp then
-    [.check p.isSnp, .act (.checkConfig (loc .sevSnp [])), .check (p.configOk (loc .sevSnp []))] ++
+    [.check p.isSnp, .act (.checkConfig (loc .sevSnp [] none)), .check (p.configOk (loc .sevSnp [] none))] ++
       (match h.cmdline with
        | none => [.fail]
        | some (enc, _) => [.check enc])
@@ -270,9 +291,9 @@ def measuredLog (F : Fns) (h : Host) (p : Platform) (c : AppCompose) : List (Ev 
 
 /-- The `AppInfo` values handed to `verify_app_config`. -/
 def localValues (F : Fns) (h : Host) (p : Platform) (c : AppCompose)
-    (kind : KeyProviderKind) (id : Bytes) : LocalValues :=
+    (kind : KeyProviderKind) (id : Bytes) (appEpoch : Option UInt32) : LocalValues :=
   ⟨F.sha256 h.composeFile, F.gpuPolicyHash h.composeFile, c.initScripts.map F.sha256,
-    effectiveAppId F h, instanceIdOf F h p c, kind, id⟩
+    effectiveAppId F h, instanceIdOf F h p c, kind, id, appEpoch⟩
 
 /-- `measure_app_info` from the first event on, then the rest of `setup_fs`. -/
 def body (F : Fns) (h : Host) (p : Platform) (c : AppCompose) : List Step :=
@@ -356,8 +377,9 @@ def emits (l : List (Ev × Bytes)) : List Action := l.map fun x => .emit x.1 x.2
 theorem actions_afterKeys (F : Fns) (h : Host) (p : Platform) (c : AppCompose) loc g kind k :
     actions (afterKeys F h p c loc g kind k) =
       (match g with | some ev => [.emit .gpuAttestation ev] | none => []) ++
-      [.checkConfig (loc kind k.providerId),
-       .emit .keyProvider (F.keyProviderInfo kind k.providerId), .writeKeys] ++
+      [.checkConfig (loc kind k.providerId (localAppEpoch kind k)),
+       .emit .keyProvider (F.keyProviderInfo kind k.providerId)] ++
+      (if kind = .kms then [.emit .appEpoch (be32 k.appEpoch)] else []) ++ [.writeKeys] ++
       match h.cmdline with
       | none => []
       | some (enc, fs0) =>
@@ -366,11 +388,11 @@ theorem actions_afterKeys (F : Fns) (h : Host) (p : Platform) (c : AppCompose) l
          .mount enc (c.storageFs.getD fs0) c.storageDiscard k.diskKey,
          .emit .systemReady [], .decryptEnv c.allowedEnvs, .closeEnvWindow] := by
   unfold afterKeys
-  cases g <;> cases h.cmdline <;> rfl
+  by_cases hm : kind = .kms <;> cases g <;> cases h.cmdline <;> simp [hm, actions]
 
 theorem actions_keyPhase (F : Fns) (h : Host) (p : Platform) (c : AppCompose) log loc g :
     actions (keyPhase F h p c log loc g) =
-      (if c.keyProvider = .sevSnp then [.checkConfig (loc .sevSnp [])] else []) ++
+      (if c.keyProvider = .sevSnp then [.checkConfig (loc .sevSnp [] none)] else []) ++
       [.requestKeys c.keyProvider log] ++
       match p.keys c.keyProvider log with
       | none => []
@@ -515,7 +537,8 @@ theorem mount_after_measurements (F : Fns) (h : Host) (p : Platform) :
     (fun _ => rfl) ?_ <;>
   · intro c loc g kind k
     rw [actions_afterKeys]
-    cases g <;> cases h.cmdline <;> simp [precedes, isMount, isEmit, isCheckConfig]
+    by_cases hm : kind = .kms <;> cases g <;> cases h.cmdline <;>
+      simp [hm, precedes, isMount, isEmit, isCheckConfig]
 
 /-- App keys are written to disk only after the config-id check. -/
 theorem writeKeys_after_checkConfig (F : Fns) (h : Host) (p : Platform) :
@@ -524,7 +547,8 @@ theorem writeKeys_after_checkConfig (F : Fns) (h : Host) (p : Platform) :
     (fun _ => rfl) ?_
   intro c loc g kind k
   rw [actions_afterKeys]
-  cases g <;> cases h.cmdline <;> simp [precedes, isWriteKeys, isCheckConfig]
+  by_cases hm : kind = .kms <;> cases g <;> cases h.cmdline <;>
+    simp [hm, precedes, isWriteKeys, isCheckConfig]
 
 /-- The env is decrypted only after `system-ready`. -/
 theorem decryptEnv_after_systemReady (F : Fns) (h : Host) (p : Platform) :
@@ -533,7 +557,8 @@ theorem decryptEnv_after_systemReady (F : Fns) (h : Host) (p : Platform) :
     (fun _ => rfl) ?_
   intro c loc g kind k
   rw [actions_afterKeys]
-  cases g <;> cases h.cmdline <;> simp [precedes, isDecryptEnv, isEmit]
+  by_cases hm : kind = .kms <;> cases g <;> cases h.cmdline <;>
+    simp [hm, precedes, isDecryptEnv, isEmit]
 
 /-! ## Event order -/
 
@@ -545,12 +570,17 @@ def expectedNames (kind : KeyProviderKind) (nInit : Nat) (gpuAttested : Bool) : 
     [.gpuPolicyHash, .instanceId, .bootMrDone] ++
     (if kind = .kms then [.osImageHash] else []) ++
     (if gpuAttested then [.gpuAttestation] else []) ++
-    [.keyProvider, .storageFs, .storageEncrypted, .systemReady]
+    [.keyProvider] ++ (if kind = .kms then [.appEpoch] else []) ++
+    [.storageFs, .storageEncrypted, .systemReady]
 
 #guard (expectedNames .kms 1 false).map Ev.name =
   ["system-preparing", "app-id", "compose-hash", "init-script-hash", "gpu-policy-hash",
-   "instance-id", "boot-mr-done", "os-image-hash", "key-provider", "storage-fs",
+   "instance-id", "boot-mr-done", "os-image-hash", "key-provider", "app-epoch", "storage-fs",
    "storage-encrypted", "system-ready"]
+
+#guard (expectedNames .sevSnp 0 false).map Ev.name =
+  ["system-preparing", "app-id", "compose-hash", "gpu-policy-hash", "instance-id",
+   "boot-mr-done", "key-provider", "storage-fs", "storage-encrypted", "system-ready"]
 
 theorem emitNames_append (a b : List Action) : emitNames (a ++ b) = emitNames a ++ emitNames b := by
   simp [emitNames, List.filterMap_append]
@@ -577,11 +607,12 @@ theorem emitNames_premeasured (F : Fns) (h : Host) (c : AppCompose) :
 theorem emitNames_afterKeys (F : Fns) (h : Host) (p : Platform) (c : AppCompose) loc g kind k :
     emitNames (actions (afterKeys F h p c loc g kind k)) =
       (if g.isSome then [.gpuAttestation] else []) ++ [.keyProvider] ++
+        (if kind = .kms then [.appEpoch] else []) ++
         match h.cmdline with
         | none => []
         | some _ => [.storageFs, .storageEncrypted, .systemReady] := by
   rw [actions_afterKeys]
-  cases g <;> cases h.cmdline <;> rfl
+  by_cases hm : kind = .kms <;> cases g <;> cases h.cmdline <;> simp [hm, emitNames]
 
 set_option linter.unusedSimpArgs false in
 theorem emitNames_body (F : Fns) (h : Host) (p : Platform) (c : AppCompose) :
@@ -597,6 +628,7 @@ theorem emitNames_body (F : Fns) (h : Host) (p : Platform) (c : AppCompose) :
         | some _ =>
           (if c.keyProvider = .kms then [.osImageHash] else []) ++
           (if g.isSome then [.gpuAttestation] else []) ++ [.keyProvider] ++
+          (if c.keyProvider = .kms then [.appEpoch] else []) ++
           match h.cmdline with
           | none => []
           | some _ => [.storageFs, .storageEncrypted, .systemReady] := by
@@ -638,8 +670,9 @@ theorem program_ok (F : Fns) (h : Host) (p : Platform)
       (effectiveAppId F h).length = 20 ∧ p.gpu c = some g ∧
       p.keys c.keyProvider (measuredLog F h p c) = some k ∧ h.cmdline = some (enc, fs0) ∧
       (c.keyProvider = .sevSnp →
-        p.isSnp = true ∧ p.configOk (localValues F h p c .sevSnp []) = true ∧ enc = true) ∧
-      k.diskKey ≠ [] ∧ p.configOk (localValues F h p c c.keyProvider k.providerId) = true ∧
+        p.isSnp = true ∧ p.configOk (localValues F h p c .sevSnp [] none) = true ∧ enc = true) ∧
+      k.diskKey ≠ [] ∧
+      p.configOk (localValues F h p c c.keyProvider k.providerId (localAppEpoch c.keyProvider k)) = true ∧
       (c.keyProviderId = [] ∨ c.keyProviderId = k.providerId) ∧
       p.mountOk = true ∧ p.envOk = true ∧ p.windowClosed = true := by
   have chk : ∀ b, Step.check b ∈ program F h p → b = true := fun b hb => hok _ hb
@@ -683,7 +716,8 @@ theorem program_ok (F : Fns) (h : Host) (p : Platform)
     refine ⟨cb _ ?_, cb _ ?_, cb _ ?_⟩ <;> (unfold body keyPhase; simp [hg, hk, hs, hcl])
   · have := ca (!k.diskKey.isEmpty) (by unfold afterKeys; simp)
     simpa [List.isEmpty_iff] using this
-  · exact ca (p.configOk (localValues F h p c c.keyProvider k.providerId)) (by unfold afterKeys; simp)
+  · exact ca (p.configOk (localValues F h p c c.keyProvider k.providerId (localAppEpoch c.keyProvider k)))
+      (by unfold afterKeys; simp)
   · have := ca (c.keyProviderId.isEmpty || c.keyProviderId == k.providerId) (by unfold afterKeys; simp)
     simpa [List.isEmpty_iff] using this
   · exact ca p.mountOk (by unfold afterKeys; simp [hcl])

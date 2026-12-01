@@ -122,6 +122,11 @@ pub struct VerificationDetails {
     pub advisory_ids: Vec<String>,
     /// decoded app_info.key_provider_info; name is e.g. "kms" or "local".
     pub key_provider: Option<KeyProviderInfo>,
+    /// App key epoch the measurement binds: the boot-time `app-epoch` event on
+    /// dstack TDX, GCP TDX and AWS NitroTPM, the MrConfigV3 `app_epoch` on
+    /// SEV-SNP. None where nothing records it, such as older guests, Nitro
+    /// Enclave or keys not provided by a KMS.
+    pub app_epoch: Option<u32>,
     pub app_info: Option<AppInfo>,
     /// Canonical auth-policy input matching the KMS bootAuth payload.
     #[serde(skip_serializing_if = "Option::is_none")]

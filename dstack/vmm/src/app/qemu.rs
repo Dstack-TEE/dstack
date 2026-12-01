@@ -1520,10 +1520,12 @@ mod tests {
                 disk_prealloc: DiskPrealloc::Off,
                 annotations: Default::default(),
                 launch_ticket: None,
+                app_epoch: None,
             },
             image: Image {
                 info: ImageInfo {
                     sealed_env: false,
+                    app_epoch_pin: false,
                     cmdline: Some("console=hvc0".into()),
                     kernel: "kernel".into(),
                     initrd: "initrd".into(),

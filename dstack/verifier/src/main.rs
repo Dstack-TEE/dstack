@@ -228,7 +228,9 @@ async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()
         .await
         .map_err(|e| anyhow::anyhow!("failed to verify RA-TLS certificate: {:#}", e))?;
 
-    let app_info = verified.decode_app_info(false);
+    let app_info = verified
+        .decode_app_info(false)
+        .and_then(|info| Ok((info, verified.attestation.decode_app_epoch()?)));
     // Bind the reported os_image_hash to the attested boot measurement. For
     // every platform except TDX legacy this is a self-contained check (no image
     // download); relying parties should only trust `os_image_hash` when
@@ -272,7 +274,7 @@ fn cert_oneshot_result(
     tee_variant: ra_tls::attestation::TeeVariant,
     report_data: &[u8],
     public_key_der: &[u8],
-    app_info: Result<ra_tls::attestation::AppInfo>,
+    app_info: Result<(ra_tls::attestation::AppInfo, Option<u32>)>,
     os_image_hash_verified: bool,
 ) -> serde_json::Value {
     let reason = app_info
@@ -286,7 +288,8 @@ fn cert_oneshot_result(
             "tee_variant": tee_variant,
             "report_data": hex::encode(report_data),
             "public_key_der": hex::encode(public_key_der),
-            "app_info": app_info.ok().map(|info| serde_json::json!({
+            "app_epoch": app_info.as_ref().ok().and_then(|(_, app_epoch)| *app_epoch),
+            "app_info": app_info.ok().map(|(info, _)| serde_json::json!({
                 "app_id": hex::encode(info.app_id),
                 "compose_hash": hex::encode(info.compose_hash),
                 "instance_id": hex::encode(info.instance_id),
@@ -564,10 +567,11 @@ mod cert_oneshot_result_tests {
             TeeVariant::DstackTdx,
             &[0u8; 64],
             b"spki",
-            Ok(app_info()),
+            Ok((app_info(), Some(2))),
             true,
         );
         assert_eq!(valid["is_valid"], serde_json::json!(true));
+        assert_eq!(valid["details"]["app_epoch"], serde_json::json!(2));
         assert_eq!(valid["reason"], serde_json::Value::Null);
         assert_eq!(
             valid["details"]["app_info"]["compose_hash"],

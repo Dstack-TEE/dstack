@@ -476,6 +476,7 @@ cat <<EOF > "${OUTPUT_DIR}/metadata.json"
     "version": "$DSTACK_VERSION",
     "git_revision": "$GIT_REVISION",
     "sealed_env": true,
+    "app_epoch_pin": true,
     "builder": "$BACKEND",
     "shared_ro": true,
     "is_dev": ${IS_DEV},

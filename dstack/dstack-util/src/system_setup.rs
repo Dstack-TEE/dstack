@@ -2616,12 +2616,20 @@ impl<'a> Stage0<'a> {
         if self.shared.sys_config.kms_urls.is_empty() {
             bail!("No KMS URLs are set");
         }
+        // verify_app checks the served keys against this pin.
+        let app_epoch = config_id_verifier::bound_mr_config_v3()
+            .context("failed to read the app epoch pin")?
+            .and_then(|mr_config| mr_config.app_epoch);
+        // Refuse before any key is released; verify_app enforces it again.
+        if app_epoch.is_none() && detect_tee_variant()? == TeeVariant::DstackAmdSevSnp {
+            bail!("amd sev-snp mr_config must pin app_epoch for the KMS key provider; upgrade the VMM");
+        }
         let mut errors = vec![];
         for kms_url in &self.shared.sys_config.kms_urls {
             let kms_url = kms_rpc_url(kms_url);
             match self
                 .shared
-                .request_app_keys_from_kms(kms_url.clone(), None, None, None)
+                .request_app_keys_from_kms(kms_url.clone(), None, app_epoch, None)
                 .await
             {
                 Ok((keys, os_image_hash)) => {
@@ -3322,32 +3330,43 @@ impl<'a> Stage0<'a> {
         app_info: &AppInfo,
         provider: KeyProviderKind,
         provider_id: &[u8],
+        app_epoch: Option<u32>,
     ) -> Result<()> {
-        config_id_verifier::verify_mr_config_id(
-            &app_info.compose_hash,
-            &app_info.gpu_policy_hash,
-            &app_info.init_script_hashes,
-            &app_info
+        config_id_verifier::verify_mr_config_id(config_id_verifier::LocalMrConfigValues {
+            compose_hash: &app_info.compose_hash,
+            gpu_policy_hash: &app_info.gpu_policy_hash,
+            init_script_hashes: &app_info.init_script_hashes,
+            app_id: &app_info
                 .instance_info
                 .app_id
                 .as_slice()
                 .try_into()
                 .ok()
                 .context("Invalid app id")?,
-            &app_info.instance_info.instance_id,
-            provider,
-            provider_id,
-        )?;
+            instance_id: &app_info.instance_info.instance_id,
+            key_provider: provider,
+            key_provider_id: provider_id,
+            app_epoch,
+        })?;
         self.verify_key_provider_id(provider_id)
     }
 
     fn verify_app(&self, app_info: &AppInfo, keys: &AppKeys) -> Result<()> {
-        self.verify_app_config(app_info, keys.key_provider.kind(), keys.key_provider.id())?;
+        let app_epoch = kms_app_epoch(keys);
+        self.verify_app_config(
+            app_info,
+            keys.key_provider.kind(),
+            keys.key_provider.id(),
+            app_epoch,
+        )?;
         let kp_info = KeyProviderInfo::new(
             keys.key_provider.kind().measurement_name().into(),
             hex::encode(keys.key_provider.id()),
         );
         emit_key_provider_info(&kp_info)?;
+        if let Some(app_epoch) = app_epoch {
+            emit_runtime_event("app-epoch", &app_epoch.to_be_bytes())?;
+        }
         Ok(())
     }
 
@@ -3688,6 +3707,13 @@ where
 fn kms_root_epoch(keys: &AppKeys) -> Option<u32> {
     match keys.key_provider {
         KeyProvider::Kms { root_epoch, .. } => Some(root_epoch),
+        _ => None,
+    }
+}
+
+fn kms_app_epoch(keys: &AppKeys) -> Option<u32> {
+    match keys.key_provider {
+        KeyProvider::Kms { app_epoch, .. } => Some(app_epoch),
         _ => None,
     }
 }

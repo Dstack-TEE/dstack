@@ -31,7 +31,18 @@ The guest still enforces the application's environment-name allowlist.
 ## Keys and signatures
 
 `GetSealedEnvPubKey` is available on KMS and proxied by VMM. Its request contains
-`app_id` (20 bytes) only and always selects the current active epochs. Historical
+`app_id` (20 bytes) and an optional `app_epoch`. It always selects the current
+root epoch, and the current app epoch unless `app_epoch` asks for an older one,
+which a VM pinned to that app epoch needs; a future app epoch is refused. The KMS
+signs the key of an older app epoch with the prefix
+`dstack-sealed-env-pubkey-historical-v1` instead of `dstack-sealed-env-pubkey-v1`,
+so a verifier expecting the current key rejects it even when the request was
+altered in transit. Accept that prefix only for an app epoch the user chose,
+never one the host reports. vmm-cli does: it accepts the prefix only for the
+`--app-epoch` typed on the command line and refuses to seal at a pin only the
+VMM reports. The VMM web UI verifies no signature; it trusts the key the VMM
+returns over its own origin, and its update dialog prefills the pin the VMM
+reports. The SDK verifiers accept only the current-epoch prefix. Historical
 private keys for decryption and migration are obtained through `GetAppKey`, not
 through either environment public-key endpoint. The response contains
 `public_key`, `root_epoch`, `app_epoch`, `timestamp`, and `signature`.
@@ -53,6 +64,9 @@ The public-key response signs Keccak256 of this unambiguous byte sequence:
 "dstack-sealed-env-pubkey-v1:" || app_id[20] || root_epoch[4, big-endian]
     || app_epoch[4, big-endian] || public_key[32] || timestamp[8, big-endian]
 ```
+
+For an app epoch older than the current one, the prefix is
+`"dstack-sealed-env-pubkey-historical-v1:"` and the rest is unchanged.
 
 The signing key is the selected epoch's secp256k1 root. The signature is
 `r[32] || s[32] || recovery_id[1]`. Clients must compare the recovered signer

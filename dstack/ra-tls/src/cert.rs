@@ -24,7 +24,8 @@ use x509_parser::public_key::PublicKey;
 use x509_parser::x509::SubjectPublicKeyInfo;
 
 use crate::oids::{
-    PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO, PHALA_RATLS_ATTESTATION, PHALA_RATLS_CERT_USAGE,
+    PHALA_RATLS_APP_EPOCH, PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO, PHALA_RATLS_ATTESTATION,
+    PHALA_RATLS_CERT_USAGE,
 };
 use crate::traits::CertExt;
 #[cfg(feature = "quote")]
@@ -94,6 +95,7 @@ impl CaCert {
         &self,
         csr: &CertSigningRequestV2,
         app_info: Option<&AppInfo>,
+        app_epoch: Option<u32>,
         usage: &str,
     ) -> Result<Certificate> {
         let pki = rcgen::SubjectPublicKeyInfo::from_der(&csr.pubkey)
@@ -118,6 +120,7 @@ impl CaCert {
             .maybe_attestation(attestation)
             .maybe_app_id(app_id)
             .maybe_app_info(ext_app_info)
+            .maybe_app_epoch(app_epoch)
             .special_usage(usage)
             .maybe_not_before(
                 cfg.not_before
@@ -362,6 +365,7 @@ pub struct CertRequest<'a, Key> {
     ca_level: Option<u8>,
     app_id: Option<&'a [u8]>,
     app_info: Option<&'a AppInfo>,
+    app_epoch: Option<u32>,
     special_usage: Option<&'a str>,
     attestation: Option<&'a VersionedAttestation>,
     not_before: Option<SystemTime>,
@@ -404,6 +408,9 @@ impl<Key> CertRequest<'_, Key> {
             let app_info_bytes =
                 rmp_serde::to_vec_named(&app_info).context("failed to serialize app info")?;
             add_ext(&mut params, PHALA_RATLS_APP_INFO, app_info_bytes);
+        }
+        if let Some(app_epoch) = self.app_epoch {
+            add_ext(&mut params, PHALA_RATLS_APP_EPOCH, app_epoch.to_be_bytes());
         }
         if let Some(usage) = self.special_usage {
             add_ext(&mut params, PHALA_RATLS_CERT_USAGE, usage);
@@ -797,7 +804,7 @@ mod tests {
             .into_versioned(),
         };
 
-        let error = match ca.sign_csr(&csr, None, "app:custom") {
+        let error = match ca.sign_csr(&csr, None, None, "app:custom") {
             Ok(_) => panic!("an unrepresentable not_after must be rejected"),
             Err(error) => error,
         };
@@ -1004,6 +1011,20 @@ mod tests {
             assert_eq!(decoded.key_provider_info, app_info.key_provider_info);
             assert_eq!(decoded.init_script_hashes, app_info.init_script_hashes);
         }
+
+        #[test]
+        fn app_epoch_survives_a_certificate_round_trip() {
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = CertRequest::builder()
+                .key(&key)
+                .subject("test.example.com")
+                .app_epoch(7)
+                .build()
+                .self_signed()
+                .unwrap();
+
+            assert_eq!(cert.get_app_epoch().unwrap(), Some(7));
+        }
     }
 
     #[test]
@@ -1043,7 +1064,7 @@ mod tests {
             }
             .into_versioned(),
         };
-        let Err(err) = CaCert::from_parts(ca_key, ca_cert).sign_csr(&csr, None, "app:custom")
+        let Err(err) = CaCert::from_parts(ca_key, ca_cert).sign_csr(&csr, None, None, "app:custom")
         else {
             panic!("app info must not be invented");
         };

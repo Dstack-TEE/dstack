@@ -9,7 +9,7 @@ import type { vmm as VmmTypes } from '../proto/vmm_rpc';
 export type EnvEntry = { key: string; value: string; spec?: string };
 type EnvPayload = { sealed_env?: Uint8Array; encrypted_env?: Uint8Array };
 type KeyClient = {
-  getSealedEnvPubKey(request: VmmTypes.IAppId): Promise<VmmTypes.ISealedEnvPubKeyResponse>;
+  getSealedEnvPubKey(request: VmmTypes.ISealedEnvPubKeyRequest): Promise<VmmTypes.ISealedEnvPubKeyResponse>;
   getAppEnvEncryptPubKey(request: VmmTypes.IAppId): Promise<VmmTypes.IPublicKeyResponse>;
 };
 
@@ -55,6 +55,7 @@ export async function encryptEnvPayload(
   appId: Uint8Array,
   encryptLegacy: (envs: EnvEntry[], key: Uint8Array) => Promise<Uint8Array>,
   supportsSealedEnv: boolean,
+  pinnedAppEpoch?: number,
 ): Promise<EnvPayload> {
   // A variable listed only for its value spec stays unset rather than set to the empty string.
   envs = envs.filter((env) => env.value !== '' || !env.spec?.trim()).map(({ key, value }) => ({ key, value }));
@@ -63,10 +64,15 @@ export async function encryptEnvPayload(
     return { encrypted_env: await encryptLegacy(envs, legacy.public_key) };
   };
   if (!supportsSealedEnv) return legacyPayload();
-  const response = await client.getSealedEnvPubKey({ app_id: appId });
+  const response = await client.getSealedEnvPubKey(
+    pinnedAppEpoch === undefined ? { app_id: appId } : { app_id: appId, app_epoch: pinnedAppEpoch },
+  );
   const epoch = response.root_epoch;
   const appEpoch = response.app_epoch ?? 0;
   if (!Number.isInteger(appEpoch) || appEpoch < 0 || appEpoch > 0xffffffff) throw new Error('invalid app epoch');
+  if (pinnedAppEpoch !== undefined && appEpoch !== pinnedAppEpoch) {
+    throw new Error(`the KMS returned the key of app epoch ${appEpoch} instead of the pinned ${pinnedAppEpoch}; it may predate app epoch selection`);
+  }
   if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff || response.public_key?.length !== 32) {
     throw new Error('invalid sealed env public key response');
   }

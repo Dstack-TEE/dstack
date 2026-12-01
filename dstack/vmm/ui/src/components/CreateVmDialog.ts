@@ -19,6 +19,7 @@ const CreateVmDialogComponent = {
     availableGpus: { type: Array, required: true },
     allowAttachAllGpus: { type: Boolean, required: true },
     kmsAvailable: { type: Boolean, required: true },
+    appEpochPinSupported: { type: Boolean, required: true },
     portMappingEnabled: { type: Boolean, required: true },
     networkingModes: { type: Array, required: true },
     defaultBridge: { type: String, default: '' },
@@ -200,6 +201,11 @@ const CreateVmDialogComponent = {
             <div class="form-group full-width">
               <label for="launchTicket">Launch Ticket</label>
               <input id="launchTicket" type="password" autocomplete="off" v-model="form.launch_ticket" placeholder="Optional: presented to the KMS; its hash must be allowed by the app contract">
+            </div>
+
+            <div class="form-group full-width" v-if="form.key_provider === 'kms' && appEpochPinSupported">
+              <label for="appEpoch">App Epoch</label>
+              <input id="appEpoch" type="text" inputmode="numeric" v-model="form.app_epoch" placeholder="Optional: pin the app key epoch; empty uses the current one">
             </div>
 
             <div class="form-group full-width">
