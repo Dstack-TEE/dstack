@@ -221,7 +221,7 @@ grep -q '^NVIDIA_VERSION=595.91.07$' "$D/versions.env"
 # GOTOOLCHAIN=local keeps the go command from downloading an unpinned
 # toolchain when a module's go.mod names a newer release.
 grep -q '^export GOTOOLCHAIN=local$' "$D/mkosi.build"
-grep -q '^STARGZ_VERSION=0.18.2$' "$D/versions.env"
+grep -q '^STARGZ_VERSION=0.19.1$' "$D/versions.env"
 grep -q '^NERDCTL_VERSION=2.3.5$' "$D/versions.env"
 grep -q '^[[:space:]]*docker-cli$' "$D/mkosi.conf"
 grep -q '^SYSBOX_VERSION=0.7.2$' "$D/versions.env"
