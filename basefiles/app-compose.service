@@ -1,8 +1,10 @@
 [Unit]
 Description=App Compose Service
 # After= alone is satisfied by a failed unit; app must not run without these.
-# The agent is checked in ExecStartPre= instead of Requires=, which would
-# restart the app whenever the agent restarts.
+# The agent is waited for in ExecStartPre= instead of Requires=, which would
+# restart the app whenever the agent restarts. A single is-active check is not
+# enough: the agent's start job ends on its first failed attempt even if
+# Restart= brings it up later.
 Requires=dstack-prepare.service
 Wants=dstack-guest-agent.service docker.service
 After=docker.service dstack-prepare.service dstack-guest-agent.service
@@ -12,7 +14,7 @@ Type=oneshot
 RemainAfterExit=true
 EnvironmentFile=-/dstack/.host-shared/.decrypted-env
 WorkingDirectory=/dstack
-ExecStartPre=systemctl is-active -q dstack-guest-agent.service
+ExecStartPre=/bin/sh -c 'until systemctl is-active -q dstack-guest-agent.service; do systemctl is-failed -q dstack-guest-agent.service && exit 1; sleep 1; done'
 ExecStart=/bin/app-compose.sh
 ExecStop=/bin/docker compose stop
 StandardOutput=journal+console
