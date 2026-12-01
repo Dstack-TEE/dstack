@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-01
+
 ### Upgrade notes
 
 - **`secure_time` refuses a clock the host controls.** `secure_time` is on
