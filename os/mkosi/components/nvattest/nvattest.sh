@@ -10,7 +10,7 @@ component_cache_key() {
     key_file "$COMPONENT_PATH/nvattest-build.sh" \
       "$COMPONENT_PATH/patches/0001-pin-fetchcontent-inputs.patch" \
       "$COMPONENT_PATH/patches/0002-validate-ocsp-response-freshness.patch"
-    key_tree os/yocto/layers/meta-nvidia/recipes-graphics/nvattest
+    key_tree os/common/nvattest
     key_tools gcc cmake ninja rustc cargo
     key_packages libssl-dev libcurl4-openssl-dev
 }

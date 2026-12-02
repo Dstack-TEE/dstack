@@ -53,15 +53,15 @@ cmake -S "$src/nv-attestation-cli" -B "$build" -G Ninja \
   -DCMAKE_SKIP_RPATH=ON -DFETCHCONTENT_FULLY_DISCONNECTED=OFF \
   -DUSE_SYSTEM_DEPS=ON
 install -m0644 \
-  "$ROOT/os/yocto/layers/meta-nvidia/recipes-graphics/nvattest/files/regorus-ffi-Cargo.lock" \
+  "$ROOT/os/common/nvattest/regorus-ffi-Cargo.lock" \
   "$build/_deps/regorus-src/bindings/ffi/Cargo.lock"
 cmake --build "$build" -j"${JOBS:-$(nproc)}"
-cmp "$ROOT/os/yocto/layers/meta-nvidia/recipes-graphics/nvattest/files/regorus-ffi-Cargo.lock" \
+cmp "$ROOT/os/common/nvattest/regorus-ffi-Cargo.lock" \
   "$build/_deps/regorus-src/bindings/ffi/Cargo.lock"
 DESTDIR="$STAGE" cmake --install "$build" --prefix /usr
 
 install -Dm0644 \
-  "$ROOT/os/yocto/layers/meta-nvidia/recipes-graphics/nvattest/files/10-nvidia-gpu-ordering.conf" \
+  "$ROOT/os/common/nvattest/10-nvidia-gpu-ordering.conf" \
   "$STAGE/usr/lib/systemd/system/dstack-prepare.service.d/10-nvidia-gpu-ordering.conf"
 install -Dm0644 \
   "$src/relying_party_policy_examples/allow_trust_outpost_ocsp.rego" \

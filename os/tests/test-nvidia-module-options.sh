@@ -261,31 +261,21 @@ else
     echo 'ok   blacklist file carries no install/alias/options directives'
 fi
 
-# os/common/nvidia is shared payload: both image backends have to stage every
-# file in it. Drifting here is how the two images silently diverge -- the mkosi
-# backend used to install the modprobe options into /etc/modules-load.d, where
-# they did nothing, and nothing caught it.
+# The image has to stage every file in os/common/nvidia. A file added here but
+# never installed does nothing, and nothing else would catch it.
 echo
-echo 'backend parity'
+echo 'staging'
 shared=$(cd "$files" && printf '%s\n' * | sort)
-
-# stages <backend> <newline-separated basenames the backend installs>
-stages() {
-    local backend=$1 got=$2 missing
-    missing=$(comm -23 <(echo "$shared") <(echo "$got"))
-    if [ -z "$missing" ]; then
-        echo "ok   $backend stages every file in os/common/nvidia"
-    else
-        printf 'FAIL %s does not stage: %s\n' "$backend" "$(echo "$missing" | tr '\n' ' ')" >&2
-        failures=$((failures + 1))
-    fi
-}
-
 # shellcheck disable=SC2016  # matches the literal "$common/" the script writes
-stages mkosi "$(grep -oE '\$common/[A-Za-z0-9._-]+' \
-    "$root/os/mkosi/components/nvidia/nvidia-build.sh" | sed 's|.*/||' | sort -u)"
-stages yocto "$(grep -rhoE 'file://[A-Za-z0-9._-]+' \
-    "$root/os/yocto/layers/meta-nvidia/recipes-graphics/nvidia" | sed 's|file://||' | sort -u)"
+staged=$(grep -oE '\$common/[A-Za-z0-9._-]+' \
+    "$root/os/mkosi/components/nvidia/nvidia-build.sh" | sed 's|.*/||' | sort -u)
+missing=$(comm -23 <(echo "$shared") <(echo "$staged"))
+if [ -z "$missing" ]; then
+    echo 'ok   mkosi stages every file in os/common/nvidia'
+else
+    printf 'FAIL mkosi does not stage: %s\n' "$(echo "$missing" | tr '\n' ' ')" >&2
+    failures=$((failures + 1))
+fi
 
 # Image-shipped drop-ins belong under /usr/lib/systemd/system, not
 # /etc/systemd/system. /etc is the administrator's layer, and `systemctl revert`
@@ -301,7 +291,7 @@ else
 fi
 
 # The mkosi backend has no [Install] handling, so its preset is what enables the
-# generator there; the yocto side uses SYSTEMD_AUTO_ENABLE.
+# generator.
 if grep -qxF 'enable nvidia-module-options.service' \
     "$root/os/mkosi/mkosi.skeleton/usr/lib/systemd/system-preset/80-dstack.preset"; then
     echo 'ok   mkosi preset enables the generator'
