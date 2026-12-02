@@ -5,8 +5,8 @@
 import { describe, expect, it } from 'vitest'
 import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core'
 import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519'
-import { secp256k1 } from '@noble/curves/secp256k1'
-import { keccak_256 } from '@noble/hashes/sha3'
+import { secp256k1 } from '@noble/curves/secp256k1.js'
+import { keccak_256 } from '@noble/hashes/sha3.js'
 import { sealEnv } from '../seal-env'
 import { verifySealedEnvPublicKey } from '../verify-env-encrypt-public-key'
 
@@ -40,8 +40,8 @@ describe('sealed env', () => {
       const appEpochBytes = Buffer.alloc(4)
       appEpochBytes.writeUInt32BE(appEpoch)
       const digest = keccak_256(Buffer.concat([Buffer.from('dstack-sealed-env-pubkey-v1:'), app, epoch, appEpochBytes, publicKey, ts]))
-      const signed = secp256k1.sign(digest, signer)
-      return Uint8Array.from([...signed.toCompactRawBytes(), signed.recovery])
+      const signed = secp256k1.sign(digest, signer, { prehash: false, format: 'recovered' })
+      return Uint8Array.from([...signed.subarray(1), signed[0]])
     }
     const signature = sign(0)
     const trusted = '0x' + Buffer.from(secp256k1.getPublicKey(signer, true)).toString('hex')

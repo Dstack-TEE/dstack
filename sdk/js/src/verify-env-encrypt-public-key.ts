@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import { keccak_256 } from "@noble/hashes/sha3"
-import { secp256k1 } from "@noble/curves/secp256k1"
+import { keccak_256 } from "@noble/hashes/sha3.js"
+import { secp256k1 } from "@noble/curves/secp256k1.js"
 
 const DEFAULT_MAX_AGE_SECONDS = 300
 
@@ -53,10 +53,10 @@ function recoverSigner(
   try {
     const sigBytes = signature.slice(0, 64)
     const recovery = signature[64]
-    const recoveredPubKey = secp256k1.Signature.fromCompact(sigBytes)
+    const recoveredPubKey = secp256k1.Signature.fromBytes(sigBytes, "compact")
       .addRecoveryBit(recovery)
       .recoverPublicKey(messageHash)
-    return "0x" + bytesToHex(recoveredPubKey.toRawBytes(true))
+    return "0x" + bytesToHex(recoveredPubKey.toBytes(true))
   } catch (error) {
     console.error("signature verification failed:", error)
     return null
