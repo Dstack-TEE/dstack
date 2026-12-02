@@ -4,8 +4,8 @@
 
 //! `dstackup image` — fetch, list, and remove guest OS images.
 //!
-//! Images are published as `guest-os-v*` release tarballs in the dstack
-//! monorepo. Current releases use one hardware-adaptive `dstack-<ver>` image;
+//! Images are published as `os-v*` release tarballs in the dstack
+//! monorepo (`mkosi-os-v*` for 0.6.0 through 0.6.7). Current releases use one hardware-adaptive `dstack-<ver>` image;
 //! legacy releases may also contain `dstack-nvidia-<ver>` variants.
 //! `install` validates the selected image against `digest.txt`, the OS image
 //! hash used on all platforms. HTTP + checksum are native (reqwest is
@@ -25,8 +25,11 @@ use std::time::SystemTime;
 
 const REPO: &str = "Dstack-TEE/dstack";
 const LEGACY_REPO: &str = "Dstack-TEE/meta-dstack";
-const RELEASE_TAG_PREFIX: &str = "guest-os-v";
-pub(crate) const RELEASES_URL: &str = "https://github.com/Dstack-TEE/dstack/releases?q=guest-os-v";
+const RELEASE_TAG_PREFIX: &str = "os-v";
+/// Tag prefix of the guest-OS releases up to `MKOSI_TAGGED_LAST_VERSION`.
+const MKOSI_RELEASE_TAG_PREFIX: &str = "mkosi-os-v";
+const MKOSI_TAGGED_LAST_VERSION: (u64, u64, u64) = (0, 6, 7);
+pub(crate) const RELEASES_URL: &str = "https://github.com/Dstack-TEE/dstack/releases?q=os-v";
 const LEGACY_RELEASES_URL: &str = "https://github.com/Dstack-TEE/meta-dstack/releases";
 const MONOREPO_GUEST_OS_MIN_VERSION: (u64, u64, u64) = (0, 6, 0);
 
@@ -642,10 +645,10 @@ async fn fetch_release(version: Option<&str>, release_api_base_url: &str) -> Res
         .json()
         .await
         .context("parsing dstack release list")?;
-    if let Some(release) = releases
-        .into_iter()
-        .find(|release| release.tag_name.starts_with(RELEASE_TAG_PREFIX))
-    {
+    if let Some(release) = releases.into_iter().find(|release| {
+        release.tag_name.starts_with(RELEASE_TAG_PREFIX)
+            || release.tag_name.starts_with(MKOSI_RELEASE_TAG_PREFIX)
+    }) {
         return Ok(release);
     }
 
@@ -660,11 +663,14 @@ fn tagged_release_location(
     release_api_base_url: &str,
 ) -> Result<(String, String, &'static str)> {
     let version = version
+        .trim_start_matches(MKOSI_RELEASE_TAG_PREFIX)
         .trim_start_matches(RELEASE_TAG_PREFIX)
         .trim_start_matches('v');
     let core = numeric_version_core(version)?;
     let (repo, tag_prefix, releases_url) = if core < MONOREPO_GUEST_OS_MIN_VERSION {
         (LEGACY_REPO, "v", LEGACY_RELEASES_URL)
+    } else if core <= MKOSI_TAGGED_LAST_VERSION {
+        (REPO, MKOSI_RELEASE_TAG_PREFIX, RELEASES_URL)
     } else {
         (REPO, RELEASE_TAG_PREFIX, RELEASES_URL)
     };
@@ -721,10 +727,10 @@ async fn fetch_tagged_release(
     ))
 }
 
-/// Pick a full bare-metal image tarball, never the `-uki` archive. For a GPU
-/// request, prefer a legacy `dstack-nvidia-*` asset when present and otherwise
-/// use the current unified image (which already contains conditional NVIDIA
-/// support).
+/// Pick a full bare-metal image tarball, never the `-uki` or `-kernel-devel`
+/// archive. For a GPU request, prefer a legacy `dstack-nvidia-*` asset when
+/// present and otherwise use the current unified image (which already contains
+/// conditional NVIDIA support).
 fn pick_asset(assets: &[Asset], gpu: bool) -> Option<&Asset> {
     // `-dev` marks the dev *flavour*, which only ever appears as a name prefix
     // (`dstack-dev-*`, `dstack-nvidia-dev-*`). Matching it as a bare substring
@@ -734,7 +740,11 @@ fn pick_asset(assets: &[Asset], gpu: bool) -> Option<&Asset> {
         |n: &str| n.starts_with("dstack-dev-") || n.starts_with("dstack-nvidia-dev-");
     let matches = |a: &&Asset, want_legacy_gpu: bool| {
         let n = a.name.as_str();
-        if !n.ends_with(".tar.gz") || n.ends_with("-uki.tar.gz") || is_dev_flavour(n) {
+        if !n.ends_with(".tar.gz")
+            || n.ends_with("-uki.tar.gz")
+            || n.ends_with("-kernel-devel.tar.gz")
+            || is_dev_flavour(n)
+        {
             return false;
         }
         let is_gpu = n.starts_with("dstack-nvidia-");
@@ -841,10 +851,16 @@ mod tests {
 
     #[test]
     fn gpu_pull_falls_back_to_unified_image() {
+        // The order GitHub lists a guest-OS release's assets in.
         let assets = vec![
+            asset("dstack-0.6.0-kernel-devel.tar.gz"),
             asset("dstack-0.6.0-uki.tar.gz"),
             asset("dstack-0.6.0.tar.gz"),
         ];
+        assert_eq!(
+            pick_asset(&assets, false).unwrap().name,
+            "dstack-0.6.0.tar.gz"
+        );
         assert_eq!(
             pick_asset(&assets, true).unwrap().name,
             "dstack-0.6.0.tar.gz"
@@ -895,7 +911,7 @@ mod tests {
 
     #[test]
     fn routes_pinned_releases_at_the_monorepo_boundary() {
-        for version in ["0.5.11", "v0.5.11", "guest-os-v0.5.11"] {
+        for version in ["0.5.11", "v0.5.11", "os-v0.5.11"] {
             let (normalized, url, releases_url) =
                 tagged_release_location(version, crate::cli::DEFAULT_RELEASE_API_BASE_URL).unwrap();
             assert_eq!(normalized, "0.5.11");
@@ -906,13 +922,20 @@ mod tests {
             assert_eq!(releases_url, LEGACY_RELEASES_URL);
         }
 
-        for version in ["0.6.0", "0.6.0.a2", "1.0.0"] {
+        for (version, tag) in [
+            ("0.6.0", "mkosi-os-v0.6.0"),
+            ("0.6.7", "mkosi-os-v0.6.7"),
+            ("mkosi-os-v0.6.5", "mkosi-os-v0.6.5"),
+            ("0.6.8", "os-v0.6.8"),
+            ("os-v0.6.8-rc1", "os-v0.6.8-rc1"),
+            ("1.0.0", "os-v1.0.0"),
+        ] {
             let (normalized, url, releases_url) =
                 tagged_release_location(version, crate::cli::DEFAULT_RELEASE_API_BASE_URL).unwrap();
-            assert_eq!(normalized, version);
+            assert!(tag.ends_with(&format!("-v{normalized}")), "{version}");
             assert_eq!(
                 url,
-                format!("https://api.github.com/repos/Dstack-TEE/dstack/releases/tags/guest-os-v{version}")
+                format!("https://api.github.com/repos/Dstack-TEE/dstack/releases/tags/{tag}")
             );
             assert_eq!(releases_url, RELEASES_URL);
         }
@@ -931,10 +954,10 @@ mod tests {
     #[test]
     fn release_api_base_url_is_configurable_and_trailing_slash_safe() {
         let (_, url, _) =
-            tagged_release_location("0.6.0", "  http://127.0.0.1:1234/api/  ").unwrap();
+            tagged_release_location("0.6.8", "  http://127.0.0.1:1234/api/  ").unwrap();
         assert_eq!(
             url,
-            "http://127.0.0.1:1234/api/Dstack-TEE/dstack/releases/tags/guest-os-v0.6.0"
+            "http://127.0.0.1:1234/api/Dstack-TEE/dstack/releases/tags/os-v0.6.8"
         );
     }
 

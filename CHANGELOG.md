@@ -163,6 +163,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`dstackup install` finds 0.6+ guest-OS releases.** Guest-OS releases are
+  now tagged `os-v<version>`, like the `kms-v` and `gateway-v` components.
+  `dstackup`, `dstack-cloud`, `tools/dev-stack.sh` and the docs look up
+  `os-v<version>`, and `mkosi-os-v<version>` for 0.6.0 through
+  0.6.7; before, they asked for `guest-os-v<version>`, which never existed.
+  `dstackup` also no longer picks a release's `-kernel-devel` archive as the
+  image.
 - **`ports:` works under the `nerdctl-compose` runner.** The mkosi guest
   kernel now builds `xt_multiport`, which the CNI portmap plugin needs, and
   the runner accepts DNATed connections that Docker's `FORWARD` policy
