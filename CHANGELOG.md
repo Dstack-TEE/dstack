@@ -71,6 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before AES-GCM's record limit, as rustls closes it, instead of encrypting
   past it.
 
+### Removed
+
+- **The Yocto guest-OS backend.** `os/yocto/`, its submodules, the
+  `os-yocto`, `os-deps`, `os-image-yocto` and `os-repro-check-yocto` make
+  targets and `./os/build.sh --backend yocto` are gone; build with
+  `make os-image`. The patches and files the mkosi build used from the Yocto
+  layers now live in `os/common/`, unchanged, so the OS image measurements do
+  not change. A checkout that ran `make os-deps` keeps the submodule
+  directories after pulling, and the mkosi build refuses to run with them as
+  untracked files: delete `os/yocto/` and `.git/modules/os/yocto/`.
+
 ## [0.6.7] - 2026-12-01
 
 ### Upgrade notes
