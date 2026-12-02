@@ -75,9 +75,13 @@ fn captured_boots_verify() {
         include_str!("../../tests/fixtures/gcp-tdx/dstack-0.6.7-c3-standard-4.txt"),
         include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-8.txt"),
         include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-22.txt"),
+        include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-44.txt"),
+        include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-88.txt"),
+        include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-176.txt"),
+        include_str!("../../tests/fixtures/gcp-tdx/ubuntu-a3-highgpu-1g.txt"),
     ] {
         let boot = load(fixture);
-        verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot)).unwrap();
+        verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot), None).unwrap();
     }
 }
 
@@ -85,7 +89,7 @@ fn captured_boots_verify() {
 fn rejects_unknown_firmware() {
     let mut boot = dstack_boot();
     boot.mrs.mrtd[0] ^= 1;
-    let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot)).unwrap_err();
+    let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot), None).unwrap_err();
     assert!(
         format!("{err:#}").contains("not a known GCE TDVF build"),
         "{err:#}"
@@ -96,7 +100,7 @@ fn rejects_unknown_firmware() {
 fn rejects_an_event_log_that_does_not_replay() {
     let mut boot = dstack_boot();
     boot.mrs.rtmr0[0] ^= 1;
-    let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot)).unwrap_err();
+    let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot), None).unwrap_err();
     assert!(format!("{err:#}").contains("replays to"), "{err:#}");
 }
 
@@ -108,12 +112,12 @@ fn rejects_host_supplied_inputs() {
             EV_EFI_PLATFORM_FIRMWARE_BLOB2,
             "configuration firmware volume",
         ),
-        (EV_ACPI_DATA, "ACPI tables match no supported"),
+        (EV_ACPI_DATA, "ACPI tables match none of the machine shapes"),
         (EV_SEPARATOR, "separator"),
     ] {
         let mut boot = dstack_boot();
         tamper(&mut boot, event_type, vec![0; 48]);
-        let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot)).unwrap_err();
+        let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot), None).unwrap_err();
         assert!(
             format!("{err:#}").contains(expected),
             "{event_type:#x}: {err:#}"
@@ -128,7 +132,7 @@ fn rejects_unexpected_rtmr0_events() {
     extra.digest = vec![0; 48];
     boot.events.push(extra);
     boot.mrs.rtmr0 = measure_log(&boot.events.iter().map(|e| e.digest()).collect::<Vec<_>>());
-    let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot)).unwrap_err();
+    let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot), None).unwrap_err();
     assert!(
         format!("{err:#}").contains("unexpected RTMR0 event type"),
         "{err:#}"
@@ -146,7 +150,7 @@ fn rejects_a_different_image() {
             &mut expected.rtmr2
         };
         reg[0] ^= 1;
-        let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &expected).unwrap_err();
+        let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &expected, None).unwrap_err();
         assert!(
             format!("{err:#}").contains(&format!("RTMR{rtmr} mismatch")),
             "{err:#}"
@@ -166,4 +170,17 @@ fn gpt_event_counts_only_used_entries() {
     let data = gpt_event_data(&disk).unwrap();
     assert_eq!(data.len(), 92 + 8 + 128);
     assert_eq!(data[92..100], 1u64.to_le_bytes());
+}
+
+#[test]
+fn a_named_shape_must_reproduce_the_measured_tables() {
+    let boot = dstack_boot();
+    let verify =
+        |machine| verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot), Some(machine));
+    verify(MachineConfig::c3_standard(4)).unwrap();
+    let err = verify(MachineConfig::c3_standard(8)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("ACPI tables match none"),
+        "{err:#}"
+    );
 }

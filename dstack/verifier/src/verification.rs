@@ -739,6 +739,7 @@ impl CvmVerifier {
                         &verified_tdx_mrs(attestation)?,
                         &tdx_quote.event_log,
                         tdx,
+                        gcp_machine(&vm_config)?,
                     )
                     .context("GCP TDX boot chain does not verify")?;
                     details.acpi_tables_verified = true;
@@ -1090,6 +1091,20 @@ fn is_transient(err: &anyhow::Error) -> bool {
 }
 
 /// MRTD and RTMR0-2 from the verified TD report.
+/// The GCE machine shape the VM config names, if any. It only selects which
+/// ACPI tables to regenerate; they must still match the measured ones.
+fn gcp_machine(vm_config: &VmConfig) -> Result<Option<dstack_mr::gcp::MachineConfig>> {
+    if vm_config.cpu_count == 0 || vm_config.memory_size == 0 {
+        return Ok(None);
+    }
+    let cpu_count = u16::try_from(vm_config.cpu_count).context("cpu_count out of range")?;
+    Ok(Some(dstack_mr::gcp::MachineConfig::gce(
+        cpu_count,
+        vm_config.memory_size,
+        vm_config.num_gpus > 0,
+    )))
+}
+
 fn verified_tdx_mrs(attestation: &VerifiedAttestation) -> Result<TdxMeasurements> {
     let report = attestation
         .report

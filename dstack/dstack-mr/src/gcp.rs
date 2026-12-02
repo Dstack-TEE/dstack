@@ -17,6 +17,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use cc_eventlog::TdxEvent;
 use dstack_types::GcpTdxImageMeasurement;
+pub use gcp_acpi::MachineConfig;
 use hex_literal::hex;
 use object::read::pe::PeFile64;
 
@@ -34,10 +35,16 @@ struct Firmware {
     cfv: [u8; 48],
 }
 
-/// GCE TDVF builds this verifier accepts: the build GCE deployed in 2026-08 and
-/// the TDX builds Google has endorsed since. MRTD and CFV are computed from the
+/// GCE TDVF builds this verifier accepts: the builds GCE deployed as of
+/// 2026-12 (2026-06-26 on a3-highgpu hosts, 2026-08-31 on c3) and the TDX
+/// builds Google has endorsed since. MRTD and CFV are computed from the
 /// published `.fd` images, whose TDX endorsements Google signs.
 const FIRMWARE: &[Firmware] = &[
+    Firmware {
+        released: "2026-06-26",
+        mrtd: hex!("8feb9ece523f9e458b156ffd84268bd88e6bfae2054c107d35a70f235e2fab67273bb4cb4d9e986e38a71ae4a402c4b6"),
+        cfv: hex!("1b0f9128a714869da1b6e8082d41f37f37f0f1f98b56eeb9074df94707a5994f0e9e8fe80725580274724ae6c179a1fb"),
+    },
     Firmware {
         released: "2026-08-31",
         mrtd: hex!("f21e6b48743fe14c2d090078ca1197f09ae4c99438677f2c79901ef80e2aeefe2f9a7eb6e3eb3b5047c4f1511731e5d3"),
@@ -78,9 +85,14 @@ const TDVF_SECTIONS: [(u64, u64); 6] = [
 ];
 const TD_HOB_BASE: u64 = 0x80_9000;
 
-/// c3-standard vCPU counts whose ACPI tables have been captured on GCE.
-/// Larger shapes span several sockets and are not modeled yet.
-const VERIFIED_CPU_COUNTS: [u16; 3] = [4, 8, 22];
+/// The machine shapes GCE offers for TDX VMs, tried when the VM config does
+/// not name one.
+fn gce_tdx_shapes() -> impl Iterator<Item = MachineConfig> {
+    [4, 8, 22, 44, 88, 176]
+        .map(MachineConfig::c3_standard)
+        .into_iter()
+        .chain([MachineConfig::gce(26, 234 << 30, true)]) // a3-highgpu-1g
+}
 
 const EV_SEPARATOR: u32 = 0x4;
 const EV_ACPI_DATA: u32 = 0xa;
@@ -91,10 +103,9 @@ const EV_EFI_HANDOFF_TABLES2: u32 = 0x8000_000b;
 const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00e0;
 
 /// The TD HOB GCE hands to TDVF: one resource per TDVF section, then the rest
-/// of RAM as unaccepted memory (below 3 GiB and from 4 GiB upwards).
-fn td_hob(memory_size: u64) -> Vec<u8> {
-    const LOW_RAM_END: u64 = 3 << 30;
-    const HIGH_RAM_BASE: u64 = 4 << 30;
+/// of RAM as unaccepted memory: below the PCI hole, then one range per NUMA
+/// node from 4 GiB upwards.
+fn td_hob(machine: &MachineConfig) -> Vec<u8> {
     const SYSTEM_MEMORY: u32 = 0;
     const UNACCEPTED_MEMORY: u32 = 7;
     const PRESENT_INITIALIZED_TESTED: u32 = 0x7;
@@ -115,7 +126,7 @@ fn td_hob(memory_size: u64) -> Vec<u8> {
     for (start, length) in TDVF_SECTIONS {
         resource(SYSTEM_MEMORY, PRESENT_INITIALIZED_TESTED, start, length);
     }
-    let low_end = memory_size.min(LOW_RAM_END);
+    let low_end = machine.low_memory_end();
     let mut accepted: Vec<_> = TDVF_SECTIONS
         .into_iter()
         .filter(|(start, length)| start + length <= low_end)
@@ -139,13 +150,8 @@ fn td_hob(memory_size: u64) -> Vec<u8> {
         cursor,
         low_end - cursor,
     );
-    if memory_size > low_end {
-        resource(
-            UNACCEPTED_MEMORY,
-            UNACCEPTED_ATTRIBUTES,
-            HIGH_RAM_BASE,
-            memory_size - low_end,
-        );
+    for (_, base, length) in machine.high_memory() {
+        resource(UNACCEPTED_MEMORY, UNACCEPTED_ATTRIBUTES, base, length);
     }
     let end_of_hob_list = TD_HOB_BASE + hob.len() as u64;
     hob[48..56].copy_from_slice(&end_of_hob_list.to_le_bytes());
@@ -156,11 +162,14 @@ fn td_hob(memory_size: u64) -> Vec<u8> {
 ///
 /// `verified_mrs` must come from a verified quote and `event_log` must hold the
 /// RTMR[0] events of that boot (payloads may be stripped; ACPI DATA events must
-/// carry their names). Does not judge RTMR[3] or the vTPM.
+/// carry their names). `machine` names the VM shape; when absent, every shape
+/// GCE offers for TDX is tried. Either way the shape is only a hint: it must
+/// reproduce the measured ACPI tables. Does not judge RTMR[3] or the vTPM.
 pub fn verify_gcp_tdx_boot(
     verified_mrs: &TdxMeasurements,
     event_log: &[TdxEvent],
     image: &GcpTdxImageMeasurement,
+    machine: Option<MachineConfig>,
 ) -> Result<()> {
     let firmware = FIRMWARE
         .iter()
@@ -171,7 +180,11 @@ pub fn verify_gcp_tdx_boot(
                 hex::encode(&verified_mrs.mrtd)
             )
         })?;
-    verify_rtmr0(firmware, verified_mrs, event_log)
+    let candidates: Vec<MachineConfig> = match machine {
+        Some(machine) => vec![machine],
+        None => gce_tdx_shapes().collect(),
+    };
+    verify_rtmr0(firmware, verified_mrs, event_log, &candidates)
         .with_context(|| format!("RTMR0 of GCE TDVF {} does not verify", firmware.released))?;
     for (name, expected, actual) in [
         ("RTMR1", &image.rtmr1, &verified_mrs.rtmr1),
@@ -191,6 +204,7 @@ fn verify_rtmr0(
     firmware: &Firmware,
     verified_mrs: &TdxMeasurements,
     event_log: &[TdxEvent],
+    candidates: &[MachineConfig],
 ) -> Result<()> {
     let events: Vec<&TdxEvent> = event_log.iter().filter(|e| e.imr == 0).collect();
     let replayed = measure_log(&events.iter().map(|e| e.digest()).collect::<Vec<_>>());
@@ -202,26 +216,24 @@ fn verify_rtmr0(
     );
 
     // The ACPI tables pin down the machine shape; the TD HOB then has to match
-    // the memory size of that same shape.
+    // the memory layout of that same shape.
     let reported_acpi = rtmr0_acpi_hashes_from_event_log(event_log)?;
-    let config = VERIFIED_CPU_COUNTS
-        .into_iter()
-        .map(gcp_acpi::MachineConfig::c3_standard)
-        .find(|config| {
-            gcp_acpi::build(config).is_ok_and(|blobs| {
-                [blobs.loader, blobs.rsdp, blobs.tables].map(|b| measure_sha384(&b))
-                    == [
-                        &reported_acpi.loader,
-                        &reported_acpi.rsdp,
-                        &reported_acpi.tables,
-                    ]
-                    .map(|d| d.to_vec())
+    let reported = [
+        reported_acpi.loader,
+        reported_acpi.rsdp,
+        reported_acpi.tables,
+    ];
+    let machine = candidates
+        .iter()
+        .find(|machine| {
+            gcp_acpi::build(machine).is_ok_and(|blobs| {
+                [blobs.loader, blobs.rsdp, blobs.tables].map(|b| measure_sha384(&b)) == reported
             })
         })
-        .context("ACPI tables match no supported c3-standard shape")?;
+        .with_context(|| format!("ACPI tables match none of the machine shapes {candidates:?}"))?;
 
     let separator = measure_sha384(&[0; 4]);
-    let hob = measure_sha384(&td_hob(config.memory_size));
+    let hob = measure_sha384(&td_hob(machine));
     let mut seen_hob = 0;
     let mut seen_cfv = 0;
     let mut seen_separator = 0;
@@ -229,11 +241,7 @@ fn verify_rtmr0(
         let digest = event.digest();
         match event.event_type {
             EV_EFI_HANDOFF_TABLES2 => {
-                ensure!(
-                    digest == hob,
-                    "TD HOB does not match {} bytes of memory",
-                    config.memory_size
-                );
+                ensure!(digest == hob, "TD HOB does not match {machine:?}");
                 seen_hob += 1;
             }
             EV_EFI_PLATFORM_FIRMWARE_BLOB2 => {

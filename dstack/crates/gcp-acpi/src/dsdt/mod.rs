@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Phala Network <dstack@phala.network>
 // SPDX-License-Identifier: Apache-2.0
 
-//! GCE's DSDT. It does not depend on the machine shape: processors live in
-//! the SSDT, and the PCI windows are patched in by the firmware after the
+//! GCE's DSDT. It depends only on whether a GPU is attached: processors live
+//! in the SSDT, and the PCI windows are patched in by the firmware after the
 //! table has been measured.
 
 use crate::aml::*;
@@ -26,8 +26,10 @@ pub(crate) const PCI_WINDOW_NAMES: [&str; 30] = [
     "PWS8", "PWE8", "PWS9", "PWE9", "PWSA", "PWEA",
 ];
 
+pub(crate) use pci0::names as host_bridges;
+
 /// DSDT body: everything after the 36-byte table header.
-pub(crate) fn body() -> Vec<u8> {
+pub(crate) fn body(gpu: bool) -> Vec<u8> {
     let externals = if_(
         zero(),
         [
@@ -39,15 +41,16 @@ pub(crate) fn body() -> Vec<u8> {
     );
     std::iter::once(externals)
         .chain(dbg::build())
-        .chain(pci0::build())
+        .chain(pci0::build(gpu))
         .chain(chipset::build())
         .chain(isa::build())
         .chain(pcihp::build())
         .chain(links::build())
         .chain(cpus::build())
-        .chain(acad::build())
+        .chain(acad::build(!gpu))
         .chain(memhp::build())
         .chain(gpe::build())
+        .chain(gpu.then(pci0::extra_root).into_iter().flatten())
         .flatten()
         .collect()
 }

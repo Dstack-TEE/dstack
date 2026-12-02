@@ -6,11 +6,12 @@
 use crate::aml::FieldUnit::*;
 use crate::aml::*;
 
-pub(super) fn build() -> Vec<Term> {
+/// GPU shapes report no AC adapter.
+pub(super) fn build(enabled: bool) -> Vec<Term> {
     vec![scope(
         "_SB",
         [
-            name("ADEN", one()),
+            name("ADEN", if enabled { one() } else { zero() }),
             if_(
                 path("ADEN"),
                 [

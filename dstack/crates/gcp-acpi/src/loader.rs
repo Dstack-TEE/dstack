@@ -57,11 +57,13 @@ impl Loader {
     }
 
     /// GCE vendor commands: offsets of the DSDT integers the firmware
-    /// overwrites with PCI windows, 16 per command, numbered consecutively.
-    pub(crate) fn patch_pci_windows(&mut self, offsets: &[u32]) {
+    /// overwrites with the PCI windows of host bridge `bridge`, 16 per
+    /// command, numbered consecutively and followed by the bridge index.
+    pub(crate) fn patch_pci_windows(&mut self, offsets: &[u32], bridge: u32) {
         for (i, chunk) in offsets.chunks(PATCH_OFFSETS_PER_COMMAND).enumerate() {
             let mut f = file_name(TABLES_FILE);
             f.extend(chunk.iter().flat_map(|o| o.to_le_bytes()));
+            f.extend(bridge.to_le_bytes());
             self.push(PCI_WINDOW_PATCH + i as u32, f);
         }
     }

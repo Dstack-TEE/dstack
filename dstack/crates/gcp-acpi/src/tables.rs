@@ -5,9 +5,7 @@
 //! `etc/vanadium/acpi/tables` blob and checksums are zero: the firmware fixes
 //! both up while running the loader script, after measuring the blob.
 
-use crate::MachineConfig;
-
-const GIB: u64 = 1 << 30;
+use crate::{MachineConfig, NODES_PER_SOCKET};
 
 /// Standard table header with GCE's OEM fields and a zero checksum.
 pub(crate) fn table(signature: &[u8; 4], revision: u8, body: &[u8]) -> Vec<u8> {
@@ -86,18 +84,17 @@ pub(crate) fn facp(facs: u32, dsdt: u32) -> Vec<u8> {
 }
 
 /// APIC IDs in MADT order: the first thread of every core, then the siblings.
-fn apic_ids(cpu_count: u16) -> impl Iterator<Item = u8> {
-    let ids = 0..cpu_count as u8;
-    ids.clone()
-        .filter(|i| i % 2 == 0)
-        .chain(ids.filter(|i| i % 2 == 1))
+fn apic_ids(config: &MachineConfig) -> Vec<u8> {
+    let mut ids: Vec<u8> = config.cpus().map(|(id, _)| id as u8).collect();
+    ids.sort_by_key(|id| (id % 2, *id));
+    ids
 }
 
 pub(crate) fn madt(config: &MachineConfig) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend(0xfee0_0000u32.to_le_bytes()); // local APIC address
     b.extend(1u32.to_le_bytes()); // PCAT_COMPAT
-    for id in apic_ids(config.cpu_count) {
+    for id in apic_ids(config) {
         b.extend([0, 8, id, id]); // processor local APIC: UID == APIC ID
         b.extend(1u32.to_le_bytes()); // enabled
     }
@@ -121,29 +118,47 @@ pub(crate) fn srat(config: &MachineConfig) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend(1u32.to_le_bytes()); // reserved, must be 1
     b.extend([0; 8]);
-    for id in 0..config.cpu_count as u8 {
-        b.extend([0, 16, 0, id]); // processor affinity, proximity domain 0
+    for (id, node) in config.cpus() {
+        b.extend([0, 16, node as u8, id as u8]); // processor affinity
         b.extend(1u32.to_le_bytes()); // enabled
-        b.extend([0; 8]); // SAPIC EID, proximity domain [31:8], clock domain
+        b.extend([0; 4]); // SAPIC EID, proximity domain [31:8]
+        b.extend([0; 4]); // clock domain
     }
-    let memory = |base: u64, length: u64| {
-        let mut m = vec![1, 40];
-        m.extend(0u32.to_le_bytes()); // proximity domain
-        m.extend([0; 2]);
-        m.extend(base.to_le_bytes());
-        m.extend(length.to_le_bytes());
-        m.extend([0; 4]);
-        m.extend(1u32.to_le_bytes()); // enabled
-        m.extend([0; 8]);
-        m
+    let mut memory = |node: u32, base: u64, length: u64| {
+        b.extend([1, 40]);
+        b.extend(node.to_le_bytes());
+        b.extend([0; 2]);
+        b.extend(base.to_le_bytes());
+        b.extend(length.to_le_bytes());
+        b.extend([0; 4]);
+        b.extend(1u32.to_le_bytes()); // enabled
+        b.extend([0; 8]);
     };
-    let below_4g = config.memory_size.min(3 * GIB);
-    b.extend(memory(0, 0xa_0000));
-    b.extend(memory(0x10_0000, below_4g - 0x10_0000));
-    if config.memory_size > below_4g {
-        b.extend(memory(4 * GIB, config.memory_size - below_4g));
+    memory(0, 0, 0xa_0000);
+    memory(0, 0x10_0000, config.low_memory_end() - 0x10_0000);
+    for (node, base, length) in config.high_memory() {
+        memory(node, base, length);
     }
     table(b"SRAT", 3, &b)
+}
+
+/// Relative distances: 10 within a node, 12 between the two nodes of a
+/// socket, 21 across sockets.
+pub(crate) fn slit(config: &MachineConfig) -> Vec<u8> {
+    let nodes = config.numa_nodes;
+    let mut b = u64::from(nodes).to_le_bytes().to_vec();
+    for i in 0..nodes {
+        for j in 0..nodes {
+            b.push(
+                match (i == j, i / NODES_PER_SOCKET == j / NODES_PER_SOCKET) {
+                    (true, _) => 10,
+                    (false, true) => 12,
+                    (false, false) => 21,
+                },
+            );
+        }
+    }
+    table(b"SLIT", 1, &b)
 }
 
 pub(crate) fn rsdt(entries: &[u32]) -> Vec<u8> {
