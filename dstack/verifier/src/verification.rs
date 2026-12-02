@@ -1098,12 +1098,27 @@ fn gcp_machine(vm_config: &VmConfig) -> Result<dstack_mr::gcp::MachineConfig> {
         vm_config.cpu_count > 0 && vm_config.memory_size > 0,
         "GCP TDX boot-chain verification requires vm_config.cpu_count and memory_size"
     );
-    let cpu_count = u16::try_from(vm_config.cpu_count).context("cpu_count out of range")?;
-    Ok(dstack_mr::gcp::MachineConfig::gce(
-        cpu_count,
-        vm_config.memory_size,
-        vm_config.num_gpus > 0,
-    ))
+    ensure!(
+        vm_config
+            .numa_nodes
+            .iter()
+            .all(|node| node.pxb_bus.is_none()),
+        "GCE has no PCIe expander bridges"
+    );
+    Ok(dstack_mr::gcp::MachineConfig {
+        cpu_count: vm_config
+            .cpu_count
+            .try_into()
+            .context("cpu_count out of range")?,
+        memory_size: vm_config.memory_size,
+        numa_nodes: vm_config
+            .numa_nodes
+            .len()
+            .max(1)
+            .try_into()
+            .context("too many NUMA nodes")?,
+        gpu: vm_config.num_gpus > 0,
+    })
 }
 
 fn verified_tdx_mrs(attestation: &VerifiedAttestation) -> Result<TdxMeasurements> {

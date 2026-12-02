@@ -25,8 +25,7 @@ pub const TABLES_FILE: &str = "etc/vanadium/acpi/tables";
 
 const GIB: u64 = 1 << 30;
 
-/// The vCPUs GCE places on one NUMA node; two nodes make a socket.
-const CPUS_PER_NODE: u16 = 44;
+/// GCE puts two NUMA nodes on each socket.
 const NODES_PER_SOCKET: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,21 +39,6 @@ pub struct MachineConfig {
 }
 
 impl MachineConfig {
-    /// The topology GCE gives a TDX VM of this size.
-    pub fn gce(cpu_count: u16, memory_size: u64, gpu: bool) -> Self {
-        Self {
-            cpu_count,
-            memory_size,
-            numa_nodes: cpu_count.div_ceil(CPUS_PER_NODE).max(1),
-            gpu,
-        }
-    }
-
-    /// A c3-standard shape: 4 GiB of memory per vCPU.
-    pub fn c3_standard(cpu_count: u16) -> Self {
-        Self::gce(cpu_count, u64::from(cpu_count) << 32, false)
-    }
-
     /// End of the RAM below the 32-bit PCI hole, which a GPU widens.
     pub fn low_memory_end(&self) -> u64 {
         let end = if self.gpu { 2 * GIB } else { 3 * GIB };

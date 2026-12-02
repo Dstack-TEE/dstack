@@ -221,6 +221,9 @@ class App:
         }
 
 
+GCE_CPUS_PER_NUMA_NODE = 44
+
+
 @dataclass
 class GcpConfig:
     """GCP deployment configuration."""
@@ -719,11 +722,18 @@ class CloudDeploymentManager:
             "--format=json",
         ])
         machine = json.loads(result.stdout)
-        return {
-            "cpu_count": machine["guestCpus"],
+        cpus = machine["guestCpus"]
+        shape = {
+            "cpu_count": cpus,
             "memory_size": machine["memoryMb"] << 20,
             "num_gpus": sum(a["guestAcceleratorCount"] for a in machine.get("accelerators", [])),
         }
+        # GCE places at most 44 vCPUs on a NUMA node; gcloud does not report
+        # the node count. An absent list means one node.
+        nodes = -(-cpus // GCE_CPUS_PER_NUMA_NODE)
+        if nodes > 1:
+            shape["numa_nodes"] = [{} for _ in range(nodes)]
+        return shape
 
     def _run_gsutil(self, args: List[str], check: bool = True) -> subprocess.CompletedProcess:
         """Run a gsutil command."""

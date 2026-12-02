@@ -52,7 +52,7 @@ images the verifier checks the TDX boot chain in addition to the TPM
 2. **RTMR0** is replayed from the attested event log, which keeps every RTMR0
    event's digest. The TD HOB, configuration firmware volume and ACPI table
    events must match values recomputed by the verifier from the machine shape
-   in the VM config (`cpu_count`, `memory_size`, `num_gpus`), which
+   in the VM config (`cpu_count`, `memory_size`, `num_gpus`, `numa_nodes`), which
    `dstack-cloud` fills in from the GCE machine type. `gcp-acpi` regenerates
    the ACPI tables for that shape.
 3. **RTMR1 and RTMR2** must equal the values in `measurement.gcp.cbor`.

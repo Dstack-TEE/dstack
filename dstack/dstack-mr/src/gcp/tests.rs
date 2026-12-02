@@ -52,6 +52,23 @@ const C3_4: MachineConfig = MachineConfig {
     gpu: false,
 };
 
+/// A c3-standard shape: 4 GiB per vCPU, at most 44 vCPUs per NUMA node.
+fn c3_standard(cpu_count: u16, numa_nodes: u16) -> MachineConfig {
+    MachineConfig {
+        cpu_count,
+        memory_size: u64::from(cpu_count) << 32,
+        numa_nodes,
+        gpu: false,
+    }
+}
+
+const A3_HIGHGPU_1G: MachineConfig = MachineConfig {
+    cpu_count: 26,
+    memory_size: 234 << 30,
+    numa_nodes: 1,
+    gpu: true,
+};
+
 fn dstack_boot() -> Boot {
     load(include_str!(
         "../../tests/fixtures/gcp-tdx/dstack-0.6.7-c3-standard-4.txt"
@@ -86,27 +103,27 @@ fn captured_boots_verify() {
         ),
         (
             include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-8.txt"),
-            MachineConfig::c3_standard(8),
+            c3_standard(8, 1),
         ),
         (
             include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-22.txt"),
-            MachineConfig::c3_standard(22),
+            c3_standard(22, 1),
         ),
         (
             include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-44.txt"),
-            MachineConfig::c3_standard(44),
+            c3_standard(44, 1),
         ),
         (
             include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-88.txt"),
-            MachineConfig::c3_standard(88),
+            c3_standard(88, 2),
         ),
         (
             include_str!("../../tests/fixtures/gcp-tdx/ubuntu-c3-standard-176.txt"),
-            MachineConfig::c3_standard(176),
+            c3_standard(176, 4),
         ),
         (
             include_str!("../../tests/fixtures/gcp-tdx/ubuntu-a3-highgpu-1g.txt"),
-            MachineConfig::gce(26, 234 << 30, true),
+            A3_HIGHGPU_1G,
         ),
     ] {
         let boot = load(fixture);
@@ -204,7 +221,7 @@ fn gpt_event_counts_only_used_entries() {
 #[test]
 fn rejects_a_shape_that_does_not_reproduce_the_tables() {
     let boot = dstack_boot();
-    let machine = MachineConfig::c3_standard(8);
+    let machine = c3_standard(8, 1);
     let err = verify_gcp_tdx_boot(&boot.mrs, &boot.events, &image(&boot), &machine).unwrap_err();
     assert!(
         format!("{err:#}").contains("ACPI tables do not match"),
