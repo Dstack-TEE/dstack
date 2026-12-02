@@ -492,7 +492,9 @@ pub fn tdx_measurements_from_measurement_document(
     })
 }
 
-fn rtmr0_acpi_hashes_from_event_log(event_log: &[TdxEvent]) -> Result<TdxRtmr0AcpiHashes> {
+pub(crate) fn rtmr0_acpi_hashes_from_event_log(
+    event_log: &[TdxEvent],
+) -> Result<TdxRtmr0AcpiHashes> {
     let rtmr0_events = event_log
         .iter()
         .filter(|event| event.imr == 0)

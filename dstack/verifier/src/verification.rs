@@ -732,7 +732,17 @@ impl CvmVerifier {
                 else {
                     bail!("GCP TDX quote without a GCP TDX report");
                 };
-                self.verify_os_image_hash_for_gcp_tdx(&vm_config, tpm_report)?;
+                let measurement = self.verify_os_image_hash_for_gcp_tdx(&vm_config, tpm_report)?;
+                if let Some(tdx) = &measurement.tdx {
+                    let tdx_quote = attestation.tdx_quote().context("No TDX quote")?;
+                    dstack_mr::gcp::verify_gcp_tdx_boot(
+                        &verified_tdx_mrs(attestation)?,
+                        &tdx_quote.event_log,
+                        tdx,
+                    )
+                    .context("GCP TDX boot chain does not verify")?;
+                    details.acpi_tables_verified = true;
+                }
             }
             // The declared scheme alone selects the path, matched exhaustively
             // so a new variant fails the build here instead of taking one.
@@ -932,7 +942,7 @@ impl CvmVerifier {
         &self,
         vm_config: &VmConfig,
         tpm_report: &TpmVerifiedReport,
-    ) -> Result<()> {
+    ) -> Result<dstack_types::GcpOsImageMeasurement> {
         // Verify PCR 0 (GCP OVMF firmware)
         const EXPECTED_PCR0: [u8; 32] =
             hex!("0cca9ec161b09288802e5a112255d21340ed5b797f5fe29cecccfd8f67b9f802");
@@ -982,7 +992,7 @@ impl CvmVerifier {
             "✓ UKI hash verified from PCR 2 Event Log (Event 28), digest: {}",
             hex::encode(event_28_digest)
         );
-        Ok(())
+        Ok(measurement)
     }
 
     pub async fn download_image(&self, hex_os_image_hash: &str, dst_dir: &Path) -> Result<()> {
@@ -1195,6 +1205,45 @@ mod tests {
             chip_id: [0; 64],
             tcb_info: AmdSnpTcbInfo::default(),
             tcb_status: tcb_status.into(),
+        }
+    }
+
+    const GCP_PCR0: [u8; 32] =
+        hex!("0cca9ec161b09288802e5a112255d21340ed5b797f5fe29cecccfd8f67b9f802");
+
+    fn gcp_vm_config(measurement: &dstack_types::GcpOsImageMeasurement) -> serde_json::Value {
+        let measurement_bytes = measurement.to_cbor_vec();
+        let checksum_file = format!(
+            "{}  measurement.gcp.cbor\n",
+            hex::encode(Sha256::digest(&measurement_bytes))
+        )
+        .into_bytes();
+        let os_image_hash = dstack_types::image_hash_from_sha256sum(&checksum_file);
+        serde_json::json!({
+            "os_image_hash": hex::encode(os_image_hash),
+            "gcp_measurement": dstack_types::GcpOsImageMeasurementDocument::new(
+                checksum_file,
+                measurement_bytes,
+            ),
+        })
+    }
+
+    /// A GCP vTPM report with `pcr0` and the UKI digest as the third PCR2 event.
+    fn gcp_tpm_report(pcr0: Vec<u8>, uki_hash: Vec<u8>) -> TpmVerifiedReport {
+        TpmVerifiedReport {
+            pcr_values: vec![tpm_types::PcrValue {
+                index: 0,
+                algorithm: "sha256".into(),
+                value: pcr0,
+            }],
+            event_log: [vec![1; 32], vec![2; 32], uki_hash]
+                .into_iter()
+                .map(|digest| tpm_types::TpmEvent {
+                    pcr_index: 2,
+                    digest,
+                })
+                .collect(),
+            ..tpm_report_for_gcp()
         }
     }
 
@@ -1424,46 +1473,12 @@ mod tests {
             .is_err());
 
         let uki_hash = vec![0x24; 32];
-        let measurement = dstack_types::GcpOsImageMeasurement::new(uki_hash.clone()).unwrap();
-        let measurement_bytes = measurement.to_cbor_vec();
-        let checksum_file = format!(
-            "{}  measurement.gcp.cbor\n",
-            hex::encode(Sha256::digest(&measurement_bytes))
-        )
-        .into_bytes();
-        let os_image_hash = dstack_types::image_hash_from_sha256sum(&checksum_file);
-        let gcp_config: VmConfig = serde_json::from_value(serde_json::json!({
-            "os_image_hash": hex::encode(os_image_hash),
-            "gcp_measurement": dstack_types::GcpOsImageMeasurementDocument::new(
-                checksum_file,
-                measurement_bytes,
-            ),
-        }))
+        let gcp_config: VmConfig = serde_json::from_value(gcp_vm_config(
+            &dstack_types::GcpOsImageMeasurement::new(uki_hash.clone()).unwrap(),
+        ))
         .unwrap();
-        let expected_pcr0 =
-            hex!("0cca9ec161b09288802e5a112255d21340ed5b797f5fe29cecccfd8f67b9f802");
-        let gcp_report = |pcr0: Vec<u8>, event_28: Vec<u8>| TpmVerifiedReport {
-            pcr_values: vec![tpm_types::PcrValue {
-                index: 0,
-                algorithm: "sha256".into(),
-                value: pcr0,
-            }],
-            event_log: vec![
-                tpm_types::TpmEvent {
-                    pcr_index: 2,
-                    digest: vec![1; 32],
-                },
-                tpm_types::TpmEvent {
-                    pcr_index: 2,
-                    digest: vec![2; 32],
-                },
-                tpm_types::TpmEvent {
-                    pcr_index: 2,
-                    digest: event_28,
-                },
-            ],
-            ..tpm_report_for_gcp()
-        };
+        let expected_pcr0 = GCP_PCR0;
+        let gcp_report = gcp_tpm_report;
         verifier
             .verify_os_image_hash_for_gcp_tdx(
                 &gcp_config,
@@ -1490,6 +1505,67 @@ mod tests {
                 &gcp_report(expected_pcr0.to_vec(), uki_hash),
             )
             .is_err());
+    }
+
+    /// A v2 measurement makes the TDX boot chain mandatory: a boot whose vTPM
+    /// checks pass but whose MRTD is not a GCE TDVF build is rejected.
+    #[tokio::test]
+    async fn gcp_v2_measurement_requires_the_tdx_boot_chain() {
+        let uki_hash = vec![0x24; 32];
+        let v1 = dstack_types::GcpOsImageMeasurement::new(uki_hash.clone()).unwrap();
+        let v2 = v1
+            .clone()
+            .with_tdx(dstack_types::GcpTdxImageMeasurement {
+                rtmr1: vec![0; 48],
+                rtmr2: vec![0; 48],
+            })
+            .unwrap();
+        let attestation = verified_attestation(
+            AttestationQuote::DstackGcpTdx(DstackGcpTdxQuote {
+                tdx_quote: TdxQuote {
+                    quote: Vec::new(),
+                    event_log: Vec::new(),
+                },
+                tpm_quote: TpmQuote {
+                    message: Vec::new(),
+                    signature: Vec::new(),
+                    pcr_values: Vec::new(),
+                    ak_cert: Vec::new(),
+                    platform: dstack_types::Platform::Gcp,
+                    event_log: Vec::new(),
+                },
+            }),
+            DstackVerifiedReport::DstackGcpTdx {
+                tdx_report: tdx_report("UpToDate", &[]),
+                tpm_report: gcp_tpm_report(GCP_PCR0.to_vec(), uki_hash),
+            },
+        );
+        let verify = |measurement| {
+            let attestation = &attestation;
+            async move {
+                let mut details = VerificationDetails::default();
+                let result = test_verifier()
+                    .verify_os_image_hash(
+                        gcp_vm_config(&measurement).to_string(),
+                        attestation,
+                        &mut details,
+                    )
+                    .await;
+                (result, details.acpi_tables_verified)
+            }
+        };
+
+        let (result, acpi_verified) = verify(v1).await;
+        result.unwrap();
+        assert!(!acpi_verified);
+
+        let (result, acpi_verified) = verify(v2).await;
+        let err = result.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not a known GCE TDVF build"),
+            "{err:#}"
+        );
+        assert!(!acpi_verified);
     }
 
     #[test]

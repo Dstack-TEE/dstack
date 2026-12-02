@@ -2310,6 +2310,7 @@ dependencies = [
  "dstack-types",
  "flate2",
  "fs-err",
+ "gcp-acpi",
  "hex",
  "hex-literal",
  "log",

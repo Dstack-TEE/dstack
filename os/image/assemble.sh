@@ -522,7 +522,8 @@ if [[ "$UKI_CREATED" = "1" ]]; then
         exit 1
     fi
     echo "Generating measurement.gcp.cbor via ${DSTACK_MR_BIN}"
-    "${DSTACK_MR_BIN}" gcp-measurement-cbor "${OUTPUT_DIR}/auth_hash.txt" > "${OUTPUT_DIR}/measurement.gcp.cbor"
+    "${DSTACK_MR_BIN}" gcp-measurement-cbor "${OUTPUT_DIR}/auth_hash.txt" \
+        "$UKI_IMAGE" "${OUTPUT_DIR}/disk.raw" > "${OUTPUT_DIR}/measurement.gcp.cbor"
     if [[ "$IS_DEV" = "true" ]]; then
         gcp_event_log_template="${GCP_TPM_EVENT_LOG_TEMPLATE:-$(dirname "$0")/../../dstack/cc-eventlog/samples/tpm_eventlog.bin}"
         echo "Generating image-specific GCP TPM event log for the dev image"
