@@ -150,6 +150,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requirement in the policy bound by `compose_hash` instead of the
   `gpu-attestation` event. SEV-SNP in public clouds stays unsupported.
 
+### Removed
+
+- **The Yocto guest-OS backend.** `os/yocto/`, its submodules, the
+  `os-yocto`, `os-deps`, `os-image-yocto` and `os-repro-check-yocto` make
+  targets and `./os/build.sh --backend yocto` are gone; build with
+  `make os-image`. The patches and files the mkosi build used from the Yocto
+  layers now live in `os/common/`, unchanged, so the OS image measurements do
+  not change. A checkout that ran `make os-deps` keeps the submodule
+  directories after pulling, and the mkosi build refuses to run with them as
+  untracked files: delete `os/yocto/` and `.git/modules/os/yocto/`.
+
 ### Fixed
 
 - **`ports:` works under the `nerdctl-compose` runner.** The mkosi guest
