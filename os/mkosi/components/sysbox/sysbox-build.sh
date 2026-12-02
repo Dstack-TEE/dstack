@@ -30,12 +30,12 @@ checkout https://github.com/nestybox/sysbox-ipc.git "$SYSBOX_IPC_REVISION" "$B/s
 checkout https://github.com/nestybox/sysbox-libs.git "$SYSBOX_LIBS_REVISION" "$B/sysbox-libs"
 checkout https://github.com/Dstack-TEE/fuse.git "$SYSBOX_FUSE_REVISION" "$B/sysbox-fuse"
 for repo in sysbox-libs sysbox-ipc sysbox-mgr sysbox-runc; do
-  patch -d "$B/$repo" -p1 --fuzz=0 < "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/$repo-idmapped-overlayfs.patch"
+  patch -d "$B/$repo" -p1 --fuzz=0 < "$ROOT/os/common/sysbox/$repo-idmapped-overlayfs.patch"
 done
 rm -rf "$B/sysbox-fs/bazil"; ln -s "$B/sysbox-fuse" "$B/sysbox-fs/bazil"
-install -m0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/sysboxFsProtobuf.pb.go" \
+install -m0644 "$ROOT/os/common/sysbox/sysboxFsProtobuf.pb.go" \
   "$B/sysbox-ipc/sysboxFsGrpc/sysboxFsProtobuf/"
-install -m0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/sysboxMgrProtobuf.pb.go" \
+install -m0644 "$ROOT/os/common/sysbox/sysboxMgrProtobuf.pb.go" \
   "$B/sysbox-ipc/sysboxMgrGrpc/sysboxMgrProtobuf/"
 for mod in sysbox-runc sysbox-fs sysbox-mgr; do
   (cd "$B/$mod" && go get "google.golang.org/grpc@v$SYSBOX_GRPC_VERSION" && go mod tidy && go mod vendor)
@@ -46,10 +46,10 @@ ldflags="-buildid= -s -w -X 'main.edition=Community Edition (CE)' -X main.versio
 (cd "$B/sysbox-mgr" && go build -mod=vendor -buildvcs=false -trimpath -tags idmapped_mnt -ldflags "$ldflags" -o "$B/sysbox-mgr-bin" .)
 for bin in runc fs mgr; do install -Dm0755 "$B/sysbox-$bin-bin" "$STAGE/usr/bin/sysbox-$bin"; done
 for f in sysbox.service sysbox-fs.service sysbox-mgr.service; do
-  install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/$f" "$STAGE/usr/lib/systemd/system/$f"
+  install -Dm0644 "$ROOT/os/common/sysbox/$f" "$STAGE/usr/lib/systemd/system/$f"
 done
-install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/99-sysbox-sysctl.conf" "$STAGE/etc/sysctl.d/99-sysbox-sysctl.conf"
-install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/50-sysbox-mod.conf" "$STAGE/etc/modules-load.d/50-sysbox-mod.conf"
+install -Dm0644 "$ROOT/os/common/sysbox/99-sysbox-sysctl.conf" "$STAGE/etc/sysctl.d/99-sysbox-sysctl.conf"
+install -Dm0644 "$ROOT/os/common/sysbox/50-sysbox-mod.conf" "$STAGE/etc/modules-load.d/50-sysbox-mod.conf"
 mkdir -p "$STAGE/var/lib/sysbox" "$STAGE/etc"
 # Truncating, not appending: the staging tree is reused across cached runs,
 # and duplicate entries here are a fatal parse error for some userns tooling.

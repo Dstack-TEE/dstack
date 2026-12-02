@@ -1,19 +1,22 @@
-# Common guest rootfs payload
+# Common guest-OS inputs
 
-`rootfs/` contains files installed into every dstack guest independently of the
-OS build backend. It is intentionally separate from Rust application source and
-from Yocto recipes.
+Files here are inputs to the guest image that do not depend on how the image is
+built. Backends reference them in place rather than copying them.
 
-A backend should stage these files into their documented destinations. Keep
-the payload canonical here and add a backend-specific installer rather than
-copying the files. The default mkosi backend installs them in
-`../mkosi/components/dstack-rust/dstack-rust-build.sh`; the deprecated Yocto
-backend's mapping is in
-`../yocto/layers/meta-dstack/recipes-core/dstack-guest/dstack-guest.bb`.
+| Path | Contents |
+|------|----------|
+| `rootfs/` | dstack services, configuration and helpers installed into every guest; `tee-simulator/` is dev-flavor only |
+| `initramfs/init` | the initramfs init script |
+| `kernel/patches/` | guest kernel patches |
+| `ovmf/patches/` | OVMF (EDK2) patches |
+| `zfs/patches/` | OpenZFS patches |
+| `sysbox/` | Sysbox patches, generated protobuf sources, units and configuration |
+| `containerd/` | containerd and stargz-snapshotter configuration |
+| `nvidia/` | NVIDIA topology probe, module-option generator, autoload blacklist and units |
+| `nvidia-container-toolkit/` | NVIDIA Container Toolkit configuration |
+| `nvattest/` | nvattest pinned `Cargo.lock` and its `dstack-prepare` ordering drop-in |
+| `scripts/` | kernel-config checks and the AWS EC2 image hardening audit |
 
-`nvidia/` holds the NVIDIA payload both backends stage: the topology probe, the
-module-option generator and its unit, the udev autoload blacklist, and the two
-unit files that are conditional on GPU/NVSwitch presence. It lives here rather
-than in the Yocto layer because the mkosi backend installs the same files, and
-reaching across backends for them made it easy to change one and forget the
-other.
+The mkosi backend installs these from its components under
+`../mkosi/components/`; `grep -rn os/common ../mkosi` lists every use. A change
+to any of these files changes the guest image.

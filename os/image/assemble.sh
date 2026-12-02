@@ -426,8 +426,7 @@ verbose cp "$KERNEL_IMAGE" "${OUTPUT_DIR}/bzImage"
 # kernel. The matching half is in OVMF: metadata.json declares
 # kernel_header_normalized below, and what makes that declaration true is
 # 0007-OvmfPkg-QemuKernelLoaderFsDxe-normalize-setup-header.patch, which this
-# same build applies -- ovmf-build.sh and the bitbake recipe both fail if it
-# does not apply. See os/image/README.md.
+# same build applies -- ovmf-build.sh fails if it does not apply. See os/image/README.md.
 verbose "$(dirname "${BASH_SOURCE[0]}")/normalize-kernel-header.py" \
     "${OUTPUT_DIR}/bzImage" "${OUTPUT_DIR}/initramfs.cpio.gz"
 verbose cp "$OVMF_FIRMWARE" "${OUTPUT_DIR}/ovmf.fd"

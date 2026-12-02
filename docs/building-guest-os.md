@@ -6,16 +6,6 @@ image. You do **not** need to build an image for normal self-hosted onboarding:
 `dstackup install` downloads and verifies a published guest-OS release by
 default.
 
-> [!IMPORTANT]
-> **mkosi is the default and recommended OS backend.** The Yocto backend under
-> `os/yocto/` is **deprecated**. It remains only so existing Yocto images can
-> still be rebuilt. Do not use it for new images, new features, or release
-> work. See [Deprecated: Yocto backend](#deprecated-yocto-backend).
->
-> The mkosi build still reads some patches, units, and scripts from
-> `os/yocto/`, so that directory must not be deleted yet; see
-> [`../os/README.md`](../os/README.md).
-
 ## What the build produces
 
 The default `prod` build produces:
@@ -255,27 +245,3 @@ os/mkosi/build/
 They are ignored by Git (or live outside the checkout) and can be removed when
 no build is running. Copy the release archives elsewhere first if you need
 them.
-
-## Deprecated: Yocto backend
-
-> [!WARNING]
-> The Yocto backend is deprecated and will be removed. Do not use it for new
-> images or releases, and do not add features to it. Every build entrypoint
-> prints a deprecation warning. Files under `os/yocto/` that the mkosi build
-> still reads remain live inputs of the default image until they are moved.
-
-The Yocto backend is kept only so existing Yocto-built images can still be
-rebuilt and verified. Its entrypoints have moved to explicitly named targets:
-
-| Deprecated command | Replacement |
-|--------------------|-------------|
-| `make os-image-yocto` | `make os-image` |
-| `make os-repro-check-yocto` | `make os-repro-check` |
-| `make os-yocto` / `./os/build.sh --backend yocto` | `make os` / `./os/build.sh` |
-| `make os-deps` | not needed; mkosi uses no submodules |
-
-`make os-image-yocto` initializes the eight Yocto dependency submodules and runs
-`os/yocto/repro-build/repro-build.sh -n` in its pinned Ubuntu builder container.
-Archives are written to `os/yocto/repro-build/dist/`; use
-`RELEASE_FLAVORS="prod dev"` to build both flavors. See
-[`../os/yocto/README.md`](../os/yocto/README.md) for the remaining details.

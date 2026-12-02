@@ -12,8 +12,7 @@ Usage: ${0##*/} [--backend NAME] [--flavors "FLAVOR ..."] [--build-dir DIR]
 Build dstack guest OS release artifacts with a selected backend.
 
 Available backends:
-  mkosi    Reproducible pinned Debian/mkosi build (default, recommended)
-  yocto    Legacy Yocto build (deprecated; do not use for new work)
+  mkosi    Reproducible pinned Debian/mkosi build (default)
 
 A backend lives at os/<name>/build.sh and implements the "image" action.
 The common image contract is documented in os/README.md.

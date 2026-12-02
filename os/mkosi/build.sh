@@ -83,9 +83,8 @@ if ! git -C "$ROOT" diff --quiet HEAD -- || \
   fi
   dirty=-modified
 fi
-# Distinct from the Yocto backend's DSTACK_GIT_REVISION, which is a bare SHA
-# used for release metadata. This one is compiled into the binaries by
-# dstack-build-info and must carry the "git:" display prefix.
+# Compiled into the binaries by dstack-build-info; it must carry the "git:"
+# display prefix.
 export DSTACK_BUILD_GIT_REVISION=${DSTACK_BUILD_GIT_REVISION:-git:${revision:0:20}$dirty}
 revision="$revision$dirty"
 export TZ=UTC LC_ALL=C

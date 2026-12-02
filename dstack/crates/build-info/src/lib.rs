@@ -17,9 +17,6 @@ pub use git_version::git_version as __git_version;
 /// sandbox, so `DSTACK_BUILD_GIT_REVISION` overrides the value at compile time.
 /// It must carry the full display string including the `git:` prefix, because
 /// callers such as the guest agent's `Info.rev` field surface it verbatim.
-/// The name is deliberately distinct from the Yocto backend's
-/// `DSTACK_GIT_REVISION`, which carries a bare SHA for release metadata and
-/// would otherwise be picked up here with the wrong format.
 #[macro_export]
 macro_rules! git_revision {
     () => {

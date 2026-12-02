@@ -10,20 +10,20 @@ COMPONENT_KERNEL_TREES=(component-stages/kernel)
 component_cache_key() {
     key_value "$KERNEL_VERSION" "$KERNEL_SHA256"
     key_file "$COMPONENT_PATH/kernel-build.sh" "$COMPONENT_PATH/kernel.config" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0001-x86-tdx-select-dma-direct-remap.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0002-acpi-sandbox-block-aml-systemmemory-ram-access.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0004-dma-pool-free-atomic-pool-pages-by-physical-address.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0006-swiotlb-free-dynamic-pools-from-process-context.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0007-sched-smp-batch-wake-q-ipis-in-tdx-guests.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0008-x86-kvm-runtime-pv-single-target-ipi-in-tdx-guests.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0009-mm-page-alloc-keep-accepted-reserve-before-watermarks.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0010-x86-tdx-convert-swiotlb-to-shared-after-smp-bringup.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0011-ovl-handle-idmapped-mounts-in-create-object-and-tmpfile.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0012-ovl-handle-idmapped-mounts-in-permission.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0013-ovl-handle-idmapped-mounts-in-setattr.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0014-ovl-handle-idmapped-mounts-in-getattr.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0015-ovl-handle-idmapped-mounts-in-set-acl.patch" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0016-ovl-allow-idmapping-overlay-mounts.patch" \
+      "$ROOT/os/common/kernel/patches/0001-x86-tdx-select-dma-direct-remap.patch" \
+      "$ROOT/os/common/kernel/patches/0002-acpi-sandbox-block-aml-systemmemory-ram-access.patch" \
+      "$ROOT/os/common/kernel/patches/0004-dma-pool-free-atomic-pool-pages-by-physical-address.patch" \
+      "$ROOT/os/common/kernel/patches/0006-swiotlb-free-dynamic-pools-from-process-context.patch" \
+      "$ROOT/os/common/kernel/patches/0007-sched-smp-batch-wake-q-ipis-in-tdx-guests.patch" \
+      "$ROOT/os/common/kernel/patches/0008-x86-kvm-runtime-pv-single-target-ipi-in-tdx-guests.patch" \
+      "$ROOT/os/common/kernel/patches/0009-mm-page-alloc-keep-accepted-reserve-before-watermarks.patch" \
+      "$ROOT/os/common/kernel/patches/0010-x86-tdx-convert-swiotlb-to-shared-after-smp-bringup.patch" \
+      "$ROOT/os/common/kernel/patches/0011-ovl-handle-idmapped-mounts-in-create-object-and-tmpfile.patch" \
+      "$ROOT/os/common/kernel/patches/0012-ovl-handle-idmapped-mounts-in-permission.patch" \
+      "$ROOT/os/common/kernel/patches/0013-ovl-handle-idmapped-mounts-in-setattr.patch" \
+      "$ROOT/os/common/kernel/patches/0014-ovl-handle-idmapped-mounts-in-getattr.patch" \
+      "$ROOT/os/common/kernel/patches/0015-ovl-handle-idmapped-mounts-in-set-acl.patch" \
+      "$ROOT/os/common/kernel/patches/0016-ovl-allow-idmapping-overlay-mounts.patch" \
       "$COMPONENT_PATH/patches/0001-x86-sev-expose-secure-tsc-status-in-sysfs.patch" \
       "$COMPONENT_PATH/patches/0002-x86-tdx-add-tdg-mr-key-get-abi-support.patch" \
       "$COMPONENT_PATH/patches/0003-x86-tdx-opt-in-to-hardware-bound-keys.patch"

@@ -132,10 +132,23 @@ path = "os/spec/*.json"
 SPDX-FileCopyrightText = "Copyright (c) 2026 The Project Contributors"
 SPDX-License-Identifier = "Apache-2.0"
 
-# dstack-owned OS backend
+# Guest-OS inputs inherited from the former Yocto backend. Listed after the
+# os/common annotation above so their original attribution takes precedence.
 
 [[annotations]]
-path = "os/yocto/**"
+path = [
+    "os/common/containerd/**",
+    "os/common/initramfs/**",
+    "os/common/kernel/**",
+    "os/common/nvattest/**",
+    "os/common/nvidia-container-toolkit/**",
+    "os/common/ovmf/**",
+    "os/common/rootfs/chrony.conf",
+    "os/common/rootfs/tee-simulator/**",
+    "os/common/scripts/audit-aws-ec2-image-hardening.sh",
+    "os/common/sysbox/**",
+    "os/common/zfs/**",
+]
 SPDX-FileCopyrightText = "Copyright (c) Hashforest Technology LLC"
 SPDX-License-Identifier = "Apache-2.0"
 
@@ -149,7 +162,7 @@ path = "os/mkosi/**"
 SPDX-FileCopyrightText = "© 2026 Phala Network <dstack@phala.network>"
 SPDX-License-Identifier = "Apache-2.0"
 
-# Legacy cross-component tools kept outside the Yocto backend.
+# Legacy cross-component tools.
 
 [[annotations]]
 path = "tools/vm-runner/**"

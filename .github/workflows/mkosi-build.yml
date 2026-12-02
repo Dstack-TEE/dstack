@@ -450,9 +450,7 @@ jobs:
           # exist. This job never creates one.
           #
           # --prerelease is kept until release maintainers promote a stable
-          # mkosi-built release. os/mkosi is the default backend and Yocto is
-          # deprecated, but dropping the flag is a release decision, not a
-          # backend-status one.
+          # mkosi-built release; dropping the flag is a release decision.
           gh release create "$TAG" \
             "dist/dstack-$VERSION.tar.gz" \
             "dist/dstack-$VERSION-uki.tar.gz" \

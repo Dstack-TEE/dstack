@@ -18,4 +18,4 @@ assert d["builder"] == "mkosi"
 assert d["bios-sev"] == "ovmf-sev.fd"
 assert d["is_dev"] == (sys.argv[2] == "dev")
 PY
-echo "Yocto-compatible release format accepted: $out"
+echo "release format accepted: $out"

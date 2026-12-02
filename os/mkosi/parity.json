@@ -1,5 +1,4 @@
 {
-  "reference": "os/yocto/layers/meta-dstack/recipes-core/images/dstack-rootfs.bb",
   "required_rootfs_paths": {
     "dstack-guest": [
       "usr/bin/dstack-guest-agent",
