@@ -1,24 +1,12 @@
-# Design and Hardening Decisions in the dstack Yocto Layer
-
-> [!NOTE]
-> This document describes the deprecated Yocto backend. The default guest-OS
-> backend is mkosi (`os/mkosi/`); see
-> [`../os/mkosi/README.md`](../os/mkosi/README.md) for how its image is built
-> and where it differs.
+# Design and Hardening Decisions in the dstack Guest OS
 
 ## Overview
 
-The dstack-owned Yocto layer under `os/yocto/layers/meta-dstack/` is designed to create a minimally secure image for booting Confidential Virtual Machines (CVMs). Our design philosophy prioritizes attack surface reduction while maintaining TDX-aware functionality. This document outlines the architectural decisions and trade-offs made during development.
+The dstack guest OS, built by the mkosi backend under `os/mkosi/`, is designed to create a minimally secure image for booting Confidential Virtual Machines (CVMs). Our design philosophy prioritizes attack surface reduction while maintaining TDX-aware functionality. This document outlines the architectural decisions and trade-offs made during development.
 
 ## Key Design Decisions
 
-### 1. Yocto Kernel Recipe Selection
-
-**Decision**: We use `linux-yocto-dev` (development recipes) instead of `linux-yocto` (stable recipes).
-
-**Rationale**: We use Scarthgap version of Yocto, which is the latest version when we started the dstack project. The stable `linux-yocto` recipe in Scarthgap is based on kernel 6.6 which does not support RTMR[1-2]. So we switch to `linux-yocto-dev` to get the kernel 6.9 support. The latest released Yocto (Walnascar) updated kernel to 6.12 which meets our requirements. We plan to upgrade the Yocto version later, but this is not trivial as all downstream Yocto recipes need to be updated to adapt to the major Yocto version change.
-
-### 2. TDVF vs td-shim Boot Firmware
+### 1. TDVF vs td-shim Boot Firmware
 
 **Decision**: We use Intel's TDVF implementation integrated in OVMF rather than td-shim.
 
@@ -28,7 +16,7 @@ The dstack-owned Yocto layer under `os/yocto/layers/meta-dstack/` is designed to
 
 ![alt text](./assets/td-shim-vs-tdvf.png)
 
-### 3. TDX Guest Driver Implementation
+### 2. TDX Guest Driver Implementation
 
 **Decision**: We use the in-tree confidential guest drivers and the Linux TSM report interface where they are available. For Intel TDX, the dstack kernel configuration enables `CONFIG_TDX_GUEST_DRIVER=y` and `CONFIG_TSM_REPORTS=y`.
 
@@ -36,7 +24,7 @@ The dstack-owned Yocto layer under `os/yocto/layers/meta-dstack/` is designed to
 
 **Implementation Notes**: The unified dstack confidential-guest image also includes AMD SEV-SNP kernel features. Platform-specific native TEE interfaces are advanced compatibility surfaces for applications that need the kernel ABI directly. The dstack socket remains the normal application API for quotes, keys, application information, and runtime events.
 
-### 4. Randomness Generation and Seeding
+### 3. Randomness Generation and Seeding
 
 **Security Requirement**: Ensure cryptographically secure randomness without trusting the host system.
 
@@ -53,9 +41,9 @@ Intel RDRAND hardware RNG instruction. System Integration: Proper seeding of `/d
 
 See [here](https://intel.github.io/ccc-linux-guest-hardening-docs/security-spec.html#linux-rng) for more details.
 
-### 5. Secure System Time
+### 4. Secure System Time
 
-**Implementation**: dstack OS enforces the guest kernel uses TSC as the only timer source by appending `tsc=reliable no-kvmclock` to the kernel cmdline. It also enforces the use of NTS with built-in [trusted servers](../os/yocto/layers/meta-dstack/recipes-core/chrony/files/chrony.conf) to synchronize system time.
+**Implementation**: dstack OS enforces the guest kernel uses TSC as the only timer source by appending `tsc=reliable no-kvmclock` to the kernel cmdline. It also enforces the use of NTS with built-in [trusted servers](../os/common/rootfs/chrony.conf) to synchronize system time.
 
 On AMD SEV-SNP the hypervisor controls the guest TSC unless the guest is launched with Secure TSC. The VMM enables it whenever `secure_time` is on in app-compose.json (the default), which needs QEMU >= 11.2, host kernel >= 6.18 and a CPU that supports Secure TSC.
 

@@ -19,7 +19,7 @@ curl -fsS -X POST \
   http://localhost:8000/__admin/repos/Dstack-TEE/dstack/releases \
   -H 'content-type: application/json' \
   -d '{
-    "tag_name": "guest-os-v99.0.0",
+    "tag_name": "os-v99.0.0",
     "assets": [{"local_path": "/tmp/dstack-99.0.0.tar.gz"}]
   }'
 ```

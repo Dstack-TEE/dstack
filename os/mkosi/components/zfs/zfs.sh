@@ -9,7 +9,7 @@ component_cache_key() {
     key_dependency kernel
     key_value "$ZFS_VERSION" "$ZFS_REVISION"
     key_file "$COMPONENT_PATH/zfs-build.sh" \
-      "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-zfs/dstack-zfs/0001-Define-strndupa-if-it-does-not-exist.patch"
+      "$ROOT/os/common/zfs/patches/0001-Define-strndupa-if-it-does-not-exist.patch"
     key_tools gcc make autoconf automake
     key_packages libssl-dev libelf-dev zlib1g-dev libtool uuid-dev
 }

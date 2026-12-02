@@ -5,7 +5,7 @@
 name: Build Guest Images (mkosi)
 
 # Publishing is bound to the tag, not to a workflow input: pushing
-# mkosi-os-v<version> is the only event that creates a GitHub Release. Every
+# os-v<version> is the only event that creates a GitHub Release. Every
 # other trigger builds and reports the hashes without publishing anything, so a
 # dry run can never be mistaken for a release.
 on:
@@ -26,7 +26,7 @@ on:
   # is gated by its own `if`, so an unfiltered push trigger is cheap.
   push:
     branches: [next, 'release/**']
-    tags: ['mkosi-os-v*']
+    tags: ['os-v*']
 
 concurrency:
   group: mkosi-build-${{ github.ref }}
@@ -54,7 +54,7 @@ jobs:
     # The full image build takes ~40 minutes, so keep it off the PR path.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/mkosi-os-v')
+      startsWith(github.ref, 'refs/tags/os-v')
     needs: static
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -279,7 +279,7 @@ jobs:
     name: Kernel module builder image
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/mkosi-os-v')
+      startsWith(github.ref, 'refs/tags/os-v')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -309,7 +309,7 @@ jobs:
             "dist/dstack-$VERSION-kernel-devel.tar.gz" "ghcr.io/$owner/dstack-kernel-builder:$VERSION"
 
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/mkosi-os-v')
+        if: startsWith(github.ref, 'refs/tags/os-v')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -317,13 +317,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the builder image
-        if: startsWith(github.ref, 'refs/tags/mkosi-os-v')
+        if: startsWith(github.ref, 'refs/tags/os-v')
         run: docker push "$IMAGE"
 
   release:
     name: Publish release
     # The tag is the publish decision. Nothing else reaches this job.
-    if: startsWith(github.ref, 'refs/tags/mkosi-os-v')
+    if: startsWith(github.ref, 'refs/tags/os-v')
     needs: [build, kernel-builder]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -349,8 +349,8 @@ jobs:
           OS_IMAGE_HASH: ${{ needs.build.outputs.os_image_hash }}
         run: |
           set -euo pipefail
-          echo "$TAG" | grep -Eq '^mkosi-os-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'
-          version="${TAG#mkosi-os-v}"
+          echo "$TAG" | grep -Eq '^os-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'
+          version="${TAG#os-v}"
           # shellcheck source=/dev/null
           source os/mkosi/versions.env
           if [ "$version" != "$DSTACK_VERSION" ]; then
@@ -418,13 +418,7 @@ jobs:
           # exist. This job never creates one.
           #
           # --prerelease is kept until release maintainers promote a stable
-          # mkosi-built release. os/mkosi is the default backend and Yocto is
-          # deprecated, but dropping the flag is a release decision, not a
-          # backend-status one.
-          #
-          # The title names the product, not the build backend: the tag prefix
-          # only exists to keep this workflow's trigger distinct from the
-          # deprecated Yocto one, and it should not leak into the release listing.
+          # mkosi-built release; dropping the flag is a release decision.
           gh release create "$TAG" \
             "dist/dstack-$VERSION.tar.gz" \
             "dist/dstack-$VERSION-uki.tar.gz" \

@@ -12,9 +12,8 @@ dstack-specific image, installation, attestation, and key-release requirements.
 ## Supported image line
 
 dstack OS 0.6.0 and later use one `dstack-<version>` guest image for both Intel
-TDX and AMD SEV-SNP. The unified Yocto machine includes both platform kernel
-feature sets and detects the active TEE at runtime. Do not change the Yocto
-`MACHINE` to a platform-specific value.
+TDX and AMD SEV-SNP. Its kernel includes both platform feature sets and the
+image detects the active TEE at runtime.
 
 Guest OS releases are split at the monorepo boundary:
 
@@ -22,8 +21,9 @@ Guest OS releases are split at the monorepo boundary:
   [`Dstack-TEE/meta-dstack`](https://github.com/Dstack-TEE/meta-dstack/releases)
   under tags such as `v0.5.11`;
 - versions 0.6.0 and later are in
-  [`Dstack-TEE/dstack`](https://github.com/Dstack-TEE/dstack/releases?q=guest-os-v)
-  under tags such as `guest-os-v0.6.0`.
+  [`Dstack-TEE/dstack`](https://github.com/Dstack-TEE/dstack/releases?q=os-v)
+  under tags such as `os-v0.6.8`; 0.6.0 through 0.6.7 are tagged
+  `mkosi-os-v<version>`.
 
 The 0.5.x images are legacy TDX images, not the current unified SEV-SNP image
 line. Use a 0.6.6-or-later image for SEV-SNP. The image must include

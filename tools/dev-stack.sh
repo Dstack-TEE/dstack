@@ -4,13 +4,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Legacy all-in-one host development helper. It is retained outside both the
-# supported dstack CLI and the Yocto backend because it crosses host build,
+# supported dstack CLI and the OS backend because it crosses host build,
 # guest build, and deployment/configuration boundaries.
 TOOL_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(realpath "$TOOL_DIR/..")
 ACTION=$1
 
-YOCTO_DIR=$REPO_ROOT/os/yocto
 DSTACK_DIR=$REPO_ROOT/dstack
 CERTS_DIR=$(pwd)/certs
 KEYRING_DIR=$(pwd)/keyring
@@ -122,10 +121,12 @@ build_host() {
 # Step 2: build guest images
 build_guest() {
     echo "Building guest images"
-    if [ -z "$BBPATH" ]; then
-        source "$YOCTO_DIR/dev-setup" "$1"
-    fi
-    make -C "$YOCTO_DIR" dist DIST_DIR=$IMAGES_DIR BB_BUILD_DIR=${BBPATH}
+    local build_dir=$(pwd)/guest-build
+    "$REPO_ROOT/os/mkosi/repro-build/repro-build.sh" -o "$build_dir"
+    mkdir -p "$IMAGES_DIR"
+    for flavor in ${FLAVORS:-prod}; do
+        cp -a "$build_dir/out/$flavor"/dstack*/ "$IMAGES_DIR/"
+    done
 }
 
 # Step 4: generate config files
@@ -308,10 +309,14 @@ guest_os_release_url() {
 
     local MAJOR=$((10#${BASH_REMATCH[1]}))
     local MINOR=$((10#${BASH_REMATCH[2]}))
+    local PATCH=$((10#${BASH_REMATCH[3]}))
     if (( MAJOR == 0 && MINOR < 6 )); then
         echo "https://github.com/Dstack-TEE/meta-dstack/releases/download/v$VERSION/$BASENAME.tar.gz"
+    elif (( MAJOR == 0 && MINOR == 6 && PATCH <= 7 )); then
+        # 0.6.0 through 0.6.7 were released under mkosi-os-v<version> tags.
+        echo "https://github.com/Dstack-TEE/dstack/releases/download/mkosi-os-v$VERSION/$BASENAME.tar.gz"
     else
-        echo "https://github.com/Dstack-TEE/dstack/releases/download/guest-os-v$VERSION/$BASENAME.tar.gz"
+        echo "https://github.com/Dstack-TEE/dstack/releases/download/os-v$VERSION/$BASENAME.tar.gz"
     fi
 }
 
@@ -384,7 +389,7 @@ host)
     build_host
     ;;
 image|guest)
-    build_guest $2
+    build_guest
     ;;
 cfg)
     require_config
