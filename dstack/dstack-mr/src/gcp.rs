@@ -85,15 +85,6 @@ const TDVF_SECTIONS: [(u64, u64); 6] = [
 ];
 const TD_HOB_BASE: u64 = 0x80_9000;
 
-/// The machine shapes GCE offers for TDX VMs, tried when the VM config does
-/// not name one.
-fn gce_tdx_shapes() -> impl Iterator<Item = MachineConfig> {
-    [4, 8, 22, 44, 88, 176]
-        .map(MachineConfig::c3_standard)
-        .into_iter()
-        .chain([MachineConfig::gce(26, 234 << 30, true)]) // a3-highgpu-1g
-}
-
 const EV_SEPARATOR: u32 = 0x4;
 const EV_ACPI_DATA: u32 = 0xa;
 const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_0001;
@@ -162,14 +153,14 @@ fn td_hob(machine: &MachineConfig) -> Vec<u8> {
 ///
 /// `verified_mrs` must come from a verified quote and `event_log` must hold the
 /// RTMR[0] events of that boot (payloads may be stripped; ACPI DATA events must
-/// carry their names). `machine` names the VM shape; when absent, every shape
-/// GCE offers for TDX is tried. Either way the shape is only a hint: it must
-/// reproduce the measured ACPI tables. Does not judge RTMR[3] or the vTPM.
+/// carry their names). `machine` is the VM shape the host claims; it is only
+/// trusted as far as it reproduces the measured ACPI tables and TD HOB. Does
+/// not judge RTMR[3] or the vTPM.
 pub fn verify_gcp_tdx_boot(
     verified_mrs: &TdxMeasurements,
     event_log: &[TdxEvent],
     image: &GcpTdxImageMeasurement,
-    machine: Option<MachineConfig>,
+    machine: &MachineConfig,
 ) -> Result<()> {
     let firmware = FIRMWARE
         .iter()
@@ -180,11 +171,7 @@ pub fn verify_gcp_tdx_boot(
                 hex::encode(&verified_mrs.mrtd)
             )
         })?;
-    let candidates: Vec<MachineConfig> = match machine {
-        Some(machine) => vec![machine],
-        None => gce_tdx_shapes().collect(),
-    };
-    verify_rtmr0(firmware, verified_mrs, event_log, &candidates)
+    verify_rtmr0(firmware, verified_mrs, event_log, machine)
         .with_context(|| format!("RTMR0 of GCE TDVF {} does not verify", firmware.released))?;
     for (name, expected, actual) in [
         ("RTMR1", &image.rtmr1, &verified_mrs.rtmr1),
@@ -204,7 +191,7 @@ fn verify_rtmr0(
     firmware: &Firmware,
     verified_mrs: &TdxMeasurements,
     event_log: &[TdxEvent],
-    candidates: &[MachineConfig],
+    machine: &MachineConfig,
 ) -> Result<()> {
     let events: Vec<&TdxEvent> = event_log.iter().filter(|e| e.imr == 0).collect();
     let replayed = measure_log(&events.iter().map(|e| e.digest()).collect::<Vec<_>>());
@@ -215,22 +202,17 @@ fn verify_rtmr0(
         hex::encode(&verified_mrs.rtmr0)
     );
 
-    // The ACPI tables pin down the machine shape; the TD HOB then has to match
-    // the memory layout of that same shape.
     let reported_acpi = rtmr0_acpi_hashes_from_event_log(event_log)?;
-    let reported = [
-        reported_acpi.loader,
-        reported_acpi.rsdp,
-        reported_acpi.tables,
-    ];
-    let machine = candidates
-        .iter()
-        .find(|machine| {
-            gcp_acpi::build(machine).is_ok_and(|blobs| {
-                [blobs.loader, blobs.rsdp, blobs.tables].map(|b| measure_sha384(&b)) == reported
-            })
-        })
-        .with_context(|| format!("ACPI tables match none of the machine shapes {candidates:?}"))?;
+    let blobs = gcp_acpi::build(machine).context("unsupported machine shape")?;
+    ensure!(
+        [blobs.loader, blobs.rsdp, blobs.tables].map(|b| measure_sha384(&b))
+            == [
+                reported_acpi.loader,
+                reported_acpi.rsdp,
+                reported_acpi.tables
+            ],
+        "ACPI tables do not match {machine:?}"
+    );
 
     let separator = measure_sha384(&[0; 4]);
     let hob = measure_sha384(&td_hob(machine));

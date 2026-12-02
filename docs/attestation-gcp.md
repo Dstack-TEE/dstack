@@ -51,10 +51,10 @@ images the verifier checks the TDX boot chain in addition to the TPM
 1. **MRTD** must be one of the GCE TDVF builds listed in `dstack-mr/src/gcp.rs`.
 2. **RTMR0** is replayed from the attested event log, which keeps every RTMR0
    event's digest. The TD HOB, configuration firmware volume and ACPI table
-   events must match values recomputed by the verifier. `gcp-acpi` regenerates
-   the ACPI tables for the shape named by `cpu_count`, `memory_size` and
-   `num_gpus` in the VM config, or for every shape GCE offers for TDX
-   (c3-standard-4 to -176, a3-highgpu-1g) when the config names none.
+   events must match values recomputed by the verifier from the machine shape
+   in the VM config (`cpu_count`, `memory_size`, `num_gpus`), which
+   `dstack-cloud` fills in from the GCE machine type. `gcp-acpi` regenerates
+   the ACPI tables for that shape.
 3. **RTMR1 and RTMR2** must equal the values in `measurement.gcp.cbor`.
 
 ### Optional RA TLS binding
