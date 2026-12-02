@@ -133,6 +133,28 @@ fn is_snp_launch(manifest: &Manifest, platform: CvmPlatform) -> bool {
         || (!manifest.no_tee && platform == CvmPlatform::AmdSevSnp)
 }
 
+/// KMS URLs the VMM tries from the host to resolve the current app epoch.
+///
+/// When the VM manifest does not override `kms_urls`, prefer the host-side
+/// top-level `config.kms_url` ahead of `config.cvm.kms_urls`: under QEMU
+/// user-mode networking `cvm.kms_urls` carries the guest-only `10.0.2.2`
+/// alias, which is not routable from the host.
+fn app_epoch_kms_urls<'a>(manifest: &'a Manifest, config: &'a Config) -> Vec<&'a str> {
+    if !manifest.kms_urls.is_empty() {
+        return manifest.kms_urls.iter().map(String::as_str).collect();
+    }
+    let mut urls = Vec::new();
+    if !config.kms_url.is_empty() {
+        urls.push(config.kms_url.as_str());
+    }
+    for url in &config.cvm.kms_urls {
+        if !urls.contains(&url.as_str()) {
+            urls.push(url.as_str());
+        }
+    }
+    urls
+}
+
 /// The app epoch a launch binds in MrConfigV3: the pin, or on SEV-SNP with KMS
 /// keys the KMS's current app epoch, since SEV-SNP has no runtime register to
 /// measure the epoch the guest is served. Images predating the field get none.
@@ -154,11 +176,7 @@ pub(crate) async fn launch_app_epoch(
     {
         return Ok(manifest.app_epoch);
     }
-    let kms_urls = if manifest.kms_urls.is_empty() {
-        &config.cvm.kms_urls
-    } else {
-        &manifest.kms_urls
-    };
+    let kms_urls = app_epoch_kms_urls(manifest, config);
     if kms_urls.is_empty() {
         bail!("an amd sev-snp launch with KMS keys needs a KMS URL to read the app epoch");
     }
@@ -371,5 +389,48 @@ mod tests {
                 .to_canonical_json();
         let document: serde_json::Value = serde_json::from_str(&document).unwrap();
         assert_eq!(document["init_script_hashes"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn app_epoch_kms_urls_prefers_host_kms_url() {
+        let mut config: Config = crate::Figment::from(crate::config::load_config_figment(None))
+            .extract()
+            .unwrap();
+        config.kms_url = "https://127.0.0.1:13443".into();
+        config.cvm.kms_urls = vec![
+            "https://10.0.2.2:13443".into(),
+            "https://127.0.0.1:13443".into(),
+        ];
+
+        let mut manifest = Manifest::from_json(serde_json::json!({
+            "id": "vm-1",
+            "name": "vm-1",
+            "app_id": "11".repeat(20),
+            "vcpu": 2,
+            "memory": 2048,
+            "disk_size": 1024,
+            "image": "dstack-0.6.7",
+            "port_map": [],
+            "created_at_ms": 0
+        }))
+        .unwrap();
+
+        assert_eq!(
+            app_epoch_kms_urls(&manifest, &config),
+            vec!["https://127.0.0.1:13443", "https://10.0.2.2:13443"]
+        );
+
+        manifest.kms_urls = vec!["https://override.example".into()];
+        assert_eq!(
+            app_epoch_kms_urls(&manifest, &config),
+            vec!["https://override.example"]
+        );
+
+        manifest.kms_urls.clear();
+        config.kms_url.clear();
+        assert_eq!(
+            app_epoch_kms_urls(&manifest, &config),
+            vec!["https://10.0.2.2:13443", "https://127.0.0.1:13443"]
+        );
     }
 }
