@@ -283,6 +283,8 @@ pub struct VmmRender {
     pub key_provider_addr: String,
     /// local key-provider port.
     pub key_provider_port: u32,
+    /// Host-reachable KMS URL used by the VMM itself (e.g. `https://127.0.0.1:<port>`).
+    pub kms_url: String,
     /// KMS URLs injected into app CVMs (the guest-visible KMS address).
     pub kms_urls: Vec<String>,
     /// confidential-computing platform (selects qemu/share-mode for the CVMs).
@@ -308,6 +310,7 @@ impl Default for VmmRender {
             host_api_port: 10000,
             key_provider_addr: "127.0.0.1".to_string(),
             key_provider_port: 3443,
+            kms_url: String::new(),
             kms_urls: Vec::new(),
             platform: Platform::Tdx,
             auth_enabled: false,
@@ -332,7 +335,7 @@ keep_alive = 10
 log_level = "info"
 address = "{dashboard_addr}"
 reuse = true
-kms_url = ""
+kms_url = "{kms_url}"
 event_buffer_size = 20
 node_name = ""
 run_path = "{vm_path}"
@@ -436,6 +439,7 @@ port = {kp_port}
             Platform::AmdSevSnp => "vhd",
             Platform::Tdx => "9p",
         },
+        kms_url = r.kms_url,
         kms_urls = r
             .kms_urls
             .iter()
@@ -469,12 +473,14 @@ mod tests {
             dashboard_addr: "tcp:127.0.0.1:19080".into(),
             cid_start: 2000,
             host_api_port: 10001,
+            kms_url: "https://127.0.0.1:13443".into(),
             auth_enabled: true,
             auth_token: "deadbeef".into(),
             ..Default::default()
         };
         let rendered = vmm_toml(&r);
         assert!(rendered.contains(r#"address = "tcp:127.0.0.1:19080""#));
+        assert!(rendered.contains(r#"kms_url = "https://127.0.0.1:13443""#));
         assert!(rendered.contains("cid_start = 2000"));
         assert!(rendered.contains("port = 10001"));
         assert!(rendered.contains("enabled = true"));
