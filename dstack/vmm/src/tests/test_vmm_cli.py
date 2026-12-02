@@ -700,6 +700,20 @@ class SealedEnvTests(unittest.TestCase):
                     methods = [c.args[0] for c in self.cli.rpc_call.call_args_list]
                     self.assertNotIn("CreateVm", methods)
 
+            # --env-file with --kms-encrypt-url works without overriding manifest kms_urls.
+            capability = {"sealed_env": True}
+            args.env_file = "env"
+            args.app_epoch = None
+            args.kms_url = None
+            args.kms_encrypt_url = "https://127.0.0.1:13444"
+            client.return_value.request.return_value = (200, self.response)
+            self.cli.rpc_call.reset_mock()
+            self.cli.create_vm(args)
+            method, payload = self.cli.rpc_call.call_args.args
+            self.assertEqual(method, "CreateVm")
+            self.assertNotIn("kms_urls", payload)
+            self.decrypt(payload)
+
 
 if __name__ == "__main__":
     unittest.main()
