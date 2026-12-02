@@ -108,12 +108,11 @@ push by hand — do not push those tags.
 
 ## 4. Cutting the release
 
-- Version lives in **four** places with no tool keeping them in sync:
+- Version lives in **three** places with no tool keeping them in sync:
   `dstack/Cargo.toml` (`workspace.package.version`), `os/mkosi/versions.env`
-  (`DSTACK_VERSION`), `os/mkosi/mkosi.conf` (`ImageVersion`), and
-  `os/yocto/.../dstack.conf` (`DISTRO_VERSION`). Regenerate `Cargo.lock` after.
-  Only the first two are cross-checked (by `os/mkosi/tests/acceptance.sh`); the
-  Yocto one is checked by nothing.
+  (`DSTACK_VERSION`), and `os/mkosi/mkosi.conf` (`ImageVersion`). Regenerate
+  `Cargo.lock` after. Only the first two are cross-checked (by
+  `os/mkosi/tests/acceptance.sh`).
 - **Commit messages must be conventional commits** — `prek.toml` enforces it at
   commit-msg stage. The historical `Bump version to X` style now fails.
 - `release/**` branches are protected against **deletion and non-fast-forward**.

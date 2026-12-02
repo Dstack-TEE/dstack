@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verify Yocto-visible functional parity in an assembled mkosi tree."""
+"""Verify the required functional content of an assembled mkosi tree."""
 
 import glob
 import json
@@ -97,8 +97,7 @@ for path, expected in spec.get("required_symlink_resolutions", {}).items():
     # on this backend that symlink comes from the distribution's default rather
     # than from anything dstack states. That default is what silently put the
     # two guest images on different rulesets, so assert it instead of
-    # inheriting it: os/yocto builds the equivalent links explicitly in
-    # iptables_%.bbappend, and here the build fails if Debian ever flips.
+    # inheriting it: the build fails if Debian ever flips.
     resolved = resolve_in_rootfs(rootfs, path)
     if resolved is None:
         missing.append(f"netfilter frontend missing or dangling:/{path}")
@@ -136,5 +135,5 @@ for path in spec.get("runtime_link_paths", []):
     if result.returncode or "not found" in output or "did not match" in output:
         missing.append(f"runtime linkage:/{path}")
 if missing:
-    raise SystemExit("Yocto parity check failed:\n  " + "\n  ".join(missing))
-print("Yocto functional parity paths accepted")
+    raise SystemExit("image parity check failed:\n  " + "\n  ".join(missing))
+print("image parity paths accepted")

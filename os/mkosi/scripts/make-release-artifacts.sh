@@ -17,7 +17,7 @@ mkdir -p "$OUT/files"
 kernel="$KERNEL_TREE/usr/lib/modules/$KERNEL_VERSION-dstack/vmlinuz"
 install -m0644 "$kernel" "$OUT/files/bzImage"
 
-# Combined squashfs + dm-verity tree, matching Yocto's separate-hash=0 output.
+# Combined squashfs + dm-verity tree: the hash tree follows the data in one file.
 rootfs="$OUT/files/rootfs.squashfs.verity"
 # mksquashfs -noappend overwrites its filesystem but does not reliably remove
 # a longer dm-verity tail left by a previous invocation.
@@ -89,7 +89,7 @@ while read -r lib; do
   fi
   install -Dm0755 "$lib" "$ird$rel"
 done <<< "$lddtree_out"
-install -m0755 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/images/dstack-initscript/init" "$ird/init"
+install -m0755 "$ROOT/os/common/initramfs/init" "$ird/init"
 find "$ird" -print0 | xargs -0 touch -h -d "@$SOURCE_DATE_EPOCH"
 (cd "$ird" && find . -print0 | sort -z | \
   cpio --null -o --format=newc --reproducible --owner=0:0 2>/dev/null) \

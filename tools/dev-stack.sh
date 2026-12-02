@@ -4,13 +4,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Legacy all-in-one host development helper. It is retained outside both the
-# supported dstack CLI and the Yocto backend because it crosses host build,
+# supported dstack CLI and the OS backend because it crosses host build,
 # guest build, and deployment/configuration boundaries.
 TOOL_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(realpath "$TOOL_DIR/..")
 ACTION=$1
 
-YOCTO_DIR=$REPO_ROOT/os/yocto
 DSTACK_DIR=$REPO_ROOT/dstack
 CERTS_DIR=$(pwd)/certs
 KEYRING_DIR=$(pwd)/keyring
@@ -122,10 +121,12 @@ build_host() {
 # Step 2: build guest images
 build_guest() {
     echo "Building guest images"
-    if [ -z "$BBPATH" ]; then
-        source "$YOCTO_DIR/dev-setup" "$1"
-    fi
-    make -C "$YOCTO_DIR" dist DIST_DIR=$IMAGES_DIR BB_BUILD_DIR=${BBPATH}
+    local build_dir=$(pwd)/guest-build
+    "$REPO_ROOT/os/mkosi/repro-build/repro-build.sh" -o "$build_dir"
+    mkdir -p "$IMAGES_DIR"
+    for flavor in ${FLAVORS:-prod}; do
+        cp -a "$build_dir/out/$flavor"/dstack*/ "$IMAGES_DIR/"
+    done
 }
 
 # Step 4: generate config files
@@ -384,7 +385,7 @@ host)
     build_host
     ;;
 image|guest)
-    build_guest $2
+    build_guest
     ;;
 cfg)
     require_config
