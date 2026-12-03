@@ -99,6 +99,12 @@ dstack_gpu_cc_enabled {% if enabled %}1{% else %}0{% endif %}
 dstack_gpu_cc_ready {% if ready %}1{% else %}0{% endif %}
 {%- when None %}{% endmatch %}
 
+# HELP dstack_gpu_info Always 1. Carries each GPU's PCIe Device Serial Number, which the host reads the same, for joining guest series with host ones.
+# TYPE dstack_gpu_info gauge
+{%- for gpu in gpu_info.gpus %}
+dstack_gpu_info{{ gpu|gpu_info_labels }} 1
+{%- endfor %}
+
 # HELP dstack_gpu_utilization_percent GPU SM duty cycle, percent.
 # TYPE dstack_gpu_utilization_percent gauge
 {%- for gpu in gpu_info.gpus %}{% match gpu.utilization_gpu %}{% when Some with (value) %}
