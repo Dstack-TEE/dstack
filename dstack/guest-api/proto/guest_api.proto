@@ -158,6 +158,12 @@ message GpuDevice {
   optional uint32 power_usage_mw = 10;
   // Failed queries for this card, one per entry; empty if all fields succeeded
   repeated string errors = 11;
+  // PCIe Device Serial Number, formatted as lspci prints it
+  // (`xx-xx-xx-xx-xx-xx-xx-xx`). The same card reports the same value on the
+  // host, so this is the key for joining guest and host GPU telemetry. Empty
+  // when the card has no DSN capability or the guest cannot read extended
+  // config space.
+  string pci_dsn = 12;
 }
 
 // GPU inventory collected through NVML.

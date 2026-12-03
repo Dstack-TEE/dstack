@@ -25,6 +25,8 @@ use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::{Device, Nvml};
 use tracing::{debug, warn};
 
+mod dsn;
+
 /// Per-run state for error log deduplication.
 ///
 /// A single run touches each (device, field) pair once, so this only collapses
@@ -153,11 +155,23 @@ fn collect_device_fields(sampler: &mut Sampler, index: u32, device: &Device<'_>)
             String::new()
         }
     };
-    let pci_bus_id = match device.pci_info() {
-        Ok(pci) => pci.bus_id,
+    let (pci_bus_id, pci_dsn) = match device.pci_info() {
+        Ok(pci) => {
+            let pci_dsn = match dsn::read(pci.domain, &pci.bus_id) {
+                Ok(pci_dsn) => pci_dsn.unwrap_or_default(),
+                Err(e) => {
+                    errors.push(format!("pci_dsn: {e:#}"));
+                    if sampler.warned.insert((index, "pci_dsn")) {
+                        warn!("failed to read GPU {index} pci_dsn: {e:#}");
+                    }
+                    String::new()
+                }
+            };
+            (pci.bus_id, pci_dsn)
+        }
         Err(e) => {
             push_error(sampler, index, "pci_bus_id", e, &mut errors);
-            String::new()
+            (String::new(), String::new())
         }
     };
 
@@ -205,6 +219,7 @@ fn collect_device_fields(sampler: &mut Sampler, index: u32, device: &Device<'_>)
         temperature_c,
         power_usage_mw,
         errors,
+        pci_dsn,
     }
 }
 
@@ -266,6 +281,7 @@ mod tests {
                 temperature_c: Some(40),
                 power_usage_mw: None,
                 errors: vec!["power: not supported".into()],
+                pci_dsn: "01-23-45-67-89-ab-cd-ef".into(),
             }],
             error: String::new(),
             cc_ready: Some(true),
