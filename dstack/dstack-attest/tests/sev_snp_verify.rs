@@ -22,6 +22,13 @@ const SEV_ASK_PEM: &[u8] = include_bytes!("sev_snp_ask.pem");
 /// Per-chip VCEK (CN=SEV-VCEK) for the report's chip_id + reported TCB.
 const SEV_VCEK_PEM: &[u8] = include_bytes!("sev_snp_vcek.pem");
 
+/// Real SEV-SNP version 5 attestation captured on an AMD EPYC Turin (fw 1.58) host.
+const SEV_TURIN_V5_ATTESTATION_BIN: &[u8] = include_bytes!("sev_snp_turin_v5_attestation.bin");
+/// AMD SEV intermediate (ASK / CN=SEV-Turin) for the Turin chip that signed the v5 report.
+const SEV_TURIN_V5_ASK_PEM: &[u8] = include_bytes!("sev_snp_turin_v5_ask.pem");
+/// Per-chip VCEK (CN=SEV-VCEK) for the Turin v5 report's chip_id + reported TCB.
+const SEV_TURIN_V5_VCEK_PEM: &[u8] = include_bytes!("sev_snp_turin_v5_vcek.pem");
+
 /// report_data marker passed to `dstack-util quote-report` when capturing the fixture.
 const REPORT_DATA_MARKER: &[u8] = b"attest-test-fixture-2026";
 
@@ -487,4 +494,102 @@ fn configured_tcb_requirements_judge_the_real_report() {
     );
     // Milan-X's minimum says nothing about Milan.
     assert_eq!(verify(&requirement("00a00f12", reported.microcode)), "");
+}
+
+#[test]
+fn verify_sev_snp_turin_v5_attestation_bin() {
+    let versioned = VersionedAttestation::from_scale(SEV_TURIN_V5_ATTESTATION_BIN)
+        .expect("decode Turin v5 VersionedAttestation");
+    let VersionedAttestation::V0 { attestation } = versioned else {
+        panic!("expected V0 attestation");
+    };
+
+    assert_eq!(
+        attestation.report_data,
+        expected_report_data(),
+        "outer attestation report_data marker"
+    );
+
+    let AttestationQuote::DstackAmdSevSnp(quote) = &attestation.quote else {
+        panic!("expected an AMD SEV-SNP quote");
+    };
+    assert_eq!(quote.report.len(), 1184, "raw SNP report length");
+    // Firmware 1.58+ produces version 5 reports with non-zero launch/current
+    // mitigation vectors at 0x1f8..0x208, which sev 6.0.0 rejected as reserved.
+    assert_eq!(
+        u32::from_le_bytes(quote.report[0..4].try_into().unwrap()),
+        5,
+        "Turin fixture must be a version 5 SNP report"
+    );
+    assert_ne!(
+        u64::from_le_bytes(quote.report[0x1f8..0x200].try_into().unwrap()),
+        0,
+        "Turin v5 fixture must exercise non-zero launch_mit_vector"
+    );
+    assert_ne!(
+        u64::from_le_bytes(quote.report[0x200..0x208].try_into().unwrap()),
+        0,
+        "Turin v5 fixture must exercise non-zero current_mit_vector"
+    );
+
+    // Offline hardware verification: builtin Turin ARK -> ASK -> VCEK -> v5 report signature.
+    let verified = verify_amd_snp_attestation(&AmdSnpAttestationInput {
+        report: &quote.report,
+        ask_pem: SEV_TURIN_V5_ASK_PEM,
+        vcek_pem: SEV_TURIN_V5_VCEK_PEM,
+    })
+    .expect("verify Turin v5 SEV-SNP attestation offline");
+
+    assert_eq!(
+        verified.report_data,
+        expected_report_data(),
+        "signed report_data marker"
+    );
+    assert_ne!(verified.measurement, [0u8; 48], "measurement must be set");
+    assert_ne!(verified.host_data, [0u8; 32], "host_data must be set");
+
+    // Unverified parsing (used by guest boot + app-info decode) must also accept v5 reports.
+    let app_info = attestation
+        .decode_app_info(false)
+        .expect("decode app_info from Turin v5 attestation");
+    assert_eq!(
+        hex::encode(&app_info.app_id),
+        "d75966d3902db1bf9d7718f092dd35bbf8622297",
+        "decoded app_id from Turin v5 attestation"
+    );
+
+    // End-to-end offline OS image binding against the native split-measurement config.
+    let binding = verify_sev_launch(
+        &verified.measurement,
+        &verified.host_data,
+        &attestation.config,
+    )
+    .expect("recompute SEV launch + verify os_image_hash for Turin v5");
+    let config_value: serde_json::Value =
+        serde_json::from_str(&attestation.config).expect("config json");
+    assert_eq!(
+        hex::encode(&binding.os_image_hash),
+        config_value["os_image_hash"]
+            .as_str()
+            .expect("os_image_hash"),
+        "verified os_image_hash"
+    );
+    assert_eq!(
+        binding.mr_config.app_id.as_deref(),
+        Some(app_info.app_id.as_slice()),
+        "mr_config app_id bound by HOST_DATA"
+    );
+
+    // Flipping a byte in the v5 mitigation vector invalidates the VCEK signature.
+    let mut tampered = quote.report.clone();
+    tampered[0x1f8] ^= 0x01;
+    assert!(
+        verify_amd_snp_attestation(&AmdSnpAttestationInput {
+            report: &tampered,
+            ask_pem: SEV_TURIN_V5_ASK_PEM,
+            vcek_pem: SEV_TURIN_V5_VCEK_PEM,
+        })
+        .is_err(),
+        "tampering launch_mit_vector in a v5 report must fail signature verification"
+    );
 }
