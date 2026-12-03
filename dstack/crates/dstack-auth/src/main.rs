@@ -1446,4 +1446,60 @@ mod tests {
         .unwrap();
         assert!(check_app(&info2, &al).is_allowed);
     }
+
+    /// An allowlist initialized by `dstackup`, populated with the attested KMS
+    /// identity + epoch-0 roots, and extended by `dstack deploy` authorizes app
+    /// key release through `/authorizeApp`.
+    #[test]
+    fn dstackup_registered_allowlist_authorizes_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth-allowlist.json");
+        let os_image = "aa".repeat(32);
+        let kms_id = "11".repeat(20);
+        let app_id = "22".repeat(20);
+        let compose_hash = "33".repeat(32);
+        let ca_pubkey = [0x30u8; 48];
+        let k256_pubkey = [0x02u8; 33];
+
+        dstack_cli_core::config::ensure_allowlist(
+            &path,
+            &dstack_cli_core::config::HostConfig {
+                os_image_hash: os_image.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        dstack_cli_core::config::register_app_in_allowlist(&path, &app_id, &compose_hash).unwrap();
+
+        let req = AuthorizationRequest {
+            operation: Operation::AppGetKey,
+            boot_info: boot(&app_id, &compose_hash, &os_image),
+            requested_root_epoch: Some(0),
+            requested_app_epoch: Some(0),
+        };
+        // Before post-bootstrap root-epoch registration, /authorizeApp denies.
+        let before = authorize(&req, false, &load(&path)).unwrap();
+        assert!(!before.authorized);
+        assert_eq!(before.rejection_reason, "root epoch not registered");
+
+        // After post-bootstrap root-epoch registration, /authorizeApp authorizes.
+        dstack_cli_core::config::register_kms_root_epoch_in_allowlist(
+            &path,
+            &kms_id,
+            &ca_pubkey,
+            &k256_pubkey,
+        )
+        .unwrap();
+        let after = authorize(&req, false, &load(&path)).unwrap();
+        assert!(after.authorized, "rejected: {}", after.rejection_reason);
+        assert_eq!(after.current_root_epoch, 0);
+        assert_eq!(after.latest_root_epoch, 0);
+        let expected_hash = format!(
+            "0x{}",
+            hex::encode(
+                dstack_types::root_epoch::chain_hashes([(&ca_pubkey[..], &k256_pubkey[..])])[0]
+            )
+        );
+        assert_eq!(after.current_root_epoch_hash, expected_hash);
+    }
 }

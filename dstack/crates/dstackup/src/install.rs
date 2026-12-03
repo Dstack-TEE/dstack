@@ -6,6 +6,7 @@
 
 use crate::cid::pick_cid_start;
 use crate::cli::{InstallOpts, DEFAULT_AUTH_BIN, DEFAULT_SUPERVISOR_BIN, DEFAULT_VMM_BIN};
+use crate::kms_bootstrap::{wait_and_verify_kms_bootstrap, ExpectedKms};
 use crate::state::{read_state, write, write_state, State};
 use crate::systemd::{auth_unit_file, install_unit, tool, unit_active, unit_name, vmm_unit_file};
 use anyhow::{bail, Context, Result};
@@ -17,6 +18,7 @@ use dstack_cli_core::{host, ports, rpc};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as PCommand;
 use std::time::Duration;
@@ -177,7 +179,7 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
         host_api_port: o.host_api_port,
         key_provider_addr: kp_addr,
         key_provider_port: kp_port as u32,
-        kms_url,
+        kms_url: kms_url.clone(),
         kms_urls: kms_urls.clone(),
         platform,
         auth_enabled: true,
@@ -191,6 +193,7 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
     // measurement.snp.cbor committed by sha256sum.txt), so an app cannot boot
     // under a different, unmeasured image and still receive keys.
     // bootAuth/kms ignores osImages, so the KMS bootstrap itself is unaffected.
+    let os_image_hash_pin = os_image_hash.clone();
     let host_cfg = HostConfig {
         auth_webhook_url: format!("http://10.0.2.2:{}", o.auth_port),
         os_image_hash: os_image_hash.unwrap_or_default(),
@@ -199,14 +202,13 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
         ..Default::default()
     };
     let kms = config::kms_toml(&host_cfg);
-    let allowlist = config::auth_allowlist_json(&host_cfg);
 
     let vmm_path = layout.config_dir.join("vmm.toml");
     let kms_path = layout.config_dir.join("kms.toml");
     let allow_path = layout.config_dir.join("auth-allowlist.json");
     write(&vmm_path, &vmm)?;
     write(&kms_path, &kms)?;
-    write(&allow_path, &allowlist)?;
+    config::ensure_allowlist(&allow_path, &host_cfg)?;
     println!(
         "  [ok] wrote {}, {}, {}",
         vmm_path.display(),
@@ -275,7 +277,7 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
     st.kp_own_project = kp_own_project;
     write_state(&layout.state_dir, &st)?;
 
-    // 12. deploy + bootstrap the KMS-in-CVM (idempotent).
+    // 12. deploy + bootstrap the KMS-in-CVM and register epoch 0 (idempotent).
     if o.no_kms {
         println!("  (--no-kms: skipping KMS deploy)");
     } else {
@@ -286,6 +288,48 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
         };
         if let Some(id) = existing {
             println!("  [ok] KMS CVM already deployed (vm {id})");
+            if config::allowlist_has_registered_kms(&allow_path)? {
+                println!(
+                    "  [ok] KMS root epoch already registered in {}",
+                    allow_path.display()
+                );
+            } else {
+                let existing_app_id = vmm
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|s| s.vms.into_iter().find(|vm| vm.id == id))
+                    .map(|vm| vm.app_id)
+                    .filter(|app_id| !app_id.trim().is_empty());
+                let expected = ExpectedKms {
+                    platform,
+                    app_id: existing_app_id.as_deref(),
+                    compose_hash: None,
+                    os_image_hash: None,
+                };
+                print!("  [..] verifying KMS bootstrap attestation and registering root epoch 0 ");
+                let _ = std::io::stdout().flush();
+                let verified = wait_and_verify_kms_bootstrap(
+                    &vmm,
+                    &id,
+                    &kms_url,
+                    &expected,
+                    Duration::from_secs(180),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "verifying KMS bootstrap attestation (check `dstack logs {id}` / VMM log)"
+                    )
+                })?;
+                config::register_kms_root_epoch_in_allowlist(
+                    &allow_path,
+                    &verified.kms_app_id,
+                    &verified.ca_pubkey,
+                    &verified.k256_pubkey,
+                )?;
+                println!("=> registered (kms 0x{})", verified.kms_app_id);
+            }
         } else {
             let img = o
                 .image
@@ -310,24 +354,63 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
                 }],
                 ..Default::default()
             };
+            let expected_compose_hash = vmm
+                .get_compose_hash(&cfg)
+                .await
+                .context("computing KMS compose hash")?;
+            let norm_compose = config::norm_hex(&expected_compose_hash);
+            let expected_app_id = norm_compose
+                .get(..40)
+                .context("KMS compose hash shorter than 20 bytes")?;
             println!("  [..] deploying KMS CVM (os {img}, kms {})", o.kms_image);
             let vm_id = vmm
                 .create_vm(cfg)
                 .await
                 .context("createVm for the kms cvm failed")?;
+            st.kms_vm_id = Some(vm_id.clone());
+            st.kms_url = format!("https://10.0.2.2:{kms_port}");
+            write_state(&layout.state_dir, &st)?;
             print!("  [..] waiting for KMS CVM boot (vm {vm_id}) ");
+            let _ = std::io::stdout().flush();
             match wait_kms_vm_booted(&vmm, &vm_id, Duration::from_secs(240)).await {
                 KmsVmBootState::Ready => println!("=> booted"),
                 KmsVmBootState::Failed(reason) => {
-                    println!("=> failed ({reason}; check `dstack logs {vm_id}` / VMM log)")
+                    println!("=> failed ({reason}; check `dstack logs {vm_id}` / VMM log)");
+                    bail!("KMS CVM failed to boot: {reason}");
                 }
                 KmsVmBootState::Pending => {
-                    println!("=> not ready in time (check `dstack logs {vm_id}` / VMM log)")
+                    println!("=> not ready in time (check `dstack logs {vm_id}` / VMM log)");
+                    bail!("KMS CVM did not finish booting within timeout");
                 }
             }
-            st.kms_vm_id = Some(vm_id);
-            st.kms_url = format!("https://10.0.2.2:{kms_port}");
-            write_state(&layout.state_dir, &st)?;
+            let expected = ExpectedKms {
+                platform,
+                app_id: Some(expected_app_id),
+                compose_hash: Some(&expected_compose_hash),
+                os_image_hash: os_image_hash_pin.as_deref(),
+            };
+            print!("  [..] verifying KMS bootstrap attestation and registering root epoch 0 ");
+            let _ = std::io::stdout().flush();
+            let verified = wait_and_verify_kms_bootstrap(
+                &vmm,
+                &vm_id,
+                &kms_url,
+                &expected,
+                Duration::from_secs(180),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "verifying KMS bootstrap attestation (check `dstack logs {vm_id}` / VMM log)"
+                )
+            })?;
+            config::register_kms_root_epoch_in_allowlist(
+                &allow_path,
+                &verified.kms_app_id,
+                &verified.ca_pubkey,
+                &verified.k256_pubkey,
+            )?;
+            println!("=> registered (kms 0x{})", verified.kms_app_id);
         }
     }
 
@@ -1139,6 +1222,9 @@ fn validate_install_opts(o: &InstallOpts) -> Result<()> {
     if o.key_provider_port == 0 {
         bail!("--key-provider-port must be between 1 and 65535");
     }
+    if !o.no_kms {
+        config::validate_kms_image(&o.kms_image)?;
+    }
     if !o.no_kms && host::other_vmm_host_api_ports().contains(&o.host_api_port) {
         bail!(
             "host-api vsock port {} is already reserved by another dstack-vmm; pass --host-api-port <free-port>",
@@ -1374,5 +1460,35 @@ mod tests {
             kms_vm_boot_state("running", "done", "failed to start containers", Some("abc")),
             KmsVmBootState::Failed("boot error: failed to start containers".to_string())
         );
+    }
+
+    #[test]
+    fn validate_install_opts_rejects_pre_0_6_kms_image() {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "dstackup",
+            "install",
+            "--kms-image",
+            "ghcr.io/dstack-tee/dstack-kms:0.5.11",
+        ])
+        .unwrap();
+        let crate::cli::Command::Install(opts) = cli.command else {
+            unreachable!();
+        };
+        let err = validate_install_opts(&opts).unwrap_err().to_string();
+        assert!(err.contains("0.6+"), "unexpected error: {err}");
+
+        let cli_no_kms = crate::cli::Cli::try_parse_from([
+            "dstackup",
+            "install",
+            "--no-kms",
+            "--kms-image",
+            "ghcr.io/dstack-tee/dstack-kms:0.5.11",
+        ])
+        .unwrap();
+        let crate::cli::Command::Install(opts_no_kms) = cli_no_kms.command else {
+            unreachable!();
+        };
+        validate_install_opts(&opts_no_kms).unwrap();
     }
 }

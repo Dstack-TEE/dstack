@@ -13,7 +13,7 @@
 //!   set by `dstackup install`).
 
 use crate::host::Platform;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::Path;
 
@@ -78,6 +78,213 @@ pub fn register_app_in_allowlist(path: &Path, app_id: &str, compose_hash: &str) 
     crate::fsutil::write_atomic(path, &serde_json::to_string_pretty(&v)?)
         .with_context(|| format!("writing allowlist {}", path.display()))?;
     Ok(())
+}
+
+/// Ensure the auth allowlist exists on disk without clobbering previously
+/// registered apps, KMS identity, or root epochs on re-install.
+///
+/// If `path` does not exist yet, writes the initial allowlist rendered from
+/// `cfg`. If it already exists, preserves existing fields and appends
+/// `cfg.os_image_hash` to `osImages` when non-empty and not already present.
+pub fn ensure_allowlist(path: &Path, cfg: &HostConfig) -> Result<()> {
+    let _lock = crate::fsutil::lock_exclusive(path)?;
+    match std::fs::read_to_string(path) {
+        Ok(body) => {
+            let mut v: serde_json::Value = serde_json::from_str(&body)
+                .with_context(|| format!("parsing allowlist {}", path.display()))?;
+            let obj = v
+                .as_object_mut()
+                .with_context(|| format!("allowlist {} must be a JSON object", path.display()))?;
+            if !cfg.os_image_hash.is_empty() {
+                let images = obj
+                    .entry("osImages")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .context("allowlist `osImages` must be an array")?;
+                let target = norm_hex(&cfg.os_image_hash);
+                let present = images
+                    .iter()
+                    .any(|entry| entry.as_str().is_some_and(|s| norm_hex(s) == target));
+                if !present {
+                    images.push(serde_json::Value::String(cfg.os_image_hash.clone()));
+                }
+            }
+            crate::fsutil::write_atomic(path, &serde_json::to_string_pretty(&v)?)
+                .with_context(|| format!("writing allowlist {}", path.display()))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::fsutil::write_atomic(path, &auth_allowlist_json(cfg))
+                .with_context(|| format!("writing allowlist {}", path.display()))?;
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("reading allowlist {}", path.display())),
+    }
+}
+
+/// Returns whether the allowlist already records both `kmsContractAddr` and at
+/// least one registered root epoch.
+pub fn allowlist_has_registered_kms(path: &Path) -> Result<bool> {
+    let body = match std::fs::read_to_string(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading allowlist {}", path.display())),
+    };
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .with_context(|| format!("parsing allowlist {}", path.display()))?;
+    let has_addr = v
+        .get("kmsContractAddr")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| !norm_hex(s).is_empty());
+    let has_epoch = v
+        .get("rootEpochs")
+        .and_then(|a| a.as_array())
+        .is_some_and(|a| !a.is_empty());
+    Ok(has_addr && has_epoch)
+}
+
+/// Register the attested KMS app ID (`kmsContractAddr`) and bootstrap root
+/// epoch 0 (`rootEpochs[0]`) in `auth-allowlist.json`.
+///
+/// Read-modify-write under an exclusive lock; idempotent when the allowlist
+/// already records the exact same KMS app ID and epoch-0 keys (preserving any
+/// later rotated epochs and `currentRootEpoch`), and refuses to overwrite a
+/// conflicting identity or root key.
+pub fn register_kms_root_epoch_in_allowlist(
+    path: &Path,
+    kms_app_id: &str,
+    ca_pubkey: &[u8],
+    k256_pubkey: &[u8],
+) -> Result<()> {
+    let norm_app_id = norm_hex(kms_app_id);
+    if norm_app_id.len() != 40 || hex::decode(&norm_app_id).is_err() {
+        bail!("invalid KMS app ID '{kms_app_id}': expected 20 hex-encoded bytes");
+    }
+    if ca_pubkey.is_empty() {
+        bail!("KMS root CA public key must not be empty");
+    }
+    if k256_pubkey.is_empty() {
+        bail!("KMS root k256 public key must not be empty");
+    }
+
+    let _lock = crate::fsutil::lock_exclusive(path)?;
+    let body = std::fs::read_to_string(path)
+        .with_context(|| format!("reading allowlist {}", path.display()))?;
+    let mut v: serde_json::Value = serde_json::from_str(&body)
+        .with_context(|| format!("parsing allowlist {}", path.display()))?;
+    let obj = v
+        .as_object_mut()
+        .with_context(|| format!("allowlist {} must be a JSON object", path.display()))?;
+
+    let formatted_addr = format!("0x{norm_app_id}");
+    match obj.get("kmsContractAddr") {
+        Some(serde_json::Value::String(existing)) if !norm_hex(existing).is_empty() => {
+            if norm_hex(existing) != norm_app_id {
+                bail!(
+                    "allowlist {} already sets kmsContractAddr to {existing}, \
+                     which does not match the attested KMS app ID {formatted_addr}",
+                    path.display()
+                );
+            }
+        }
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => {
+            obj.insert(
+                "kmsContractAddr".to_string(),
+                serde_json::Value::String(formatted_addr),
+            );
+        }
+        Some(_) => bail!("allowlist `kmsContractAddr` must be a string"),
+    }
+
+    let ca_hex = hex::encode(ca_pubkey);
+    let k256_hex = hex::encode(k256_pubkey);
+    match obj.get("rootEpochs") {
+        Some(serde_json::Value::Array(epochs)) if !epochs.is_empty() => {
+            let epoch0 = epochs[0]
+                .as_object()
+                .context("allowlist `rootEpochs[0]` must be a JSON object")?;
+            let existing_ca = epoch0
+                .get("caPubkey")
+                .and_then(|s| s.as_str())
+                .map(norm_hex)
+                .unwrap_or_default();
+            let existing_k256 = epoch0
+                .get("k256Pubkey")
+                .and_then(|s| s.as_str())
+                .map(norm_hex)
+                .unwrap_or_default();
+            if existing_ca != ca_hex || existing_k256 != k256_hex {
+                bail!(
+                    "allowlist {} already registers a different rootEpochs[0]; \
+                     refusing to overwrite existing root keys",
+                    path.display()
+                );
+            }
+        }
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Array(_)) => {
+            obj.insert(
+                "rootEpochs".to_string(),
+                json!([{
+                    "caPubkey": format!("0x{ca_hex}"),
+                    "k256Pubkey": format!("0x{k256_hex}"),
+                }]),
+            );
+            obj.entry("currentRootEpoch").or_insert_with(|| json!(0));
+        }
+        Some(_) => bail!("allowlist `rootEpochs` must be an array"),
+    }
+
+    crate::fsutil::write_atomic(path, &serde_json::to_string_pretty(&v)?)
+        .with_context(|| format!("writing allowlist {}", path.display()))?;
+    Ok(())
+}
+
+/// Reject empty or explicitly pre-0.6 KMS container image tags.
+///
+/// `dstackup` renders the 0.6+ `[listeners.*]` `kms.toml` layout and registers
+/// root epoch 0 after bootstrap, neither of which pre-0.6 KMS releases support.
+/// Unversioned tags (such as `latest` or custom local tags) and digest-only
+/// references are allowed.
+pub fn validate_kms_image(image: &str) -> Result<()> {
+    let image = image.trim();
+    if image.is_empty() {
+        bail!("--kms-image must not be empty");
+    }
+    let without_digest = image.split('@').next().unwrap_or(image);
+    let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    if let Some((_, tag)) = last_segment.split_once(':') {
+        if let Some((major, minor)) = parse_semver_major_minor(tag) {
+            if (major, minor) < (0, 6) {
+                bail!(
+                    "--kms-image '{image}' targets KMS {major}.{minor}, which is older than 0.6; \
+                     dstackup requires KMS 0.6+ for the [listeners.*] config layout and \
+                     root-epoch authorization"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_semver_major_minor(tag: &str) -> Option<(u64, u64)> {
+    let s = tag
+        .strip_prefix('v')
+        .or_else(|| tag.strip_prefix('V'))
+        .unwrap_or(tag);
+    let (major_str, rest) = s.split_once('.')?;
+    if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let minor_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if minor_len == 0 {
+        return None;
+    }
+    let minor_str = &rest[..minor_len];
+    let trailing = &rest[minor_len..];
+    if !trailing.is_empty() && !matches!(trailing.as_bytes()[0], b'.' | b'-' | b'+' | b'_') {
+        return None;
+    }
+    Some((major_str.parse().ok()?, minor_str.parse().ok()?))
 }
 
 /// public OS-image download URL template used by the KMS image-hash verifier.
@@ -602,5 +809,125 @@ mod tests {
         assert_eq!(v["osImages"][0], "0xabc");
         assert_eq!(v["kms"]["mrAggregated"].as_array().unwrap().len(), 0);
         assert!(v["apps"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_kms_image_requires_0_6_or_newer() {
+        for ok in [
+            DEFAULT_KMS_IMAGE,
+            "ghcr.io/dstack-tee/dstack-kms:0.6.0",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.7-snp",
+            "ghcr.io/dstack-tee/dstack-kms:v0.6.7@sha256:abcdef",
+            "ghcr.io/dstack-tee/dstack-kms:1.0.0",
+            "ghcr.io/dstack-tee/dstack-kms:latest",
+            "localhost:5000/dstack-kms:dev",
+            "localhost:5000/dstack-kms",
+            "ghcr.io/dstack-tee/dstack-kms@sha256:693b7c80bad6f759a17f3cc62503eb1ef768852527d448dcfbbb9edb3e8f99f3",
+        ] {
+            validate_kms_image(ok).unwrap_or_else(|e| panic!("expected {ok} to be valid: {e}"));
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "ghcr.io/dstack-tee/dstack-kms:0.5.11",
+            "ghcr.io/dstack-tee/dstack-kms:0.5.11@sha256:abcdef",
+            "ghcr.io/dstack-tee/dstack-kms:v0.5.8",
+            "ghcr.io/dstack-tee/dstack-kms:0.5",
+            "ghcr.io/dstack-tee/dstack-kms:0.5.0-rc1",
+            "ghcr.io/dstack-tee/dstack-kms:0.4.2",
+            "localhost:5000/dstack-kms:0.5.11",
+        ] {
+            assert!(
+                validate_kms_image(bad).is_err(),
+                "expected {bad} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn register_kms_root_epoch_writes_is_idempotent_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth-allowlist.json");
+        let cfg = HostConfig {
+            os_image_hash: "0xaa".into(),
+            ..Default::default()
+        };
+        ensure_allowlist(&path, &cfg).unwrap();
+        assert!(!allowlist_has_registered_kms(&path).unwrap());
+
+        let kms_id = "11".repeat(20);
+        let ca = [0x30u8; 48];
+        let k256 = [0x02u8; 33];
+        register_kms_root_epoch_in_allowlist(&path, &kms_id, &ca, &k256).unwrap();
+        assert!(allowlist_has_registered_kms(&path).unwrap());
+
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["kmsContractAddr"], format!("0x{kms_id}"));
+        assert_eq!(v["currentRootEpoch"], 0);
+        assert_eq!(v["rootEpochs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            v["rootEpochs"][0]["caPubkey"],
+            format!("0x{}", hex::encode(ca))
+        );
+        assert_eq!(
+            v["rootEpochs"][0]["k256Pubkey"],
+            format!("0x{}", hex::encode(k256))
+        );
+
+        // Idempotent re-registration succeeds and preserves rotated epochs.
+        let mut rotated = v.clone();
+        rotated["rootEpochs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"caPubkey": "0xbb", "k256Pubkey": "0xcc"}));
+        rotated["currentRootEpoch"] = json!(1);
+        std::fs::write(&path, serde_json::to_string_pretty(&rotated).unwrap()).unwrap();
+        register_kms_root_epoch_in_allowlist(&path, &format!("0x{kms_id}"), &ca, &k256).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["rootEpochs"].as_array().unwrap().len(), 2);
+        assert_eq!(after["currentRootEpoch"], 1);
+
+        // Conflicting KMS app ID or epoch-0 keys are rejected.
+        assert!(register_kms_root_epoch_in_allowlist(&path, &"22".repeat(20), &ca, &k256).is_err());
+        assert!(
+            register_kms_root_epoch_in_allowlist(&path, &kms_id, &[0x31u8; 48], &k256).is_err()
+        );
+        assert!(register_kms_root_epoch_in_allowlist(&path, &kms_id, &ca, &[0x03u8; 33]).is_err());
+    }
+
+    #[test]
+    fn ensure_allowlist_preserves_registered_state_and_merges_os_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth-allowlist.json");
+        ensure_allowlist(
+            &path,
+            &HostConfig {
+                os_image_hash: "0xaa".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        register_kms_root_epoch_in_allowlist(&path, &"11".repeat(20), &[0x30; 48], &[0x02; 33])
+            .unwrap();
+        register_app_in_allowlist(&path, &"33".repeat(20), &"44".repeat(32)).unwrap();
+
+        // Re-running with a new OS image appends it without wiping apps or KMS roots.
+        ensure_allowlist(
+            &path,
+            &HostConfig {
+                os_image_hash: "0xbb".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["osImages"], json!(["0xaa", "0xbb"]));
+        assert_eq!(v["kmsContractAddr"], format!("0x{}", "11".repeat(20)));
+        assert_eq!(v["rootEpochs"].as_array().unwrap().len(), 1);
+        assert!(v["apps"].get("33".repeat(20)).is_some());
     }
 }
