@@ -327,7 +327,7 @@ fn tdx_root_der(root: Vec<u8>) -> Result<Vec<u8>> {
 pub use tpm_types::TpmQuote;
 
 use crate::amd_sev_snp::{AmdKdsClient, VerifiedAmdSnpReport};
-use crate::v1::{strip_tdx_event_log_for_config, strip_tdx_runtime_event_log};
+use crate::v1::{strip_gcp_tdx_event_log, strip_tdx_event_log_for_config};
 pub use crate::v1::{Attestation as AttestationV1, PlatformEvidence, StackEvidence};
 
 pub const SNP_REPORT_DATA_RANGE: std::ops::Range<usize> = 0x50..0x90;
@@ -915,9 +915,8 @@ impl VersionedAttestation {
                         );
                     }
                     AttestationQuote::DstackGcpTdx(quote) => {
-                        quote.tdx_quote.event_log = strip_tdx_runtime_event_log(std::mem::take(
-                            &mut quote.tdx_quote.event_log,
-                        ));
+                        quote.tdx_quote.event_log =
+                            strip_gcp_tdx_event_log(std::mem::take(&mut quote.tdx_quote.event_log));
                     }
                     AttestationQuote::DstackAmdSevSnp(_)
                     | AttestationQuote::DstackNitroEnclave(_)

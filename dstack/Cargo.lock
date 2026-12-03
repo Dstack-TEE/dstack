@@ -2310,6 +2310,7 @@ dependencies = [
  "dstack-types",
  "flate2",
  "fs-err",
+ "gcp-acpi",
  "hex",
  "hex-literal",
  "log",
@@ -3231,6 +3232,15 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gcp-acpi"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

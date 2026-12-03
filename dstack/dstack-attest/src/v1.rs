@@ -16,14 +16,6 @@ pub(crate) fn is_tdx_acpi_data_event(event: &TdxEvent) -> bool {
     tdx::is_tdx_acpi_data_event(event)
 }
 
-pub(crate) fn strip_tdx_runtime_event_log(event_log: Vec<TdxEvent>) -> Vec<TdxEvent> {
-    event_log
-        .into_iter()
-        .filter(|event| event.imr == 3)
-        .map(|event| event.stripped())
-        .collect()
-}
-
 fn strip_tdx_lite_acpi_data_event(event: TdxEvent) -> TdxEvent {
     let mut event = event.stripped();
     event.event_payload = TDX_ACPI_DATA_EVENT_PAYLOAD.to_vec();
@@ -45,10 +37,29 @@ pub(crate) fn strip_tdx_lite_event_log(event_log: Vec<TdxEvent>) -> Vec<TdxEvent
         .collect()
 }
 
+/// Keep every RTMR0 event of a GCP TDX boot (digests only, plus the ACPI DATA
+/// labels) in addition to the RTMR3 runtime events. Unlike QEMU, GCE's RTMR0
+/// measures UEFI variables a verifier cannot predict, so it has to replay the
+/// log. See `dstack_mr::gcp::verify_gcp_tdx_boot`.
+pub(crate) fn strip_gcp_tdx_event_log(event_log: Vec<TdxEvent>) -> Vec<TdxEvent> {
+    event_log
+        .into_iter()
+        .filter_map(|event| {
+            if is_tdx_acpi_data_event(&event) {
+                Some(strip_tdx_lite_acpi_data_event(event))
+            } else if event.imr == 0 || event.imr == 3 {
+                Some(event.stripped())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Always keep the RTMR0 ACPI DATA digest events (in addition to RTMR3
 /// runtime events), regardless of the boot's `tdx_attestation_variant`. This
-/// makes `strip_tdx_lite_event_log`'s output a strict superset of
-/// `strip_tdx_runtime_event_log`'s, so a verifier can independently choose
+/// makes `strip_tdx_lite_event_log`'s output a strict superset of the
+/// runtime-only log, so a verifier can independently choose
 /// lite or legacy verification for any TDX boot instead of being limited to
 /// whatever the VMM resolved at launch. See
 /// `dstack_types::TdxAttestationVariant` for the full rationale.
@@ -177,7 +188,7 @@ impl PlatformEvidence {
                 tpm_quote,
             } => Self::GcpTdx {
                 quote,
-                event_log: strip_tdx_runtime_event_log(event_log),
+                event_log: strip_gcp_tdx_event_log(event_log),
                 tpm_quote,
             },
             // No TDX event log to strip. Listed rather than caught by a
@@ -613,6 +624,24 @@ mod tests {
         assert_eq!(stripped[3].imr, 3);
         assert_eq!(stripped[3].event, "app-id");
         assert_eq!(stripped[3].event_payload, vec![0x42]);
+    }
+
+    #[test]
+    fn gcp_stripping_keeps_rtmr0_digests_and_runtime_payloads() {
+        let mut event_log = (0..20).map(boot_event).collect::<Vec<_>>();
+        event_log[3] = acpi_data_event(3);
+        event_log.push(runtime_event());
+
+        let stripped = strip_gcp_tdx_event_log(event_log.clone());
+
+        let rtmr0 = event_log.iter().filter(|e| e.imr == 0).count();
+        assert_eq!(stripped.len(), rtmr0 + 1);
+        assert!(stripped
+            .iter()
+            .filter(|e| e.imr == 0 && !is_tdx_acpi_data_event(e))
+            .all(|e| e.event_payload.is_empty()));
+        assert_eq!(stripped[3].event_payload, TDX_ACPI_DATA_EVENT_PAYLOAD);
+        assert_eq!(stripped.last().unwrap().event_payload, vec![0x42]);
     }
 
     #[test]
