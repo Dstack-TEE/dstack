@@ -1165,11 +1165,11 @@ class VmmCLI:
 
         envs = parse_env_file(args.env_file)
 
-        # Validate: --env-file requires --kms-url and kms_enabled in compose
+        # Validate: --env-file requires --kms-url or --kms-encrypt-url, and kms_enabled in compose
         if envs:
-            if not args.kms_url:
+            if not args.kms_url and not args.kms_encrypt_url:
                 raise Exception(
-                    "--env-file requires --kms-url to encrypt environment variables"
+                    "--env-file requires --kms-url or --kms-encrypt-url to encrypt environment variables"
                 )
             try:
                 compose_json = json.loads(compose_content)

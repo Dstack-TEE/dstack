@@ -156,10 +156,13 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
 
     // KMS host port + URL, resolved during preflight so conflicts are caught
     // before image download, builds, or systemd writes.
-    let kms_urls = if o.no_kms {
-        vec![]
+    let (kms_url, kms_urls) = if o.no_kms {
+        (String::new(), vec![])
     } else {
-        vec![format!("https://10.0.2.2:{kms_port}")]
+        (
+            format!("https://127.0.0.1:{kms_port}"),
+            vec![format!("https://10.0.2.2:{kms_port}")],
+        )
     };
 
     // 9. render configs.
@@ -174,6 +177,7 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
         host_api_port: o.host_api_port,
         key_provider_addr: kp_addr,
         key_provider_port: kp_port as u32,
+        kms_url,
         kms_urls: kms_urls.clone(),
         platform,
         auth_enabled: true,
