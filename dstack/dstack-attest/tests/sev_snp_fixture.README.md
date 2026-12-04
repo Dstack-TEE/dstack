@@ -10,11 +10,21 @@ Real AMD SEV-SNP attestation captured from a live dstack CVM, used by
 
 ## Files
 
+### Milan (report version 2)
+
 | File | Description |
 | --- | --- |
 | `sev_snp_attestation.bin` | `VersionedAttestation` (SCALE V0) — the full attestation as produced inside the CVM. Contains the 1184-byte SNP report + the `mr_config` document. |
 | `sev_snp_ask.pem` | AMD SEV intermediate cert (ASK, `CN=SEV-Milan`) for the chip that signed the report. |
 | `sev_snp_vcek.pem` | Per-chip VCEK (`CN=SEV-VCEK`) for the report's `chip_id` + reported TCB. |
+
+### Turin (firmware 1.58, report version 5)
+
+| File | Description |
+| --- | --- |
+| `sev_snp_turin_v5_attestation.bin` | `VersionedAttestation` (SCALE V0) captured from a clean `attest-test` CVM (`key_provider = "none"`) on an AMD EPYC Turin host running SEV-SNP firmware `1.58.10`. Contains a version 5 1184-byte SNP report with non-zero `launch_mit_vector`/`current_mit_vector` (`0x7fff`) + split `sev_snp_measurement` + `mr_config`. |
+| `sev_snp_turin_v5_ask.pem` | AMD SEV intermediate cert (ASK, `CN=SEV-Turin`) for the chip that signed the report. |
+| `sev_snp_turin_v5_vcek.pem` | Per-chip VCEK (`CN=SEV-VCEK`) for the report's 8-byte Turin `chip_id` + reported TCB (`fmcSPL=1, blSPL=3, teeSPL=3, snpSPL=8, ucodeSPL=118`). |
 
 The AMD root key (ARK) is **not** bundled — `sev-snp-qvl` uses its built-in ARK,
 so the test verifies the full chain ARK → ASK → VCEK → report signature with
