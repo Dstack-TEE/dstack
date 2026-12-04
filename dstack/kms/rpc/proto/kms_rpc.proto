@@ -204,7 +204,7 @@ message OnboardRequest {
 }
 
 message OnboardResponse {
-  // k256 public key (secp256k1) of the current epoch
+  // k256 public key (secp256k1) of the latest epoch held after onboarding
   bytes k256_pubkey = 1;
   // Set only by a rotation: the generated CA public key and the attestation
   // binding the new epoch's public keys.

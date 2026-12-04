@@ -226,7 +226,7 @@ During bootstrapping, the KMS node generates two root keys:
 1. CA root key: Used to issue x509 certificates for Apps, enabling HTTPS traffic
 2. K256 root key: Used to derive Ethereum-compatible keys for Apps
 
-After generating the root keys, their public portions can be obtained along with the corresponding TDX quote and registered in the DstackKms contract.
+After generating the root keys, their public portions and generation attestation (whose `report_data` binds both public keys) are registered in `DstackKms` via `registerRootEpoch`. Epoch assignment and active status come from the contract, not the attestation; see [the rotation protocol](../../docs/kms-emergency-key-rotation-protocol.md).
 
 #### KMS Self Replication
 When deploying a new KMS instance (`B`) using an existing instance (`A`), the process follows these steps:
@@ -279,7 +279,7 @@ The verification process follows these steps:
 1. Recover `pK2` from `Sm` and `M`
 2. Recover `pK1` from `S2` and `pK2` + `<purpose-id>`
 3. Recover `pK0` from `S1` and `pK1` + `<app-id>`
-4. Compare the recovered `pK0` with the registered `pK0` in the DstackKms contract
+4. Compare the recovered `pK0` with the expected epoch's registered `k256Pubkey` in the `DstackKms` contract (`rootEpoch(n)` / `currentRootEpoch()`).
 
 ## The RPC Interface
 
