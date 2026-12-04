@@ -2286,6 +2286,7 @@ dependencies = [
  "futures",
  "hex",
  "hex_fmt",
+ "hpke",
  "http-client",
  "k256",
  "load_config",

@@ -36,6 +36,10 @@ message SealedEnvPubKeyResponse {
   uint64 timestamp = 3;
   bytes signature = 4;
   uint32 app_epoch = 5;
+  // X-Wing public key for SealedEnv version 2, derived from the same receiver key.
+  bytes xwing_public_key = 6;
+  // Signature over xwing_public_key, in the format of `signature` with a v2 prefix.
+  bytes xwing_signature = 7;
 }
 
 message PublicKeyResponse {
@@ -69,7 +73,8 @@ message AppKeyResponse {
   bytes os_image_hash = 8;
   // Root key epoch all epoch-dependent fields above were derived from.
   uint32 root_epoch = 9;
-  // X25519 private key for the SealedEnv HPKE receiver, derived for this epoch.
+  // SealedEnv HPKE receiver private key, derived for this epoch: the X25519
+  // key of version 1 and the X-Wing seed of version 2.
   bytes sealed_env_key = 10;
   uint32 app_epoch = 11;
 }
