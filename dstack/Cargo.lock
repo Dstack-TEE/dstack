@@ -1977,6 +1977,7 @@ version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
+ "dstack-cli-core",
  "dstack-types",
  "hex",
  "rocket",
@@ -2016,10 +2017,12 @@ dependencies = [
  "anyhow",
  "dstack-types",
  "dstack-vmm-rpc",
+ "hex",
  "http-client",
  "rustix 0.38.44",
  "safe-write",
  "serde_json",
+ "tempfile",
  "toml",
 ]
 
@@ -2656,15 +2659,24 @@ version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
+ "dstack-attest",
  "dstack-cli-core",
+ "dstack-kms-rpc",
+ "dstack-mr",
+ "dstack-types",
  "hex",
+ "mock-attestation",
+ "ra-rpc",
+ "ra-tls",
  "rand 0.8.6",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3",
  "tempfile",
  "tokio",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]

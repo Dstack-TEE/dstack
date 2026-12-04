@@ -16,6 +16,7 @@ mod cli;
 mod destroy;
 mod image;
 mod install;
+mod kms_bootstrap;
 mod state;
 mod systemd;
 
