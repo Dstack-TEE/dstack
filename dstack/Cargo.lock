@@ -4587,6 +4587,7 @@ dependencies = [
  "blake2",
  "dcap-qvl",
  "dstack-types",
+ "key-provider-client",
  "rand_core 0.6.4",
  "salsa20",
  "serde",
