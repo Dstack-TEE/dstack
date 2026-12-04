@@ -38,6 +38,7 @@ mod tests {
                 temperature_c: Some(0),
                 power_usage_mw: None,
                 errors: vec!["temperature: timeout".into()],
+                pci_dsn: "01-23-45-67-89-ab-cd-ef".into(),
             }],
         };
         let bytes = original.encode_to_vec();

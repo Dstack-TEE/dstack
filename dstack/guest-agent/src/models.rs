@@ -98,6 +98,18 @@ mod filters {
         ))
     }
 
+    /// [`gpu_labels`] plus the PCIe DSN. Kept off every other series so adding
+    /// it did not change their label sets; join on this one.
+    pub fn gpu_info_labels(gpu: &guest_api::GpuDevice) -> Result<String, rinja::Error> {
+        Ok(format!(
+            "{{index=\"{}\", uuid=\"{}\", pci_bus_id=\"{}\", pci_dsn=\"{}\"}}",
+            gpu.index,
+            prometheus_label(&gpu.uuid)?,
+            prometheus_label(&gpu.pci_bus_id)?,
+            prometheus_label(&gpu.pci_dsn)?,
+        ))
+    }
+
     pub fn prometheus_label(s: &str) -> Result<String, rinja::Error> {
         Ok(s.replace('\\', "\\\\")
             .replace('\n', "\\n")
@@ -238,6 +250,26 @@ mod tests {
             ..Default::default()
         });
         assert!(failed.contains("dstack_gpu_nvml_up 0"));
+    }
+
+    /// The DSN rides on `dstack_gpu_info` only. The other series keep the
+    /// label set they had, so upgrading does not split their history.
+    #[test]
+    fn the_dsn_is_only_on_the_info_series() {
+        let body = render(GpuInfoResponse {
+            gpus: vec![GpuDevice {
+                pci_dsn: "01-23-45-67-89-ab-cd-ef".into(),
+                utilization_gpu: Some(5),
+                ..gpu(1)
+            }],
+            ..Default::default()
+        });
+        assert!(body.contains(
+            r#"dstack_gpu_info{index="1", uuid="GPU-1", pci_bus_id="00000000:01:00.0", pci_dsn="01-23-45-67-89-ab-cd-ef"} 1"#
+        ), "{body}");
+        assert!(body.contains(
+            r#"dstack_gpu_utilization_percent{index="1", uuid="GPU-1", pci_bus_id="00000000:01:00.0"} 5"#
+        ));
     }
 
     /// Label values are escaped, so a hostile UUID cannot inject a series.
