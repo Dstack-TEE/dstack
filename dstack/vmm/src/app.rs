@@ -1687,13 +1687,18 @@ impl App {
             .id
             .clone();
         let _launch = self.launch_lock(&id).await;
-        let (boot_env, supports_sealed_env) = {
+        let (boot_env, supports_sealed_env, sealed_env_versions) = {
             let mut state = self.lock();
             let vm = state.vms.get_mut(&id).context("VM not found")?;
             if vm.config.cid != cid {
                 bail!("VM CID changed");
             }
-            (vm.state.env_update.take(), vm.config.image.info.sealed_env)
+            let info = &vm.config.image.info;
+            (
+                vm.state.env_update.take(),
+                info.sealed_env,
+                info.sealed_env_versions(),
+            )
         };
         let stored = (|| {
             let Some(boot_env) = boot_env else {
@@ -1705,6 +1710,7 @@ impl App {
             if !supports_sealed_env {
                 bail!("the VM image does not support sealed_env");
             }
+            image::check_sealed_env_version(&sealed_env_versions, &env)?;
             if self.sha256_of_env(&id)? != boot_env {
                 bail!("the env changed since the VM booted; not replacing it");
             }
@@ -4253,6 +4259,7 @@ mod tests {
         Image {
             info: ImageInfo {
                 sealed_env: false,
+                sealed_env_versions: None,
                 app_epoch_pin: false,
                 cmdline: None,
                 kernel: "kernel".to_string(),

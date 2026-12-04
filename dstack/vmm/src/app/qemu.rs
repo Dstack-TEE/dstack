@@ -1555,6 +1555,7 @@ mod tests {
             image: Image {
                 info: ImageInfo {
                     sealed_env: false,
+                    sealed_env_versions: None,
                     app_epoch_pin: false,
                     cmdline: Some("console=hvc0".into()),
                     kernel: "kernel".into(),

@@ -307,6 +307,8 @@ message ImageInfo {
   bool sealed_env = 5;
   // Whether this guest honors an app epoch pin.
   bool app_epoch_pin = 6;
+  // SealedEnv envelope versions this guest opens; empty means none.
+  repeated uint32 sealed_env_versions = 7;
 }
 
 // App identifier used for encrypting env vars and routing telemetry.
@@ -327,6 +329,10 @@ message SealedEnvPubKeyResponse {
   uint64 timestamp = 3;
   bytes signature = 4;
   uint32 app_epoch = 5;
+  // X-Wing public key for SealedEnv version 2, derived from the same receiver key.
+  bytes xwing_public_key = 6;
+  // Signature over xwing_public_key, in the format of `signature` with a v2 prefix.
+  bytes xwing_signature = 7;
 }
 
 message PublicKeyResponse {
