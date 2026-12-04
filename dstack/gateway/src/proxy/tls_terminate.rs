@@ -277,19 +277,7 @@ impl Proxy {
             buffer_cursor: 0,
             inbound,
         };
-        let acceptor = if h2 {
-            &self.h2_acceptor
-        } else {
-            &self.acceptor
-        };
-        let tls_stream = timeout(
-            self.config.proxy.timeouts.handshake,
-            acceptor.accept(stream),
-        )
-        .await
-        .context("handshake timeout")?
-        .context("failed to accept tls connection")?;
-        Ok(tls_stream)
+        self.handshake(stream, h2).await
     }
 
     /// Accept a TLS connection keeping the `CorkStream` wrapper, so the
@@ -305,18 +293,27 @@ impl Proxy {
             buffer_cursor: 0,
             inbound,
         });
+        self.handshake(stream, h2).await
+    }
+
+    async fn handshake<IO>(&self, stream: IO, h2: bool) -> Result<TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
         let acceptor = if h2 {
             &self.h2_acceptor
         } else {
             &self.acceptor
         };
-        timeout(
+        let tls = timeout(
             self.config.proxy.timeouts.handshake,
             acceptor.accept(stream),
         )
         .await
         .context("handshake timeout")?
-        .context("failed to accept tls connection")
+        .context("failed to accept tls connection")?;
+        super::stats::record_key_exchange(tls.get_ref().1.negotiated_key_exchange_group());
+        Ok(tls)
     }
 
     pub(super) async fn proxy(
