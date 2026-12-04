@@ -400,47 +400,88 @@ mod tests {
     }
 }
 
-/// Encrypt a sealed environment with HPKE DHKEM(X25519, HKDF-SHA256) and AES-256-GCM.
-pub fn sealed_env_encrypt(public_key: &[u8], info: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    use hpke::{
-        aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, OpModeS,
-        Serializable,
+/// Run `$body` with `$kem` bound to the HPKE KEM of SealedEnv `$version`.
+macro_rules! with_sealed_env_kem {
+    ($version:expr, $kem:ident => $body:expr) => {
+        match $version {
+            1 => {
+                type $kem = hpke::kem::X25519HkdfSha256;
+                $body
+            }
+            2 => {
+                type $kem = hpke::kem::XWing;
+                $body
+            }
+            version => anyhow::bail!("unsupported sealed env version: {version}"),
+        }
     };
-    let public_key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(public_key)
-        .map_err(|_| anyhow!("invalid sealed env public key"))?;
-    let (enc, ciphertext) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
-        &OpModeS::Base,
-        &public_key,
-        info,
-        plaintext,
-        &[],
-    )
-    .map_err(|e| anyhow!("sealed env encryption failed: {e}"))?;
-    Ok([enc.to_bytes().as_ref(), ciphertext.as_slice()].concat())
 }
 
-/// Decrypt a sealed environment HPKE payload.
-pub fn sealed_env_decrypt(secret: &[u8], info: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
-    use hpke::{aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, OpModeR};
-    let enc = payload
-        .get(..32)
-        .ok_or_else(|| anyhow!("sealed env payload is missing encapsulated key"))?;
-    let ciphertext = payload
-        .get(32..)
-        .ok_or_else(|| anyhow!("sealed env payload is missing ciphertext"))?;
-    let secret = <X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(secret)
-        .map_err(|_| anyhow!("invalid sealed env private key"))?;
-    let enc = <X25519HkdfSha256 as hpke::Kem>::EncappedKey::from_bytes(enc)
-        .map_err(|_| anyhow!("invalid sealed env encapsulated key"))?;
-    hpke::single_shot_open::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
-        &OpModeR::Base,
-        &secret,
-        &enc,
-        info,
-        ciphertext,
-        &[],
-    )
-    .map_err(|e| anyhow!("sealed env decryption failed: {e}"))
+/// Derive the SealedEnv receiver public key of `version` from its 32-byte private key.
+pub fn sealed_env_public_key(version: u32, secret: &[u8]) -> Result<Vec<u8>> {
+    use hpke::{Deserializable, Kem as _, Serializable};
+    with_sealed_env_kem!(version, K => {
+        let secret = <K as hpke::Kem>::PrivateKey::from_bytes(secret)
+            .map_err(|_| anyhow!("invalid sealed env private key"))?;
+        Ok(K::sk_to_pk(&secret).to_bytes().to_vec())
+    })
+}
+
+/// Encrypt a sealed environment with the HPKE suite of `version`, returning `(enc, ciphertext)`.
+///
+/// Version 1 uses DHKEM(X25519, HKDF-SHA256) and version 2 uses X-Wing, both with
+/// HKDF-SHA256 and AES-256-GCM.
+pub fn sealed_env_encrypt(
+    version: u32,
+    public_key: &[u8],
+    info: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    use hpke::{aead::AesGcm256, kdf::HkdfSha256, Deserializable, OpModeS, Serializable};
+    with_sealed_env_kem!(version, K => {
+        let public_key = <K as hpke::Kem>::PublicKey::from_bytes(public_key)
+            .map_err(|_| anyhow!("invalid sealed env public key"))?;
+        let (enc, ciphertext) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, K>(
+            &OpModeS::Base,
+            &public_key,
+            info,
+            plaintext,
+            &[],
+        )
+        .map_err(|e| anyhow!("sealed env encryption failed: {e}"))?;
+        Ok((enc.to_bytes().to_vec(), ciphertext))
+    })
+}
+
+/// Decrypt a sealed environment encrypted with the HPKE suite of `version`.
+pub fn sealed_env_decrypt(
+    version: u32,
+    secret: &[u8],
+    info: &[u8],
+    enc: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    use hpke::{aead::AesGcm256, kdf::HkdfSha256, Deserializable, OpModeR, Serializable};
+    with_sealed_env_kem!(version, K => {
+        let enc_len = <<K as hpke::Kem>::EncappedKey as Serializable>::size();
+        ensure!(
+            enc.len() == enc_len,
+            "sealed env encapsulated key must be {enc_len} bytes"
+        );
+        let secret = <K as hpke::Kem>::PrivateKey::from_bytes(secret)
+            .map_err(|_| anyhow!("invalid sealed env private key"))?;
+        let enc = <K as hpke::Kem>::EncappedKey::from_bytes(enc)
+            .map_err(|_| anyhow!("invalid sealed env encapsulated key"))?;
+        hpke::single_shot_open::<AesGcm256, HkdfSha256, K>(
+            &OpModeR::Base,
+            &secret,
+            &enc,
+            info,
+            ciphertext,
+            &[],
+        )
+        .map_err(|e| anyhow!("sealed env decryption failed: {e}"))
+    })
 }
 
 #[cfg(test)]
@@ -461,11 +502,12 @@ mod sealed_env_tests {
                     .decode(envelope[name].as_str().unwrap())
                     .unwrap()
             };
-            let payload = [decode("enc"), decode("ciphertext")].concat();
             let plaintext = sealed_env_decrypt(
+                1,
                 &hex::decode(fixture["private_key"].as_str().unwrap()).unwrap(),
                 b"dstack-sealed-env-v1:3:0",
-                &payload,
+                &decode("enc"),
+                &decode("ciphertext"),
             )
             .unwrap();
             let decoded: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
@@ -475,19 +517,29 @@ mod sealed_env_tests {
 
     #[test]
     fn sealed_env_round_trips_and_binds_info() {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
-        let public = PublicKey::from(&secret).to_bytes();
-        let info = b"dstack-sealed-env-v1:3:0";
-        let payload = sealed_env_encrypt(&public, info, b"secret env").unwrap();
-        assert_eq!(
-            sealed_env_decrypt(&secret.to_bytes(), info, &payload).unwrap(),
-            b"secret env"
-        );
-        assert!(
-            sealed_env_decrypt(&secret.to_bytes(), b"dstack-sealed-env-v1:4:0", &payload).is_err()
-        );
-        let mut tampered = payload;
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(sealed_env_decrypt(&secret.to_bytes(), info, &tampered).is_err());
+        let secret = [7; 32];
+        for (version, enc_len) in [(1, 32), (2, 1120)] {
+            let public = sealed_env_public_key(version, &secret).unwrap();
+            let info = format!("dstack-sealed-env-v{version}:3:0");
+            let (enc, ciphertext) =
+                sealed_env_encrypt(version, &public, info.as_bytes(), b"secret env").unwrap();
+            assert_eq!(enc.len(), enc_len);
+            let open = |version, info: &[u8], ciphertext: &[u8]| {
+                sealed_env_decrypt(version, &secret, info, &enc, ciphertext)
+            };
+            assert_eq!(
+                open(version, info.as_bytes(), &ciphertext).unwrap(),
+                b"secret env"
+            );
+            let wrong_info = format!("dstack-sealed-env-v{version}:4:0");
+            assert!(open(version, wrong_info.as_bytes(), &ciphertext).is_err());
+            let other_version = 3 - version;
+            assert!(open(other_version, info.as_bytes(), &ciphertext).is_err());
+            let mut tampered = ciphertext;
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(open(version, info.as_bytes(), &tampered).is_err());
+        }
+        assert_eq!(sealed_env_public_key(2, &secret).unwrap().len(), 1216);
+        assert!(sealed_env_public_key(3, &secret).is_err());
     }
 }
