@@ -68,3 +68,4 @@ lspci.workspace = true
 # this crate does not carry them.
 dstack-attest = { workspace = true, features = ["simulator"] }
 tokio = { workspace = true, features = ["test-util"] }
+aws-lc-rs.workspace = true

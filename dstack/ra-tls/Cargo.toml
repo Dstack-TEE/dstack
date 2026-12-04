@@ -11,8 +11,10 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aws-lc-rs.workspace = true
 bon.workspace = true
 dcap-qvl.workspace = true
+ed25519-dalek.workspace = true
 elliptic-curve.workspace = true
 fs-err.workspace = true
 hex.workspace = true
@@ -55,7 +57,6 @@ quote = ["dstack-attest/quote"]
 test-pki = []
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
 # `test_pki`'s own tests write PEMs to a scratch dir; the module itself takes a
 # caller-supplied path and does not depend on this.
 tempfile.workspace = true

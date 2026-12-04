@@ -242,6 +242,7 @@ url = "2.5"
 
 # Cryptography/Security
 aes-gcm = "0.10.3"
+aws-lc-rs = { version = "1.18.2", default-features = false, features = ["aws-lc-sys"] }
 curve25519-dalek = "4.1.3"
 dcap-qvl = "0.7.0"
 dcap-qvl-webpki = "0.103.15"
