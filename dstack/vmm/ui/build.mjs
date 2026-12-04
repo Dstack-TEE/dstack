@@ -24,7 +24,7 @@ function canonicalId(absPath) {
 }
 
 function resolveModule(parentId, request) {
-  if (request === 'crypto') {
+  if (request === 'crypto' || request === 'node:crypto') {
     return canonicalId(path.join(TS_OUT_DIR, 'lib/browserCrypto.js'));
   }
   const base = parentId ? path.dirname(path.resolve(ROOT, parentId)) : MODULE_DIR;

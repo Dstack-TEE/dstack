@@ -4,6 +4,7 @@
 
 import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core';
 import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519';
+import { XWing } from '@hpke/hybridkem-x-wing';
 import type { vmm as VmmTypes } from '../proto/vmm_rpc';
 
 export type EnvEntry = { key: string; value: string; spec?: string };
@@ -48,13 +49,27 @@ export function specEntries(allowedEnvs: string[]): EnvEntry[] {
   });
 }
 
+/**
+ * SealedEnv version to seal for an image, undefined for legacy encryption.
+ * A SealedEnv image without `sealed_env_versions` supports version 1 only.
+ */
+export function sealedEnvVersionOf(
+  image?: { sealed_env?: boolean | null; sealed_env_versions?: number[] | null },
+): 1 | 2 | undefined {
+  if (!image?.sealed_env) return undefined;
+  const versions = image.sealed_env_versions?.length ? image.sealed_env_versions : [1];
+  if (versions.includes(2)) return 2;
+  if (versions.includes(1)) return 1;
+  throw new Error(`the image supports no known SealedEnv version: ${versions.join(', ')}`);
+}
+
 /** Keep key retrieval on the authenticated, same-origin VMM transport. */
 export async function encryptEnvPayload(
   client: KeyClient,
   envs: EnvEntry[],
   appId: Uint8Array,
   encryptLegacy: (envs: EnvEntry[], key: Uint8Array) => Promise<Uint8Array>,
-  supportsSealedEnv: boolean,
+  sealedEnvVersion: 1 | 2 | undefined,
   pinnedAppEpoch?: number,
 ): Promise<EnvPayload> {
   // A variable listed only for its value spec stays unset rather than set to the empty string.
@@ -63,7 +78,7 @@ export async function encryptEnvPayload(
     const legacy = await client.getAppEnvEncryptPubKey({ app_id: appId });
     return { encrypted_env: await encryptLegacy(envs, legacy.public_key) };
   };
-  if (!supportsSealedEnv) return legacyPayload();
+  if (!sealedEnvVersion) return legacyPayload();
   const response = await client.getSealedEnvPubKey(
     pinnedAppEpoch === undefined ? { app_id: appId } : { app_id: appId, app_epoch: pinnedAppEpoch },
   );
@@ -73,22 +88,26 @@ export async function encryptEnvPayload(
   if (pinnedAppEpoch !== undefined && appEpoch !== pinnedAppEpoch) {
     throw new Error(`the KMS returned the key of app epoch ${appEpoch} instead of the pinned ${pinnedAppEpoch}; it may predate app epoch selection`);
   }
-  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff || response.public_key?.length !== 32) {
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) {
     throw new Error('invalid sealed env public key response');
   }
-  const suite = new CipherSuite({
-    kem: new DhkemX25519HkdfSha256(),
-    kdf: new HkdfSha256(),
-    aead: new Aes256Gcm(),
-  });
-  const recipientPublicKey = await suite.kem.deserializePublicKey(new Uint8Array(response.public_key));
+  // The image opens version 2, so a KMS without the X-Wing key must not downgrade it to version 1.
+  const [kem, key, keySize] = sealedEnvVersion === 2
+    ? [new XWing(), response.xwing_public_key, 1216]
+    : [new DhkemX25519HkdfSha256(), response.public_key, 32];
+  if (sealedEnvVersion === 2 && !key?.length) {
+    throw new Error('the KMS returned no X-Wing SealedEnv key, which the image requires; upgrade the KMS');
+  }
+  if (key?.length !== keySize) throw new Error('invalid sealed env public key response');
+  const suite = new CipherSuite({ kem, kdf: new HkdfSha256(), aead: new Aes256Gcm() });
+  const recipientPublicKey = await suite.kem.deserializePublicKey(new Uint8Array(key));
   const { enc, ct } = await suite.seal({
     recipientPublicKey,
-    info: new TextEncoder().encode(`dstack-sealed-env-v1:${epoch}:${appEpoch}`),
+    info: new TextEncoder().encode(`dstack-sealed-env-v${sealedEnvVersion}:${epoch}:${appEpoch}`),
   }, new TextEncoder().encode(JSON.stringify({ env: envs })));
   const base64 = (bytes: ArrayBuffer) => btoa(Array.from(new Uint8Array(bytes), (byte) => String.fromCharCode(byte)).join(''));
   return { sealed_env: new TextEncoder().encode(JSON.stringify({
-    version: 1,
+    version: sealedEnvVersion,
     root_epoch: epoch,
     app_epoch: appEpoch,
     enc: base64(enc),

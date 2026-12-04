@@ -4,7 +4,7 @@
 declare const Vue: any;
 const { ref, computed, watch, onMounted } = Vue;
 import type { vmm as VmmTypes } from '../proto/vmm_rpc';
-import { allowedEnvsOf, encryptEnvPayload, specEntries } from '../lib/envEncryption';
+import { allowedEnvsOf, encryptEnvPayload, sealedEnvVersionOf, specEntries } from '../lib/envEncryption';
 
 // Types based on Rust definitions
 type VmConfiguration = VmmTypes.IVmConfiguration;
@@ -402,7 +402,9 @@ fi
 
   const vmForm: Ref<VmFormState> = ref(createVmFormState(preLaunchScript));
 
-  const availableImages = ref([] as Array<{ name: string; version?: string; sealed_env?: boolean; app_epoch_pin?: boolean }>);
+  const availableImages = ref([] as Array<{
+    name: string; version?: string; sealed_env?: boolean; sealed_env_versions?: number[]; app_epoch_pin?: boolean;
+  }>);
   const availableGpus = ref([] as Array<any>);
   const availableGpuProducts = ref([] as Array<any>);
   const allowAttachAllGpus = ref(false);
@@ -901,8 +903,8 @@ type CreateVmPayloadSource = {
     return image?.version;
   };
 
-  const supportsSealedEnv = (imageName: string) =>
-    availableImages.value.find((img) => img.name === imageName)?.sealed_env ?? false;
+  const sealedEnvVersion = (imageName: string) =>
+    sealedEnvVersionOf(availableImages.value.find((img) => img.name === imageName));
 
   // A VMM predating pins reports no image supporting them, so it is never sent one it would drop.
   const supportsAppEpochPin = (imageName: string) =>
@@ -1286,7 +1288,7 @@ type CreateVmPayloadSource = {
     }
     const keyBytes = hexToBytes(appIdToUse);
     return encryptEnvPayload(
-      vmmRpc, envs, keyBytes, encryptEnvWithKey, supportsSealedEnv(vmForm.value.image), appEpoch,
+      vmmRpc, envs, keyBytes, encryptEnvWithKey, sealedEnvVersion(vmForm.value.image), appEpoch,
     );
   }
 
@@ -1436,7 +1438,7 @@ type CreateVmPayloadSource = {
       if (updateDialog.value.resetSecrets) {
         encryptedEnvPayload = await encryptEnvPayload(
           vmmRpc, updateDialog.value.encryptedEnvs, hexToBytes(vm.app_id || ''), encryptEnvWithKey,
-          supportsSealedEnv(updated.image), appEpoch,
+          sealedEnvVersion(updated.image), appEpoch,
         );
         composeNeedsUpdate = true;
       }
