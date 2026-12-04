@@ -35,13 +35,17 @@ from .get_compose_hash import DockerConfig
 from .get_compose_hash import Requirements
 from .get_compose_hash import get_compose_hash
 from .seal_env import seal_env
+from .seal_env import seal_env_v2
 from .verify_env_encrypt_public_key import verify_env_encrypt_public_key
 from .verify_env_encrypt_public_key import verify_env_encrypt_public_key_legacy
 from .verify_env_encrypt_public_key import verify_sealed_env_public_key
+from .verify_env_encrypt_public_key import verify_sealed_env_public_key_v2
 
 __all__ = [
     "seal_env",
+    "seal_env_v2",
     "verify_sealed_env_public_key",
+    "verify_sealed_env_public_key_v2",
     # The default clients: unsuffixed means dstack.guest.v1
     "DstackClient",
     "AsyncDstackClient",

@@ -315,23 +315,89 @@ def cmd_switch_vmm(args):
     print(f"Switched to VMM {selected['id'][:8]} ({url})")
 
 
-def seal_env(envs, hex_public_key: str, root_epoch: int, app_epoch: int) -> str:
-    """Return hex-encoded SealedEnv JSON using RFC 9180 base mode."""
+def xwing_cipher_suite():
+    """Return a sending HPKE suite of X-Wing, HKDF-SHA256 and AES-256-GCM.
+
+    pyhpke lacks X-Wing (draft-connolly-cfrg-xwing-kem), so this composes its
+    sender from cryptography's ML-KEM-768 and X25519 and lets pyhpke run the
+    RFC 9180 key schedule under KEM ID 0x647A.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PublicKey
+    except ImportError as e:
+        raise ImportError("SealedEnv version 2 needs cryptography >= 47") from e
+    from pyhpke import (
+        AEADId,
+        CipherSuite,
+        KDFId,
+        KEMId,
+        KEMInterface,
+        KEMKeyInterface,
+    )
+
+    class XWingKEMId:
+        value = 0x647A
+
+    class XWingPublicKey(KEMKeyInterface):
+        def to_public_bytes(self) -> bytes:
+            return bytes(self._key)
+
+    class XWing(KEMInterface):
+        id = XWingKEMId
+
+        def deserialize_public_key(self, key: bytes) -> KEMKeyInterface:
+            if len(key) != 1216:
+                raise ValueError("Invalid SealedEnv X-Wing public key length")
+            return XWingPublicKey(key)
+
+        def encap(self, pkr, sks=None, eks=None) -> Tuple[bytes, bytes]:
+            if sks is not None or eks is not None:
+                raise ValueError("X-Wing supports only HPKE base mode")
+            pk = pkr.to_public_bytes()
+            pk_x = pk[1184:]
+            ss_m, ct_m = MLKEM768PublicKey.from_public_bytes(pk[:1184]).encapsulate()
+            ek_x = x25519.X25519PrivateKey.generate()
+            ct_x = ek_x.public_key().public_bytes_raw()
+            ss_x = ek_x.exchange(x25519.X25519PublicKey.from_public_bytes(pk_x))
+            # Combiner label \./ /^\ of the X-Wing draft.
+            label = bytes.fromhex("5c2e2f2f5e5c")
+            return hashlib.sha3_256(ss_m + ss_x + ct_x + pk_x + label).digest(), (
+                ct_m + ct_x
+            )
+
+    base = CipherSuite.new(
+        KEMId.DHKEM_X25519_HKDF_SHA256, KDFId.HKDF_SHA256, AEADId.AES256_GCM
+    )
+    return CipherSuite(XWing(), base.kdf, base.aead)
+
+
+def seal_env(
+    envs, hex_public_key: str, root_epoch: int, app_epoch: int, version: int = 1
+) -> str:
+    """Return hex-encoded SealedEnv JSON using RFC 9180 base mode.
+
+    Version 1 uses DHKEM(X25519) and version 2 the post-quantum hybrid X-Wing.
+    """
     from pyhpke import AEADId, CipherSuite, KDFId, KEMId
 
     validate_uint(root_epoch, 32, "root_epoch")
     validate_uint(app_epoch, 32, "app_epoch")
-    info = f"dstack-sealed-env-v1:{root_epoch}:{app_epoch}"
-    suite = CipherSuite.new(
-        KEMId.DHKEM_X25519_HKDF_SHA256, KDFId.HKDF_SHA256, AEADId.AES256_GCM
-    )
+    if version == 1:
+        suite = CipherSuite.new(
+            KEMId.DHKEM_X25519_HKDF_SHA256, KDFId.HKDF_SHA256, AEADId.AES256_GCM
+        )
+    elif version == 2:
+        suite = xwing_cipher_suite()
+    else:
+        raise ValueError(f"unsupported SealedEnv version {version}")
+    info = f"dstack-sealed-env-v{version}:{root_epoch}:{app_epoch}"
     public_key = suite.kem.deserialize_public_key(
         bytes.fromhex(hex_public_key.removeprefix("0x"))
     )
     enc, context = suite.create_sender_context(public_key, info=info.encode("utf-8"))
     plaintext = json.dumps({"env": envs}).encode("utf-8")
     envelope = {
-        "version": 1,
+        "version": version,
         "root_epoch": root_epoch,
         "app_epoch": app_epoch,
         "enc": base64.b64encode(enc).decode("ascii"),
@@ -348,19 +414,36 @@ def validate_uint(value: int, bits: int, name: str) -> None:
         raise ValueError(f"{name} must be a uint{bits}")
 
 
+# Response fields of the key and signature, and the key length, per SealedEnv version.
+SEALED_ENV_KEY_FIELDS = {
+    1: ("public_key", "signature", 32),
+    2: ("xwing_public_key", "xwing_signature", 1216),
+}
+
+
 def verify_sealed_env_pubkey(
-    response: Dict, app_id: str, pinned_app_epoch: Optional[int] = None
+    response: Dict,
+    app_id: str,
+    pinned_app_epoch: Optional[int] = None,
+    version: int = 1,
 ) -> None:
     """Authenticate a SealedEnv key against the locally pinned epoch signers.
 
     With a pinned epoch, only that epoch's key is accepted; the KMS signs the
     key of an app epoch older than the current one with a separate tag.
+    Version 2 authenticates the X-Wing key, which must be present.
     """
     if not CRYPTO_AVAILABLE:
         raise ImportError("Install the VMM CLI requirements to verify SealedEnv keys")
+    key_field, signature_field, key_size = SEALED_ENV_KEY_FIELDS[version]
+    if version == 2 and not (response.get(key_field) and response.get(signature_field)):
+        raise ValueError(
+            "the KMS returned no X-Wing SealedEnv key, which the target image "
+            "requires; upgrade the KMS"
+        )
     app_id_bytes = bytes.fromhex(app_id.removeprefix("0x"))
-    public_key = bytes.fromhex(response["public_key"].removeprefix("0x"))
-    signature = bytes.fromhex(response["signature"].removeprefix("0x"))
+    public_key = bytes.fromhex(response[key_field].removeprefix("0x"))
+    signature = bytes.fromhex(response[signature_field].removeprefix("0x"))
     epoch, timestamp = response["root_epoch"], response["timestamp"]
     response_app_epoch = response.get("app_epoch", 0)
     validate_uint(response_app_epoch, 32, "app_epoch")
@@ -376,7 +459,7 @@ def verify_sealed_env_pubkey(
         raise ValueError("SealedEnv public key timestamp is stale")
     if timestamp - now > 60:
         raise ValueError("SealedEnv public key timestamp is in the future")
-    if len(app_id_bytes) != 20 or len(public_key) != 32 or len(signature) != 65:
+    if len(app_id_bytes) != 20 or len(public_key) != key_size or len(signature) != 65:
         raise ValueError("Invalid SealedEnv app ID, public key or signature length")
     message = (
         app_id_bytes
@@ -385,9 +468,9 @@ def verify_sealed_env_pubkey(
         + public_key
         + timestamp.to_bytes(8, "big")
     )
-    prefixes = [b"dstack-sealed-env-pubkey-v1:"]
+    prefixes = [f"dstack-sealed-env-pubkey-v{version}:".encode()]
     if pinned_app_epoch is not None:
-        prefixes.append(b"dstack-sealed-env-pubkey-historical-v1:")
+        prefixes.append(f"dstack-sealed-env-pubkey-historical-v{version}:".encode())
     pins = {bytes.fromhex(pin.removeprefix("0x")) for pin in load_whitelist()}
     signature = keys.Signature(signature_bytes=signature)
     if not any(
@@ -905,6 +988,32 @@ class VmmCLI:
             for item in images
         )
 
+    def sealed_env_version(self, image: Optional[str]) -> Optional[int]:
+        """Return the SealedEnv version to seal for `image`, None for legacy encryption.
+
+        A SealedEnv image without `sealed_env_versions` supports version 1 only.
+        """
+        if not image:
+            return None
+        images = self.rpc_call("ListImages").get("images", [])
+        info = next(
+            (
+                item
+                for item in images
+                if item.get("name") == image and item.get("sealed_env") is True
+            ),
+            None,
+        )
+        if info is None:
+            return None
+        versions = info.get("sealed_env_versions") or [1]
+        for version in (2, 1):
+            if version in versions:
+                return version
+        raise Exception(
+            f"image {image} supports no known SealedEnv version: {versions}"
+        )
+
     def ensure_app_epoch_pin(self, image: Optional[str]) -> None:
         """Refuse a pin before any change lands; a VMM predating pins reports no image supporting them."""
         if not self.image_supports(image, "app_epoch_pin"):
@@ -918,6 +1027,7 @@ class VmmCLI:
         app_id: str,
         kms_url: Optional[str] = None,
         app_epoch: Optional[int] = None,
+        version: int = 1,
     ) -> Dict:
         """Return the authenticated key of `app_epoch` (default current); never downgrade on an unsigned error."""
         # KMS RA-TLS is authenticated by the pinned signer below. The VMM
@@ -935,7 +1045,7 @@ class VmmCLI:
             raise RuntimeError(f"GetSealedEnvPubKey failed with HTTP {status}")
         if not isinstance(response, dict):
             raise ValueError("Invalid GetSealedEnvPubKey response")
-        verify_sealed_env_pubkey(response, app_id, app_epoch)
+        verify_sealed_env_pubkey(response, app_id, app_epoch, version)
         return response
 
     def encrypt_env_payload(
@@ -943,19 +1053,23 @@ class VmmCLI:
         envs: Dict[str, str],
         app_id: str,
         kms_url: Optional[str],
-        supports_sealed_env: bool,
+        sealed_env_version: Optional[int],
         app_epoch: Optional[int] = None,
     ) -> Dict:
-        """Select encryption using the target image capability and KMS RPC support."""
+        """Encrypt with the SealedEnv version the target image selects, legacy if None."""
         envs_list = [{"key": k, "value": v} for k, v in envs.items()]
-        if supports_sealed_env:
-            key = self.get_sealed_env_pub_key(app_id, kms_url, app_epoch)
+        if sealed_env_version:
+            key = self.get_sealed_env_pub_key(
+                app_id, kms_url, app_epoch, sealed_env_version
+            )
+            key_field = SEALED_ENV_KEY_FIELDS[sealed_env_version][0]
             return {
                 "sealed_env": seal_env(
                     envs_list,
-                    key["public_key"],
+                    key[key_field],
                     key["root_epoch"],
                     key.get("app_epoch", 0),
+                    sealed_env_version,
                 )
             }
         public_key = self.get_app_env_encrypt_pub_key(app_id, kms_url)
@@ -1252,7 +1366,7 @@ class VmmCLI:
                     envs,
                     app_id,
                     encrypt_url,
-                    self.image_supports(args.image, "sealed_env"),
+                    self.sealed_env_version(args.image),
                     args.app_epoch,
                 )
             )
@@ -1404,11 +1518,10 @@ class VmmCLI:
                         envs,
                         vm_info_response["info"]["app_id"],
                         encrypt_url,
-                        self.image_supports(
+                        self.sealed_env_version(
                             image
                             if image is not None
-                            else vm_configuration.get("image"),
-                            "sealed_env",
+                            else vm_configuration.get("image")
                         ),
                         self.sealing_app_epoch(
                             vm_id, vm_configuration, app_epoch, no_app_epoch

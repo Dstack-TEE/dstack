@@ -207,8 +207,37 @@ func VerifySealedEnvPublicKey(
 	timestamp uint64,
 	opts *VerifyEnvEncryptPublicKeyOptions,
 ) ([]byte, error) {
-	if len(publicKey) != 32 {
-		return nil, fmt.Errorf("invalid public key length: expected 32 bytes, got %d", len(publicKey))
+	return verifySealedEnvKey("dstack-sealed-env-pubkey-v1:", 32, publicKey, signature, appID, rootEpoch, appEpoch, timestamp, opts)
+}
+
+// VerifySealedEnvPublicKeyV2 is VerifySealedEnvPublicKey for the xwing_public_key
+// and xwing_signature of a GetSealedEnvPubKey response, before calling SealEnvV2.
+// The same trust requirements apply to the returned signer.
+func VerifySealedEnvPublicKeyV2(
+	xwingPublicKey []byte,
+	xwingSignature []byte,
+	appID string,
+	rootEpoch uint32,
+	appEpoch uint32,
+	timestamp uint64,
+	opts *VerifyEnvEncryptPublicKeyOptions,
+) ([]byte, error) {
+	return verifySealedEnvKey("dstack-sealed-env-pubkey-v2:", 1216, xwingPublicKey, xwingSignature, appID, rootEpoch, appEpoch, timestamp, opts)
+}
+
+func verifySealedEnvKey(
+	prefix string,
+	keySize int,
+	publicKey []byte,
+	signature []byte,
+	appID string,
+	rootEpoch uint32,
+	appEpoch uint32,
+	timestamp uint64,
+	opts *VerifyEnvEncryptPublicKeyOptions,
+) ([]byte, error) {
+	if len(publicKey) != keySize {
+		return nil, fmt.Errorf("invalid public key length: expected %d bytes, got %d", keySize, len(publicKey))
 	}
 	if len(signature) != 65 {
 		return nil, fmt.Errorf("invalid signature length: expected 65 bytes, got %d", len(signature))
@@ -231,7 +260,6 @@ func VerifySealedEnvPublicKey(
 	var timestampBytes [8]byte
 	binary.BigEndian.PutUint32(epochBytes[:], rootEpoch)
 	binary.BigEndian.PutUint64(timestampBytes[:], timestamp)
-	prefix := "dstack-sealed-env-pubkey-v1:"
 	appBytes := make([]byte, 4)
 	binary.BigEndian.PutUint32(appBytes, appEpoch)
 	message := bytes.Join([][]byte{[]byte(prefix), app, epochBytes[:], appBytes, publicKey, timestampBytes[:]}, nil)

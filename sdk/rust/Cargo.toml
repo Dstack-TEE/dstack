@@ -12,7 +12,7 @@ resolver = "2"
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
-hpke = { version = "0.15.1", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
+hpke = { version = "0.15.1", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "aes"] }
 anyhow = { version = "1.0.97", default-features = false }
 bon = { version = "3.4.0", default-features = false }
 borsh = { version = "1.5.7", default-features = false, features = ["derive"] }

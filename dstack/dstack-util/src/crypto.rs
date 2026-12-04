@@ -676,6 +676,8 @@ mod sealed_env_tests {
         for source in [
             include_str!("../../../sdk/fixtures/sealed-env/python.json"),
             include_str!("../../../sdk/fixtures/sealed-env/javascript.json"),
+            include_str!("../../../sdk/fixtures/sealed-env/python-v2.json"),
+            include_str!("../../../sdk/fixtures/sealed-env/javascript-v2.json"),
         ] {
             let fixture: serde_json::Value = serde_json::from_str(source).unwrap();
             let envelope = &fixture["sealed_env"];
@@ -684,10 +686,16 @@ mod sealed_env_tests {
                     .decode(envelope[name].as_str().unwrap())
                     .unwrap()
             };
+            let version = envelope["version"].as_u64().unwrap() as u32;
+            let secret = hex::decode(fixture["private_key"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                hex::encode(sealed_env_public_key(version, &secret).unwrap()),
+                fixture["public_key"].as_str().unwrap()
+            );
             let plaintext = sealed_env_decrypt(
-                1,
-                &hex::decode(fixture["private_key"].as_str().unwrap()).unwrap(),
-                b"dstack-sealed-env-v1:3:0",
+                version,
+                &secret,
+                format!("dstack-sealed-env-v{version}:3:0").as_bytes(),
                 &decode("enc"),
                 &decode("ciphertext"),
             )

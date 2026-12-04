@@ -112,18 +112,18 @@ def verify_env_encrypt_public_key_legacy(
     return _recover_signer(keccak(message), signature)
 
 
-def verify_sealed_env_public_key(
+def _verify_sealed_env_key(
+    prefix: bytes,
+    key_size: int,
     public_key: bytes,
     signature: bytes,
     app_id: str,
     root_epoch: int,
     app_epoch: int,
     timestamp: int,
-    *,
-    max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+    max_age_seconds: int,
 ) -> Optional[str]:
-    """Recover the signer; compare it with a trusted epoch root key or pin."""
-    if len(public_key) != 32 or len(signature) != 65:
+    if len(public_key) != key_size or len(signature) != 65:
         return None
     if type(root_epoch) is not int or not 0 <= root_epoch <= 0xFFFFFFFF:
         return None
@@ -140,7 +140,7 @@ def verify_sealed_env_public_key(
     if age < -_FUTURE_SKEW_TOLERANCE_SECONDS or age > max_age_seconds:
         return None
     message = (
-        b"dstack-sealed-env-pubkey-v1:"
+        prefix
         + app
         + root_epoch.to_bytes(4, "big")
         + app_epoch.to_bytes(4, "big")
@@ -148,3 +148,55 @@ def verify_sealed_env_public_key(
         + timestamp.to_bytes(8, "big")
     )
     return _recover_signer(keccak(message), signature)
+
+
+def verify_sealed_env_public_key(
+    public_key: bytes,
+    signature: bytes,
+    app_id: str,
+    root_epoch: int,
+    app_epoch: int,
+    timestamp: int,
+    *,
+    max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+) -> Optional[str]:
+    """Recover the signer; compare it with a trusted epoch root key or pin."""
+    return _verify_sealed_env_key(
+        b"dstack-sealed-env-pubkey-v1:",
+        32,
+        public_key,
+        signature,
+        app_id,
+        root_epoch,
+        app_epoch,
+        timestamp,
+        max_age_seconds,
+    )
+
+
+def verify_sealed_env_public_key_v2(
+    xwing_public_key: bytes,
+    xwing_signature: bytes,
+    app_id: str,
+    root_epoch: int,
+    app_epoch: int,
+    timestamp: int,
+    *,
+    max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+) -> Optional[str]:
+    """Recover the signer of a response's X-Wing key for :func:`seal_env_v2`.
+
+    Compare the result with a trusted epoch root key or pin, as for
+    :func:`verify_sealed_env_public_key`.
+    """
+    return _verify_sealed_env_key(
+        b"dstack-sealed-env-pubkey-v2:",
+        1216,
+        xwing_public_key,
+        xwing_signature,
+        app_id,
+        root_epoch,
+        app_epoch,
+        timestamp,
+        max_age_seconds,
+    )
