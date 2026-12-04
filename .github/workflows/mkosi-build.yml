@@ -60,6 +60,8 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     outputs:
       version: ${{ steps.hashes.outputs.version }}
       os_image_hash: ${{ steps.hashes.outputs.os_image_hash }}
@@ -266,6 +268,15 @@ jobs:
             echo
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # os_image_hash is sha256(sha256sum.txt), so the attestation can be
+      # checked with `gh attestation verify sha256sum.txt`.
+      - name: Attest os_image_hash
+        if: startsWith(github.ref, 'refs/tags/mkosi-os-v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: dstack-os-${{ steps.hashes.outputs.version }}
+          subject-digest: sha256:${{ steps.hashes.outputs.os_image_hash }}
 
       - name: Upload guest images
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

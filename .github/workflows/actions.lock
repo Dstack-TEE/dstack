@@ -82,6 +82,7 @@ workflows:
         - 'docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e'
         - 'softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64'
     '.github/workflows/mkosi-build.yml':
+        - 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093'
         - 'actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1'
