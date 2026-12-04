@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new CVM on the new guest OS first. Changing the OS image of an existing CVM
   in place changes its key and does not unlock the old disk.
 
+### Added
+
+- **WireGuard pre-shared keys between CVMs and gateways.** A CVM now sends a
+  random pre-shared key with `RegisterCvm`. Once an operator turns on
+  `SetWgPresharedKeyConfig`, every gateway node and the CVM mix it into their
+  WireGuard handshakes, so recorded tunnel traffic stays confidential even if
+  Curve25519 is later broken. It is off until set, and must stay off until
+  every gateway node runs this release. Old CVMs keep working without a key.
+
 ### Security
 
 - **`sev-snp` and `tdx-seal` always seal to the current TCB.** The guest
