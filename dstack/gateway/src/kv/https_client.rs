@@ -130,7 +130,7 @@ impl ServerCertVerifier for CustomCertVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
@@ -144,12 +144,12 @@ impl ServerCertVerifier for CustomCertVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -559,7 +559,7 @@ mod transport_tests {
     /// the caller forever (the bootnode fetch runs before the proxy listens).
     #[tokio::test]
     async fn a_peer_that_never_answers_does_not_hang_the_client() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let (config, cert, key) = tls_material(dir.path());
         let url = serve_silently(cert, key).await;
@@ -578,7 +578,7 @@ mod transport_tests {
     }
 
     async fn request(status: StatusCode, body: Vec<u8>) -> Result<Vec<u8>> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let (config, cert, key) = tls_material(dir.path());
         let url = serve(status, body, cert, key).await;
@@ -625,7 +625,7 @@ mod transport_tests {
     /// passed through the sync-response gunzip path.
     #[tokio::test]
     async fn an_empty_success_response_is_accepted_for_a_push() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let (config, cert, key) = tls_material(dir.path());
         let url = serve(StatusCode::OK, Vec::new(), cert, key).await;
@@ -639,7 +639,7 @@ mod transport_tests {
 
     #[tokio::test]
     async fn a_failed_push_status_is_rejected() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let (config, cert, key) = tls_material(dir.path());
         let url = serve(StatusCode::NOT_FOUND, Vec::new(), cert, key).await;
@@ -690,7 +690,7 @@ mod transport_tests {
     /// any application bytes move.
     #[tokio::test]
     async fn a_peer_from_another_app_cannot_complete_the_handshake() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let ours = b"app-id-of-this-cluster".to_vec();
 
         for (server_app_id, expect_ok) in
@@ -724,7 +724,7 @@ mod transport_tests {
     /// bootnode is honest — so a failure status must not be parsed as a peer list.
     #[tokio::test]
     async fn a_failed_bootnode_fetch_is_not_parsed_as_peers() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let (config, cert, key) = tls_material(dir.path());
         let url = serve(StatusCode::FORBIDDEN, b"null".to_vec(), cert, key).await;

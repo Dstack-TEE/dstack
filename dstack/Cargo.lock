@@ -2268,6 +2268,7 @@ dependencies = [
  "ring",
  "rocket",
  "rocket-proxy-listener",
+ "rustls",
  "safe-write",
  "serde",
  "serde-duration",

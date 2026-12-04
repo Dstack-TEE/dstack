@@ -340,7 +340,7 @@ mod tests {
     async fn serving_gateway_with(sync_enabled: bool) -> (Client, Proxy, TempDir) {
         // `main` installs this once at startup; the sync client builds a rustls config,
         // so a test that skips it panics inside rustls rather than failing an assertion.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let figment = load_config_figment(None);
         let mut config = figment.focus("core").extract::<Config>().unwrap();
