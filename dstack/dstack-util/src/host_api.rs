@@ -11,10 +11,11 @@ use dstack_types::{
 };
 use host_api::{
     client::{new_client, DefaultClient, StatusError},
-    Notification,
+    GetSealingKeyResponse, Notification,
 };
+use key_provider_client::sealing::{public_key_binding, response_binding, XWingKeyPair, KEM_XWING};
 use ra_tls::attestation::validate_tcb;
-use sodiumbox::{generate_keypair, open_sealed_box, PUBLICKEYBYTES};
+use sodiumbox::{generate_keypair, open_sealed_box, PublicKey, StaticSecret, PUBLICKEYBYTES};
 use tracing::warn;
 
 const HOST_API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -117,10 +118,8 @@ impl HostApi {
     }
 
     pub async fn get_sealing_key(&self) -> Result<KeyProvision> {
-        let (pk, sk) = generate_keypair();
-        let mut report_data = [0u8; 64];
-        report_data[..PUBLICKEYBYTES].copy_from_slice(pk.as_bytes());
-        let quote = tdx_attest::get_quote(&report_data).context("Failed to get quote")?;
+        let keys = SealingKeyRequestKeys::generate();
+        let quote = tdx_attest::get_quote(&keys.report_data()).context("Failed to get quote")?;
         let Some(client) = &self.client else {
             return Err(anyhow!("Host API client not initialized"));
         };
@@ -128,6 +127,7 @@ impl HostApi {
             HOST_API_TIMEOUT,
             client.get_sealing_key(host_api::GetSealingKeyRequest {
                 quote: quote.to_vec(),
+                xwing_public_key: keys.xwing.public_key().to_vec(),
             }),
         )
         .await
@@ -154,21 +154,85 @@ impl HostApi {
             .report
             .as_sgx()
             .context("Invalid sgx report")?;
-        let key_hash = sha256(&provision.encrypted_key);
-        if sgx_report.report_data[..32] != key_hash {
+        let sk = keys.open(&provision, &sgx_report.report_data)?;
+        Ok(KeyProvision {
+            sk,
+            mr: sgx_report.mr_enclave,
+        })
+    }
+}
+
+/// The guest's ephemeral keys for one sealing-key request.
+///
+/// `report_data[..32]` carries the X25519 key, so a provider that predates
+/// X-Wing still answers with a sealed box this guest can open.
+/// `report_data[32..64]` binds the X-Wing key, which a current provider must
+/// use: it refuses a request whose X-Wing key is missing or does not match.
+struct SealingKeyRequestKeys {
+    x25519_public: PublicKey,
+    x25519_secret: StaticSecret,
+    xwing: XWingKeyPair,
+}
+
+impl SealingKeyRequestKeys {
+    fn generate() -> Self {
+        let (x25519_public, x25519_secret) = generate_keypair();
+        Self {
+            x25519_public,
+            x25519_secret,
+            xwing: XWingKeyPair::generate(),
+        }
+    }
+
+    fn report_data(&self) -> [u8; 64] {
+        let mut report_data = [0u8; 64];
+        report_data[..PUBLICKEYBYTES].copy_from_slice(self.x25519_public.as_bytes());
+        report_data[32..].copy_from_slice(&public_key_binding(self.xwing.public_key()));
+        report_data
+    }
+
+    /// Open the sealing key in `response`, whose SGX quote, already verified,
+    /// carries `provider_report_data`.
+    fn open(
+        &self,
+        response: &GetSealingKeyResponse,
+        provider_report_data: &[u8; 64],
+    ) -> Result<[u8; 32]> {
+        if provider_report_data[..32] != sha256(&response.encrypted_key) {
             bail!("Invalid key hash");
         }
-        let mr = sgx_report.mr_enclave;
-
-        // write to fs
-        let sealing_key = open_sealed_box(&provision.encrypted_key, &pk, &sk)
-            .ok()
-            .context("Failed to open sealing key")?;
-        let sk = sealing_key
+        let sealing_key = match response.kem.as_str() {
+            KEM_XWING => {
+                if provider_report_data[32..] != response_binding(&response.enc) {
+                    bail!("key provider quote does not commit to the X-Wing response");
+                }
+                self.xwing
+                    .open(&response.enc, &response.encrypted_key)
+                    .ok()
+                    .context("failed to open X-Wing sealed sealing key")?
+            }
+            // Only a provider predating X-Wing answers a request that binds an
+            // X-Wing key this way; its quote names it by MRENCLAVE, and leaves
+            // the upper half of its report data zero.
+            "" => {
+                if provider_report_data[32..] != [0u8; 32] {
+                    bail!("key provider quote does not match a legacy sealed box");
+                }
+                warn!("key provider does not support X-Wing, using the legacy X25519 sealed box");
+                open_sealed_box(
+                    &response.encrypted_key,
+                    &self.x25519_public,
+                    &self.x25519_secret,
+                )
+                .ok()
+                .context("Failed to open sealing key")?
+            }
+            kem => bail!("unsupported sealing key KEM: {kem}"),
+        };
+        sealing_key
             .try_into()
             .ok()
-            .context("Invalid sealing key length")?;
-        Ok(KeyProvision { sk, mr })
+            .context("Invalid sealing key length")
     }
 }
 
@@ -192,6 +256,72 @@ fn is_unknown_method(err: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    const SEALING_KEY: [u8; 32] = [0x5a; 32];
+
+    /// A current provider's answer to `keys`, and its SGX report data.
+    fn xwing_response(keys: &SealingKeyRequestKeys) -> (GetSealingKeyResponse, [u8; 64]) {
+        let (enc, encrypted_key) =
+            key_provider_client::sealing::seal(keys.xwing.public_key(), &SEALING_KEY).unwrap();
+        let mut report_data = [0u8; 64];
+        report_data[..32].copy_from_slice(&sha256(&encrypted_key));
+        report_data[32..].copy_from_slice(&response_binding(&enc));
+        let response = GetSealingKeyResponse {
+            encrypted_key,
+            provider_quote: Vec::new(),
+            kem: KEM_XWING.into(),
+            enc,
+        };
+        (response, report_data)
+    }
+
+    #[test]
+    fn report_data_binds_both_public_keys() {
+        let keys = SealingKeyRequestKeys::generate();
+        let report_data = keys.report_data();
+        assert_eq!(&report_data[..32], keys.x25519_public.as_bytes());
+        assert_eq!(
+            report_data[32..],
+            public_key_binding(keys.xwing.public_key())
+        );
+    }
+
+    #[test]
+    fn opens_an_xwing_sealed_key() {
+        let keys = SealingKeyRequestKeys::generate();
+        let (response, report_data) = xwing_response(&keys);
+        assert_eq!(keys.open(&response, &report_data).unwrap(), SEALING_KEY);
+    }
+
+    #[test]
+    fn opens_a_legacy_sealed_box_from_an_old_provider() {
+        let keys = SealingKeyRequestKeys::generate();
+        let encrypted_key = sodiumbox::seal(&SEALING_KEY, &keys.x25519_public);
+        let mut report_data = [0u8; 64];
+        report_data[..32].copy_from_slice(&sha256(&encrypted_key));
+        // An old VMM or provider sends neither `kem` nor `enc`.
+        let response = GetSealingKeyResponse {
+            encrypted_key,
+            ..Default::default()
+        };
+        assert_eq!(keys.open(&response, &report_data).unwrap(), SEALING_KEY);
+    }
+
+    #[test]
+    fn refuses_an_xwing_response_the_provider_quote_does_not_commit_to() {
+        let keys = SealingKeyRequestKeys::generate();
+        let (response, mut report_data) = xwing_response(&keys);
+        report_data[32..].fill(0);
+        assert!(keys.open(&response, &report_data).is_err());
+    }
+
+    #[test]
+    fn refuses_an_unknown_kem() {
+        let keys = SealingKeyRequestKeys::generate();
+        let (mut response, report_data) = xwing_response(&keys);
+        response.kem = "mlkem1024".into();
+        assert!(keys.open(&response, &report_data).is_err());
+    }
 
     /// A host API answering one request with `status` and a JSON `body`.
     fn host(status: u16, body: String) -> HostApi {
