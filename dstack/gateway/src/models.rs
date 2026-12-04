@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use dstack_gateway_rpc::{AcmeInfoResponse, ProxyAccelStatus, StatusResponse};
+use dstack_gateway_rpc::{
+    wg_preshared_key::WgPresharedKey, AcmeInfoResponse, ProxyAccelStatus, StatusResponse,
+};
 use rinja::Template;
 use std::{
     net::Ipv4Addr,
@@ -76,6 +78,9 @@ pub struct InstanceInfo {
     /// by the CVM at registration. Absent for a legacy CVM, whose listener
     /// needs none.
     pub agent_token: Option<String>,
+    /// WireGuard pre-shared key for this peer, which the CVM was told to use.
+    /// `None` renders no `PresharedKey`. Its `Debug` is redacted.
+    pub wg_preshared_key: Option<WgPresharedKey>,
     pub connections: Arc<AtomicU64>,
 }
 
@@ -102,6 +107,12 @@ pub struct ReportedCapabilities {
     /// (a legacy CVM, or one that could not mint one yet) does not erase a
     /// token a previous registration supplied.
     pub agent_token: Option<String>,
+    /// WireGuard pre-shared key to store for the instance, already filtered by
+    /// the cluster's policy. Unlike the fields above, `None` is not "nothing
+    /// to say": it clears the stored key, because the registration's response
+    /// tells the CVM to set exactly what is stored, and the debug path, whose
+    /// client sets none, must not leave one behind either.
+    pub wg_preshared_key: Option<WgPresharedKey>,
 }
 
 impl From<Option<PortPolicy>> for ReportedCapabilities {
@@ -112,6 +123,7 @@ impl From<Option<PortPolicy>> for ReportedCapabilities {
             port_policy,
             health_check: None,
             agent_token: None,
+            wg_preshared_key: None,
         }
     }
 }
@@ -487,6 +499,8 @@ impl<C: Counting> Drop for EnteredCounter<C> {
 pub struct WgPeer<'a> {
     pub public_key: &'a str,
     pub ip: Ipv4Addr,
+    /// Base64, rendered from a validated [`WgPresharedKey`] only.
+    pub preshared_key: Option<String>,
 }
 
 #[derive(Template)]
