@@ -85,7 +85,7 @@ listen_port = {o["proxy_port"]}
 workers = {o.get("workers", "2")}
 max_connections_per_app = 0
 buffer_size = 65536
-tls_versions = ["1.2"]
+tls_versions = ["1.2", "1.3"]
 thread_per_core = {o.get("tpc", "true")}
 connection_rebalance = {o.get("rebalance", "true")}
 
