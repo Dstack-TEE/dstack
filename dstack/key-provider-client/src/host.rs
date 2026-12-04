@@ -11,26 +11,37 @@ use tokio::{
     net::TcpStream,
 };
 
-#[derive(Serialize, Deserialize)]
-struct QuoteRequest<'a> {
-    quote: &'a [u8],
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QuoteRequest {
+    pub quote: Vec<u8>,
+    /// The guest's X-Wing public key, bound to the quote by
+    /// `report_data[32..64]`. Old providers ignore it and answer with a legacy
+    /// sealed box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing_public_key: Option<Vec<u8>>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct QuoteResponse {
     pub encrypted_key: Vec<u8>,
     pub provider_quote: Vec<u8>,
+    /// How `encrypted_key` is sealed: empty for the legacy libsodium sealed
+    /// box, or [`crate::sealing::KEM_XWING`].
+    #[serde(default)]
+    pub kem: String,
+    /// The HPKE encapsulated key; empty for the legacy format.
+    #[serde(default)]
+    pub enc: Vec<u8>,
 }
 
-pub async fn get_key(quote: Vec<u8>, address: IpAddr, port: u16) -> Result<QuoteResponse> {
-    if quote.len() > 1024 * 1024 {
+pub async fn get_key(request: &QuoteRequest, address: IpAddr, port: u16) -> Result<QuoteResponse> {
+    if request.quote.len() > 1024 * 1024 {
         bail!("Quote is too long");
     }
     let mut tcp_stream = TcpStream::connect((address, port))
         .await
         .context("Failed to connect to key provider")?;
-    let payload = QuoteRequest { quote: &quote };
-    let serialized = serde_json::to_vec(&payload)?;
+    let serialized = serde_json::to_vec(request)?;
     let length = serialized.len() as u32;
     tcp_stream
         .write_all(&length.to_be_bytes())

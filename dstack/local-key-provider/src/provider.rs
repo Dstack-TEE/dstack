@@ -6,14 +6,13 @@ use dcap_qvl::{
     collateral::CollateralClient,
     quote::{Quote, TDReport10},
 };
-use sha2::{Digest, Sha256};
 use tracing::{debug, info};
 
 use crate::{
-    crypto::{derive_key, public_key, seal},
+    crypto::{derive_key, seal_key},
     error::ProviderError,
     gramine,
-    protocol::QuoteResponse,
+    protocol::{QuoteRequest, QuoteResponse},
 };
 
 pub struct KeyProvider {
@@ -28,7 +27,8 @@ impl KeyProvider {
         Ok(Self { collateral })
     }
 
-    pub async fn provision(&self, raw_tdx_quote: &[u8]) -> Result<QuoteResponse, ProviderError> {
+    pub async fn provision(&self, request: &QuoteRequest) -> Result<QuoteResponse, ProviderError> {
+        let raw_tdx_quote = &request.quote;
         info!(quote_len = raw_tdx_quote.len(), "processing TDX quote");
         let tdx_report = self.verify_tdx_quote(raw_tdx_quote).await?;
         let tdx_quote = parse_quote("TDX", raw_tdx_quote)?;
@@ -43,17 +43,19 @@ impl KeyProvider {
         let sealing_key = gramine::sealing_key()?;
         let measurements = measurements(&tdx_report);
         let derived_key = derive_key(&sealing_key, &measurements);
-        let recipient = public_key(&tdx_report.report_data)?;
-        let encrypted_key = seal(&derived_key, &recipient)?;
+        let sealed = seal_key(
+            &derived_key,
+            &tdx_report.report_data,
+            request.xwing_public_key.as_deref(),
+        )?;
+        let provider_quote = gramine::quote(&sealed.report_data)?;
 
-        let mut report_data = [0_u8; 64];
-        report_data[..32].copy_from_slice(&Sha256::digest(&encrypted_key));
-        let provider_quote = gramine::quote(&report_data)?;
-
-        info!("sealing key provisioned successfully");
+        info!(kem = %sealed.kem, "sealing key provisioned successfully");
         Ok(QuoteResponse {
-            encrypted_key,
+            encrypted_key: sealed.encrypted_key,
             provider_quote,
+            kem: sealed.kem,
+            enc: sealed.enc,
         })
     }
 
