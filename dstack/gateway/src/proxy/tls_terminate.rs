@@ -319,39 +319,6 @@ impl Proxy {
         .context("failed to accept tls connection")
     }
 
-    /// Accept a TLS connection and hand the socket over to kernel TLS.
-    ///
-    /// The handshake still runs in rustls; afterwards the negotiated keys are
-    /// installed into the kernel TLS ULP so record encryption happens there.
-    /// The inner IO must be wrapped in `CorkStream` because that is the only
-    /// way to drain a rustls stream cleanly at a record boundary.
-    async fn tls_accept_ktls(
-        &self,
-        inbound: TcpStream,
-        buffer: Vec<u8>,
-        h2: bool,
-    ) -> Result<ktls::KtlsStream<MergedStream>> {
-        let stream = ktls::CorkStream::new(MergedStream {
-            buffer,
-            buffer_cursor: 0,
-            inbound,
-        });
-        let acceptor = if h2 {
-            &self.h2_acceptor
-        } else {
-            &self.acceptor
-        };
-        let tls_stream = timeout(
-            self.config.proxy.timeouts.handshake,
-            acceptor.accept(stream),
-        )
-        .await
-        .context("handshake timeout")?
-        .context("failed to accept tls connection")?;
-        super::stats::record_ktls_offload(ktls::config_ktls_server(tls_stream).await)
-            .context("failed to enable kernel TLS")
-    }
-
     pub(super) async fn proxy(
         &self,
         inbound: TcpStream,
@@ -394,7 +361,15 @@ impl Proxy {
                 )
                 .await;
             }
-            let tls_stream = self.tls_accept_ktls(inbound, buffer, h2).await?;
+            let tls_stream = self.tls_accept_corked(inbound, buffer, h2).await?;
+            let tls_stream = match offload_to_kernel(tls_stream).await? {
+                Offload::Kernel(stream) => stream,
+                Offload::Declined(stream) => {
+                    return self
+                        .relay_to_app(stream, addresses, port, app_id, pp_header, log)
+                        .await;
+                }
+            };
             if let Some(splice) = splice {
                 // With kTLS the socket carries plaintext from userspace's point
                 // of view, so the payload can be relayed with splice and never
@@ -516,6 +491,36 @@ impl Proxy {
         .context("bridge error")?;
         Ok(())
     }
+}
+
+/// Outcome of handing a TLS connection to the kernel.
+pub(super) enum Offload<IO: std::os::fd::AsRawFd> {
+    Kernel(ktls::KtlsStream<IO>),
+    /// The kernel refused the TLS ULP; the rustls stream is intact and is
+    /// served in userspace.
+    Declined(Box<TlsStream<ktls::CorkStream<IO>>>),
+}
+
+/// Hand an accepted TLS connection over to kernel TLS.
+///
+/// The kernel attaches the TLS ULP only to an established socket. Under TLS 1.3
+/// a client can finish the handshake, send its request and half-close before we
+/// get here, so the ULP is attached while the rustls stream is still intact and
+/// a refusal keeps the connection in userspace instead of dropping it.
+pub(super) async fn offload_to_kernel<IO>(
+    tls: TlsStream<ktls::CorkStream<IO>>,
+) -> Result<Offload<IO>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsRawFd + ktls::AsyncReadReady,
+{
+    if let Err(err) = ktls::setup_ulp(tls.get_ref().0.io.as_raw_fd()) {
+        super::stats::record_ktls_offload::<(), _>(Err(())).ok();
+        debug!("kernel refused the TLS ULP, staying in userspace: {err}");
+        return Ok(Offload::Declined(Box::new(tls)));
+    }
+    super::stats::record_ktls_offload(ktls::config_ktls_server(tls).await)
+        .map(Offload::Kernel)
+        .context("failed to switch connection to kernel TLS")
 }
 
 /// Give up the raw socket *and* anything still buffered in front of it.
