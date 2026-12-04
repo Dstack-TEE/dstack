@@ -20,7 +20,7 @@ If any of these fail, the cryptographic proof won't verify.
 
 - [dstack-verifier](https://github.com/Dstack-TEE/dstack/tree/next/dstack/verifier) - HTTP service with `/verify` endpoint, also runs as CLI
 - [dcap-qvl](https://github.com/Phala-Network/dcap-qvl) - Open source quote verification library (Rust, Python, JS/WASM, CLI)
-- [SDKs](../sdk/) - JavaScript and Python SDKs include `replayRtmrs()` for local RTMR verification
+- [SDKs](../sdk/) - Client SDKs plus verification helpers such as [`sdk/go/ratls`](../sdk/go/ratls/) (Go RA-TLS and RTMR3 verification) and [`sdk/verifier-wasm`](../sdk/verifier-wasm/README.md) (TDX Lite OS measurement verification)
 
 ## Platform-Specific Verification
 
