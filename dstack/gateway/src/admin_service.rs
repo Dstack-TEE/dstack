@@ -24,7 +24,7 @@ use dstack_gateway_rpc::{
     SetCertbotConfigRequest, SetDefaultDnsCredentialRequest, SetInstancePortPolicyRequest,
     SetInstanceReadyRequest, SetNodeStatusRequest, SetNodeUrlRequest, SetTombstoneGcConfigRequest,
     StatusResponse, StoreSyncStatus, TombstoneGcConfigResponse, UpdateDnsCredentialRequest,
-    WaveKvStatusResponse, WgKeyProofConfig, ZtDomainCertStatus,
+    WaveKvStatusResponse, WgKeyProofConfig, WgPresharedKeyConfig, ZtDomainCertStatus,
     ZtDomainConfig as ProtoZtDomainConfig, ZtDomainInfo,
 };
 use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
@@ -36,8 +36,8 @@ use crate::{
     distributed_certbot::MAX_RENEW_TIMEOUT_SECS,
     kv::{
         import::Rejection, CertData, DnsCredential, DnsProvider, GlobalCertbotConfig,
-        GlobalTombstoneGcConfig, GlobalWgKeyProofConfig, NodeStatus, PortFlags, PortPolicy,
-        ZtDomainConfig,
+        GlobalTombstoneGcConfig, GlobalWgKeyProofConfig, GlobalWgPresharedKeyConfig, NodeStatus,
+        PortFlags, PortPolicy, ZtDomainConfig,
     },
     main_service::Proxy,
     models::PortPolicyView,
@@ -941,6 +941,28 @@ impl AdminRpc for AdminRpcHandler {
         }
         .await;
         self.audit("set_wg_key_proof_config", &subject, result)
+    }
+
+    // ==================== WireGuard Pre-Shared Key Policy ====================
+
+    async fn get_wg_preshared_key_config(self) -> Result<WgPresharedKeyConfig> {
+        let stored = self.state.kv_store().get_wg_preshared_key_config()?;
+        Ok(WgPresharedKeyConfig {
+            use_preshared_keys: stored.is_some_and(|c| c.use_preshared_keys),
+        })
+    }
+
+    async fn set_wg_preshared_key_config(self, request: WgPresharedKeyConfig) -> Result<()> {
+        let subject = format!("use_preshared_keys {}", request.use_preshared_keys);
+        let result = async {
+            let config = GlobalWgPresharedKeyConfig {
+                use_preshared_keys: request.use_preshared_keys,
+            };
+            self.state.kv_store().set_wg_preshared_key_config(&config)?;
+            Ok(())
+        }
+        .await;
+        self.audit("set_wg_preshared_key_config", &subject, result)
     }
 
     async fn set_instance_port_policy(self, request: SetInstancePortPolicyRequest) -> Result<()> {

@@ -567,6 +567,7 @@ fn register_instances(proxy: &mut ProxyState, app: &str, count: usize, health_ch
                     port_policy: Some(policy(false, &[])),
                     health_check: Some(health_check),
                     agent_token: None,
+                    wg_preshared_key: None,
                 },
             )
             .unwrap();
@@ -861,6 +862,7 @@ async fn a_published_record_carries_the_declaration_and_not_the_gate() {
                     port_policy: Some(policy(false, &[])),
                     health_check: Some(true),
                     agent_token: None,
+                    wg_preshared_key: None,
                 },
             )
             .unwrap();
@@ -1086,6 +1088,7 @@ async fn both_operator_overrides_survive_the_ip_rebuild_path() {
                 port_policy: Some(policy(false, &[])),
                 health_check: Some(false),
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .unwrap();
@@ -1225,6 +1228,7 @@ async fn a_capability_change_arriving_through_kv_invalidates_the_cached_selectio
             port_policy_hash: existing.port_policy_hash.clone(),
             health_check: Some(true),
             agent_token: None,
+            wg_preshared_key: None,
         }
     };
     state
@@ -1566,6 +1570,7 @@ fn re_register(
                 port_policy: Some(policy(false, &[])),
                 health_check: Some(health_check),
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .unwrap();
@@ -1753,6 +1758,7 @@ async fn a_reboot_arriving_through_kv_resets_health_on_this_node_too() {
             port_policy_hash: existing.port_policy_hash.clone(),
             health_check: Some(true),
             agent_token: None,
+            wg_preshared_key: None,
         }
     };
     state
@@ -1800,6 +1806,7 @@ async fn a_record_written_without_the_capability_field_does_not_clear_it() {
             // The older build does not know the field exists.
             health_check: None,
             agent_token: None,
+            wg_preshared_key: None,
         }
     };
     state
@@ -1955,6 +1962,7 @@ async fn a_registration_that_reports_no_capability_leaves_it_alone() {
                 port_policy: Some(policy(false, &[])),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .unwrap();
@@ -2022,6 +2030,7 @@ async fn disabling_polling_keeps_both_old_and_new_instances_eligible() {
                     port_policy: Some(policy(false, &[])),
                     health_check: Some(has_endpoint),
                     agent_token: None,
+                    wg_preshared_key: None,
                 },
             )
             .unwrap();
@@ -2179,6 +2188,7 @@ fn sync_from_peer_at(
                 port_policy_hash: String::new(),
                 health_check: Some(false),
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .unwrap();
@@ -3082,5 +3092,204 @@ mod wg_key_proof_policy {
                 .require_key_proof
         );
         assert!(state.require_wg_key_proof());
+    }
+}
+
+mod wg_preshared_key_policy {
+    use super::*;
+    use crate::kv::GlobalWgPresharedKeyConfig;
+
+    fn psk(byte: u8) -> WgPresharedKey {
+        WgPresharedKey::from_bytes(&[byte; 32]).unwrap()
+    }
+
+    fn with_psk(key: Option<WgPresharedKey>) -> ReportedCapabilities {
+        ReportedCapabilities {
+            wg_preshared_key: key,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_key_is_stored_only_when_the_policy_is_on() {
+        let sent = [9u8; 32];
+        assert_eq!(wg_preshared_key_to_store(false, &sent).unwrap(), None);
+        assert_eq!(
+            wg_preshared_key_to_store(true, &sent).unwrap(),
+            Some(psk(9))
+        );
+        // A CVM that predates the field.
+        assert_eq!(wg_preshared_key_to_store(true, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_malformed_key_is_refused_whatever_the_policy() {
+        for enabled in [false, true] {
+            assert!(wg_preshared_key_to_store(enabled, &[9; 16]).is_err());
+            assert!(wg_preshared_key_to_store(enabled, &[0; 32]).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stored_policy_decides_and_a_corrupt_one_uses_keys() {
+        let state = create_test_state().await;
+        assert!(!state.use_wg_preshared_keys(), "absent means off");
+        for use_preshared_keys in [true, false] {
+            state
+                .kv_store
+                .set_wg_preshared_key_config(&GlobalWgPresharedKeyConfig { use_preshared_keys })
+                .unwrap();
+            assert_eq!(state.use_wg_preshared_keys(), use_preshared_keys);
+        }
+        state
+            .kv_store
+            .persistent()
+            .write()
+            .put(
+                crate::kv::keys::GLOBAL_WG_PRESHARED_KEY_CONFIG.to_string(),
+                b"not-messagepack".to_vec(),
+            )
+            .unwrap();
+        assert!(state.use_wg_preshared_keys());
+    }
+
+    #[tokio::test]
+    async fn admin_set_and_get_round_trip() {
+        use crate::admin_service::AdminRpcHandler;
+        use dstack_gateway_rpc::{admin_server::AdminRpc, WgPresharedKeyConfig};
+
+        let state = create_test_state().await;
+        let admin = || {
+            AdminRpcHandler::construct(CallContext::builder().state(&state.proxy).build()).unwrap()
+        };
+        let get = || async { admin().get_wg_preshared_key_config().await.unwrap() };
+        assert!(!get().await.use_preshared_keys);
+        admin()
+            .set_wg_preshared_key_config(WgPresharedKeyConfig {
+                use_preshared_keys: true,
+            })
+            .await
+            .unwrap();
+        assert!(get().await.use_preshared_keys);
+        assert!(state.use_wg_preshared_keys());
+    }
+
+    /// The response tells the CVM to set exactly what the record holds, so a
+    /// registration without a key -- policy turned off, or the debug path --
+    /// has to clear one an earlier registration stored.
+    #[tokio::test]
+    async fn the_response_follows_what_each_registration_stored() {
+        let state = create_test_state().await;
+        let key = test_pubkey("psk-instance");
+        let register = |caps| {
+            state
+                .do_register_cvm("app", "psk-instance", &key, "compose", caps)
+                .unwrap()
+                .wg
+                .unwrap()
+                .use_preshared_key
+        };
+        let stored = || {
+            state.lock().state.instances["psk-instance"]
+                .wg_preshared_key
+                .clone()
+        };
+
+        assert!(register(with_psk(Some(psk(1)))));
+        assert_eq!(stored(), Some(psk(1)));
+        let record = state.kv_store.load_all_instances().decoded["psk-instance"].clone();
+        assert_eq!(record.wg_preshared_key, Some(psk(1)));
+
+        // A new key replaces the old one.
+        assert!(register(with_psk(Some(psk(2)))));
+        assert_eq!(stored(), Some(psk(2)));
+
+        assert!(!register(Default::default()));
+        assert_eq!(stored(), None);
+        let record = state.kv_store.load_all_instances().decoded["psk-instance"].clone();
+        assert_eq!(record.wg_preshared_key, None);
+    }
+
+    /// Every node renders the key from the replicated record.
+    #[tokio::test]
+    async fn a_key_arriving_through_kv_is_rendered() {
+        let state = create_test_state().await;
+        state
+            .lock()
+            .new_client_by_id(
+                "synced",
+                "app",
+                &test_pubkey("synced"),
+                "",
+                Default::default(),
+            )
+            .unwrap();
+        assert!(!state
+            .lock()
+            .generate_wg_config()
+            .unwrap()
+            .contains("PresharedKey"));
+
+        let mut record = state.kv_store.load_all_instances().decoded["synced"].clone();
+        record.wg_preshared_key = Some(psk(3));
+        state.kv_store.sync_instance("synced", &record).unwrap();
+        reload_instances_from_kv_store(&state.proxy, &state.kv_store).unwrap();
+        let rendered = state.lock().generate_wg_config().unwrap();
+        assert!(
+            rendered.contains(&format!("PresharedKey = {}\n", psk(3).to_base64())),
+            "{rendered}"
+        );
+    }
+
+    /// A record without a key encodes as before, so older builds and the
+    /// records they wrote see no difference.
+    #[test]
+    fn a_record_without_a_key_does_not_carry_the_field() {
+        let record = InstanceRecord {
+            app_id: "app".into(),
+            ip: Ipv4Addr::new(10, 0, 0, 2),
+            public_key: test_pubkey("record"),
+            reg_time: 0,
+            port_policy: None,
+            port_policy_hash: String::new(),
+            health_check: Some(false),
+            agent_token: None,
+            wg_preshared_key: None,
+        };
+        let encoded = crate::kv::encode(&record).unwrap();
+        assert!(!encoded
+            .windows(b"wg_preshared_key".len())
+            .any(|w| w == b"wg_preshared_key"));
+        let with_key = InstanceRecord {
+            wg_preshared_key: Some(psk(4)),
+            ..record
+        };
+        let decoded: InstanceRecord =
+            crate::kv::decode(&crate::kv::encode(&with_key).unwrap()).unwrap();
+        assert_eq!(decoded, with_key);
+    }
+
+    #[tokio::test]
+    async fn test_config_with_preshared_key() {
+        let state = create_test_state().await;
+        for (index, key) in [Some(psk(5)), None].into_iter().enumerate() {
+            let mut info = state
+                .lock()
+                .new_client_by_id(
+                    &format!("psk-id-{index}"),
+                    &format!("psk-app-{index}"),
+                    &test_pubkey(&format!("psk-pubkey-{index}")),
+                    "",
+                    with_psk(key),
+                )
+                .unwrap();
+            info.reg_time = SystemTime::UNIX_EPOCH;
+            if index == 0 {
+                // The key itself must not appear in debug output.
+                insta::assert_debug_snapshot!(info);
+            }
+        }
+        let wg_config = state.lock().generate_wg_config().unwrap();
+        insta::assert_snapshot!(wg_config);
     }
 }

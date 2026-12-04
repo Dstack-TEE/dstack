@@ -1,0 +1,19 @@
+---
+source: gateway/src/main_service/tests.rs
+expression: wg_config
+---
+[Interface]
+PrivateKey = 
+ListenPort = 51820
+
+
+[Peer]
+PublicKey = cHNrLXB1YmtleS0wcHNrLXB1YmtleS0wcHNrLXB1Yms=
+PresharedKey = BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=
+AllowedIPs = 10.0.0.2/32
+PersistentKeepalive = 25
+
+[Peer]
+PublicKey = cHNrLXB1YmtleS0xcHNrLXB1YmtleS0xcHNrLXB1Yms=
+AllowedIPs = 10.0.0.3/32
+PersistentKeepalive = 25

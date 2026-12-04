@@ -58,6 +58,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use certbot::ChallengeKind;
+use dstack_gateway_rpc::wg_preshared_key::WgPresharedKey;
 
 use crate::models::InstanceInfo;
 use crate::time::{encode_ts, now_secs};
@@ -139,6 +140,13 @@ pub struct InstanceRecord {
     /// a pre-field record has to read as "not known", not "empty token".
     #[serde(default)]
     pub agent_token: Option<String>,
+    /// WireGuard pre-shared key every node renders for this peer. Present only
+    /// when the registering node told the CVM to use it (see
+    /// [`GlobalWgPresharedKeyConfig`]), so it always matches what the CVM set.
+    ///
+    /// Skipped when absent, so a record without one encodes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_preshared_key: Option<WgPresharedKey>,
 }
 
 /// What an operator has said about an instance's ports, under
@@ -203,6 +211,7 @@ impl From<&InstanceInfo> for InstanceRecord {
             // outlive the instance that earned it.
             health_check: Some(info.health_check()),
             agent_token: info.agent_token.clone(),
+            wg_preshared_key: info.wg_preshared_key.clone(),
         }
     }
 }
@@ -482,6 +491,19 @@ pub struct GlobalWgKeyProofConfig {
     pub require_key_proof: bool,
 }
 
+/// WireGuard pre-shared key policy (stored in KV, synced across nodes).
+///
+/// Read only at registration: the registering node decides whether the
+/// instance record carries the CVM's key and tells the CVM the same, so every
+/// node renders what the CVM was told and a toggle reaches each CVM at its
+/// next registration instead of cutting tunnels off at once. An absent record
+/// means "off"; a corrupt one means "on".
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalWgPresharedKeyConfig {
+    /// Use the pre-shared key a CVM sends at registration.
+    pub use_preshared_keys: bool,
+}
+
 // Key prefixes and builders
 pub mod keys {
     use super::NodeId;
@@ -508,6 +530,7 @@ pub mod keys {
     pub const GLOBAL_CERTBOT_CONFIG: &str = "global/certbot_config";
     pub const GLOBAL_TOMBSTONE_GC_CONFIG: &str = "global/tombstone_gc_config";
     pub const GLOBAL_WG_KEY_PROOF_CONFIG: &str = "global/wg_key_proof_config";
+    pub const GLOBAL_WG_PRESHARED_KEY_CONFIG: &str = "global/wg_preshared_key_config";
     pub const GLOBAL_ACME_CREDENTIALS: &str = "global/acme_credentials";
     pub const GLOBAL_ACME_ATTESTATION: &str = "global/acme_attestation";
     pub const GLOBAL_ACME_ROTATION_LOCK: &str = "global/acme_rotation_lock";
@@ -1713,6 +1736,26 @@ impl KvStore {
     pub fn set_wg_key_proof_config(&self, config: &GlobalWgKeyProofConfig) -> Result<()> {
         self.persistent.write().put_encoded(
             keys::GLOBAL_WG_KEY_PROOF_CONFIG.to_string(),
+            config,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Get the WireGuard pre-shared key policy, if an operator has stored one.
+    ///
+    /// `None` means "off". A corrupt record is an error, which registration
+    /// reads as "on" (see `ProxyInner::use_wg_preshared_keys`).
+    pub fn get_wg_preshared_key_config(&self) -> Result<Option<GlobalWgPresharedKeyConfig>> {
+        self.persistent
+            .read()
+            .decode_strict(keys::GLOBAL_WG_PRESHARED_KEY_CONFIG)
+    }
+
+    /// Store the WireGuard pre-shared key policy, replicating it to every node.
+    pub fn set_wg_preshared_key_config(&self, config: &GlobalWgPresharedKeyConfig) -> Result<()> {
+        self.persistent.write().put_encoded(
+            keys::GLOBAL_WG_PRESHARED_KEY_CONFIG.to_string(),
             config,
             true,
         )?;
@@ -2925,6 +2968,7 @@ mod value_encoding_tests {
                 port_policy_hash: String::new(),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .expect("sync should succeed");
@@ -3200,6 +3244,7 @@ mod corruption_tests {
                 port_policy_hash: String::new(),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .expect("seed");
@@ -3671,6 +3716,7 @@ mod corruption_tests {
                     port_policy_hash: String::new(),
                     health_check: None,
                     agent_token: None,
+                    wg_preshared_key: None,
                 },
             )
             .expect("sync should succeed");
@@ -3858,6 +3904,7 @@ mod tombstone_gc_tests {
                 port_policy_hash: String::new(),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .expect("seed");
