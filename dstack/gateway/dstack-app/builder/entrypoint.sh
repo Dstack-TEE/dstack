@@ -109,7 +109,7 @@ endpoint = "$WG_ENDPOINT"
 
 [core.proxy]
 tls_crypto_provider = "aws-lc-rs"
-tls_versions = ["1.2"]
+tls_versions = ["1.2", "1.3"]
 listen_addr = "0.0.0.0"
 listen_port = "${PROXY_LISTEN_PORT:-443}"
 connect_top_n = 3

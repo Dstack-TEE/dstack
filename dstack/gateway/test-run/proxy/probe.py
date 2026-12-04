@@ -29,9 +29,9 @@ def tls_context() -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    # The gateway ships TLS 1.2 by default; pin it so a version change shows up
+    # The gateway negotiates TLS 1.3 by default; pin it so a version change shows up
     # as a config diff rather than as a mystery here.
-    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     # Ragged EOF is one of the things under test, so never paper over it.
     return ctx
 
