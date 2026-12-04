@@ -2457,6 +2457,7 @@ dependencies = [
  "host-api",
  "hpke",
  "k256",
+ "key-provider-client",
  "libc",
  "lspci",
  "nvattest",
