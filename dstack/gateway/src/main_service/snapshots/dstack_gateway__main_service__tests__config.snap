@@ -1,6 +1,5 @@
 ---
 source: gateway/src/main_service/tests.rs
-assertion_line: 65
 expression: info
 ---
 InstanceInfo {
@@ -21,5 +20,6 @@ InstanceInfo {
         state: Ungated,
     },
     agent_token: None,
+    wg_preshared_key: None,
     connections: 0,
 }
