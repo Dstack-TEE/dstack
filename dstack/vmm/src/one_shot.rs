@@ -114,11 +114,12 @@ pub async fn run_one_shot(
     };
 
     let vm_work_dir = VmWorkDir::new(&workdir_path);
-    if vm_work_dir.uses_sealed_env(&vm_config.encrypted_env, &vm_config.sealed_env)?
-        && !image.info.sealed_env
-    {
-        anyhow::bail!("image {:?} does not support sealed_env; provide encrypted_env or choose a compatible image", manifest.image);
-    }
+    vm_work_dir.ensure_env_supported(
+        &manifest.image,
+        &image.info,
+        &vm_config.encrypted_env,
+        &vm_config.sealed_env,
+    )?;
     fs::create_dir_all(&workdir_path)
         .with_context(|| format!("failed to create workdir: {}", workdir_path.display()))?;
 
