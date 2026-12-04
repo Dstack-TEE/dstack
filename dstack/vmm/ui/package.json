@@ -10,7 +10,7 @@
     "test": "DSTACK_UI_OUT=dist/index.html npm run build && node --test tests/*.test.cjs"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "protobufjs": "^8.8.1",
     "protobufjs-cli": "^2.7.1",
     "typescript": "^7.0.2"
