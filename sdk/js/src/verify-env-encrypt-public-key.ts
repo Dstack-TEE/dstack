@@ -127,6 +127,38 @@ export function verifyEnvEncryptPublicKeyLegacy(
   return recoverSigner(keccak_256(message), signature)
 }
 
+function verifySealedEnvKey(
+  prefix: string,
+  keySize: number,
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  appId: string,
+  rootEpoch: number,
+  appEpoch: number,
+  timestamp: bigint | number,
+  options?: VerifyOptions,
+): string | null {
+  if (publicKey.length !== keySize || signature.length !== 65) return null
+  if ([rootEpoch, appEpoch].some((epoch) => !Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff)) return null
+  const app = hexToBytes(appId)
+  if (!app || app.length !== 20) return null
+  if (typeof timestamp === 'number' && !Number.isSafeInteger(timestamp)) return null
+  const ts = BigInt(timestamp)
+  if (ts < 0n || ts > 0xffffffffffffffffn) return null
+  const maxAge = options?.maxAgeSeconds ?? DEFAULT_MAX_AGE_SECONDS
+  if (!Number.isSafeInteger(maxAge) || maxAge < 0) return null
+  const age = BigInt(Math.floor(Date.now() / 1000)) - ts
+  if (age < -60n || age > BigInt(maxAge)) return null
+  return recoverSigner(keccak_256(concat(
+    new TextEncoder().encode(prefix),
+    app,
+    bigintToBeBytes(BigInt(rootEpoch), 4),
+    bigintToBeBytes(BigInt(appEpoch), 4),
+    publicKey,
+    bigintToBeBytes(ts, 8),
+  )), signature)
+}
+
 /**
  * Recover the epoch root signer of a SealedEnv public-key response.
  * Compare the returned key with a trusted rootEpoch(epoch).k256Pubkey or pin.
@@ -140,23 +172,22 @@ export function verifySealedEnvPublicKey(
   timestamp: bigint | number,
   options?: VerifyOptions,
 ): string | null {
-  if (publicKey.length !== 32 || signature.length !== 65) return null
-  if ([rootEpoch, appEpoch].some((epoch) => !Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff)) return null
-  const app = hexToBytes(appId)
-  if (!app || app.length !== 20) return null
-  if (typeof timestamp === 'number' && !Number.isSafeInteger(timestamp)) return null
-  const ts = BigInt(timestamp)
-  if (ts < 0n || ts > 0xffffffffffffffffn) return null
-  const maxAge = options?.maxAgeSeconds ?? DEFAULT_MAX_AGE_SECONDS
-  if (!Number.isSafeInteger(maxAge) || maxAge < 0) return null
-  const age = BigInt(Math.floor(Date.now() / 1000)) - ts
-  if (age < -60n || age > BigInt(maxAge)) return null
-  return recoverSigner(keccak_256(concat(
-    new TextEncoder().encode('dstack-sealed-env-pubkey-v1:'),
-    app,
-    bigintToBeBytes(BigInt(rootEpoch), 4),
-    bigintToBeBytes(BigInt(appEpoch), 4),
-    publicKey,
-    bigintToBeBytes(ts, 8),
-  )), signature)
+  return verifySealedEnvKey('dstack-sealed-env-pubkey-v1:', 32, publicKey, signature, appId, rootEpoch, appEpoch, timestamp, options)
+}
+
+/**
+ * Recover the epoch root signer of a response's `xwing_public_key` from its
+ * `xwing_signature`, for {@link sealEnvV2}. Compare the returned key with a
+ * trusted rootEpoch(epoch).k256Pubkey or pin.
+ */
+export function verifySealedEnvPublicKeyV2(
+  xwingPublicKey: Uint8Array,
+  xwingSignature: Uint8Array,
+  appId: string,
+  rootEpoch: number,
+  appEpoch: number,
+  timestamp: bigint | number,
+  options?: VerifyOptions,
+): string | null {
+  return verifySealedEnvKey('dstack-sealed-env-pubkey-v2:', 1216, xwingPublicKey, xwingSignature, appId, rootEpoch, appEpoch, timestamp, options)
 }
