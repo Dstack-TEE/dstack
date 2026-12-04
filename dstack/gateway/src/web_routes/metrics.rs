@@ -11,7 +11,10 @@ use rocket::State;
 use crate::{
     main_service::Proxy,
     metrics::{self, PeerSnapshot, Snapshot, StoreSnapshot},
-    proxy::{stats::accel_status, NUM_CONNECTIONS},
+    proxy::{
+        stats::{accel_status, key_exchanges},
+        NUM_CONNECTIONS,
+    },
 };
 
 pub fn render(state: &State<Proxy>) -> String {
@@ -26,6 +29,7 @@ fn sample(state: &State<Proxy>) -> Snapshot {
 
     let kv_store = state.kv_store().clone();
     let accel = accel_status(&state.config.proxy);
+    let (tls_kx_post_quantum, tls_kx_classical) = key_exchanges();
 
     // The public data path takes this lock on every connection, so the scrape
     // holds it for one O(1) count and nothing else.
@@ -71,6 +75,8 @@ fn sample(state: &State<Proxy>) -> Snapshot {
         nodes_total,
         nodes_active,
         accel,
+        tls_kx_post_quantum,
+        tls_kx_classical,
         stores,
         cert_not_after,
         node_last_seen,

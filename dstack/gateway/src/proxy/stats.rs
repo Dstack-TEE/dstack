@@ -19,6 +19,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dstack_gateway_rpc::ProxyAccelStatus;
+use tokio_rustls::rustls::{crypto::SupportedKxGroup, NamedGroup};
 
 use crate::config::{EngageAfter, ProxyConfig};
 
@@ -35,6 +36,11 @@ static SPLICE_ENGAGED: AtomicU64 = AtomicU64::new(0);
 /// gateway is indistinguishable from one that was never configured for kTLS,
 /// because both end up with `ProxyConfig::ktls` unset.
 static KTLS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+/// Completed TLS handshakes whose key exchange includes ML-KEM, and those
+/// whose key exchange is classical only and so open to harvest-now,
+/// decrypt-later.
+static TLS_KX_POST_QUANTUM: AtomicU64 = AtomicU64::new(0);
+static TLS_KX_CLASSICAL: AtomicU64 = AtomicU64::new(0);
 
 /// Record that the kernel cannot do kTLS, so the reported mode can say why it
 /// is off rather than just that it is.
@@ -59,6 +65,29 @@ pub(crate) fn record_ktls_offload<T, E>(result: Result<T, E>) -> Result<T, E> {
 /// Record that one connection started splice relaying.
 pub(crate) fn record_splice_engaged() {
     SPLICE_ENGAGED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record the key exchange group one TLS handshake negotiated.
+pub(crate) fn record_key_exchange(group: Option<&dyn SupportedKxGroup>) {
+    let counter = match group.map(|group| group.name()) {
+        Some(
+            NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::MLKEM512
+            | NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024,
+        ) => &TLS_KX_POST_QUANTUM,
+        _ => &TLS_KX_CLASSICAL,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(post_quantum, classical)` handshake counts since start.
+pub(crate) fn key_exchanges() -> (u64, u64) {
+    (
+        TLS_KX_POST_QUANTUM.load(Ordering::Relaxed),
+        TLS_KX_CLASSICAL.load(Ordering::Relaxed),
+    )
 }
 
 /// Snapshot the effective acceleration state for the `Status` RPC.
