@@ -416,8 +416,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_key_returns_a_two_link_chain_for_both_algorithms() {
-        for algorithm in ["secp256k1", "ed25519"] {
+    async fn get_key_returns_a_two_link_chain_for_every_algorithm() {
+        for algorithm in ["secp256k1", "ed25519", "ml-dsa-65", "ml-dsa-87"] {
             let (state, _guard) = state().await;
             let key = V1RpcHandler::new(state)
                 .get_key(get_key_request("storage-encryption", algorithm))
@@ -490,10 +490,42 @@ mod tests {
         assert_eq!(derived.verifying_key().to_bytes().to_vec(), ed.public_key);
     }
 
+    /// An app expands the returned ML-DSA seed itself and signs with it; the
+    /// signature must verify under the returned `public_key`.
+    #[tokio::test]
+    async fn an_ml_dsa_signature_from_the_returned_seed_verifies() {
+        use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65, ML_DSA_87};
+
+        let (state, _guard) = state().await;
+        for (name, algorithm, verification) in [
+            ("ml-dsa-65", keys::Algorithm::MlDsa65, &ML_DSA_65),
+            ("ml-dsa-87", keys::Algorithm::MlDsa87, &ML_DSA_87),
+        ] {
+            let key = V1RpcHandler::new(state.clone())
+                .get_key(get_key_request("storage-encryption", name))
+                .await
+                .unwrap();
+            let seed: [u8; 32] = key.key.as_slice().try_into().unwrap();
+            let key_pair = ra_tls::api_v1::ml_dsa_key_pair(algorithm, &seed).unwrap();
+            let mut signature = vec![0u8; key_pair.algorithm().signature_len()];
+            key_pair.sign(b"message", &mut signature).unwrap();
+            UnparsedPublicKey::new(verification, &key.public_key)
+                .verify(b"message", &signature)
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn rejects_an_empty_or_unknown_algorithm() {
         let (state, _guard) = state().await;
-        for algorithm in ["", "k256", "rsa", "secp256k1_prehashed"] {
+        for algorithm in [
+            "",
+            "k256",
+            "rsa",
+            "secp256k1_prehashed",
+            "ml-dsa-44",
+            "ML-DSA-65",
+        ] {
             let result = V1RpcHandler::new(state.clone())
                 .get_key(get_key_request("storage-encryption", algorithm))
                 .await;
