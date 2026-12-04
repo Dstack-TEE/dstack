@@ -24,9 +24,14 @@ use crate::config::{EngageAfter, ProxyConfig};
 
 /// Connections handed to the kernel's TLS ULP.
 static KTLS_OFFLOADED: AtomicU64 = AtomicU64::new(0);
-/// Connections where that handover failed. Non-zero here means connections are
-/// being dropped or truncated at the gate, not merely running unaccelerated.
+/// Connections where that handover failed: the kernel refused the ULP for an
+/// established socket (served in userspace) or installing the keys failed
+/// (dropped). Non-zero means the handover is broken, not merely that
+/// connections run unaccelerated.
 static KTLS_OFFLOAD_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Connections the peer took out of ESTABLISHED before the handover, so the
+/// kernel refused the ULP and they were served in userspace as intended.
+static KTLS_OFFLOAD_DECLINED: AtomicU64 = AtomicU64::new(0);
 /// Connections that entered a zero-copy splice relay. Counted on both paths --
 /// TLS passthrough, and terminate once kTLS has handed the socket over -- since
 /// from the relay's point of view they are the same thing.
@@ -56,6 +61,17 @@ pub(crate) fn record_ktls_offload<T, E>(result: Result<T, E>) -> Result<T, E> {
     result
 }
 
+/// Record a ULP refusal the client did not cause.
+pub(crate) fn record_ktls_offload_failed() {
+    KTLS_OFFLOAD_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a connection served in userspace because the kernel refused the ULP
+/// for a socket that was no longer established.
+pub(crate) fn record_ktls_offload_declined() {
+    KTLS_OFFLOAD_DECLINED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Record that one connection started splice relaying.
 pub(crate) fn record_splice_engaged() {
     SPLICE_ENGAGED.fetch_add(1, Ordering::Relaxed);
@@ -71,6 +87,7 @@ pub fn accel_status(config: &ProxyConfig) -> ProxyAccelStatus {
         },
         ktls_offloaded: KTLS_OFFLOADED.load(Ordering::Relaxed),
         ktls_offload_failed: KTLS_OFFLOAD_FAILED.load(Ordering::Relaxed),
+        ktls_offload_declined: KTLS_OFFLOAD_DECLINED.load(Ordering::Relaxed),
         splice_engaged: SPLICE_ENGAGED.load(Ordering::Relaxed),
     }
 }

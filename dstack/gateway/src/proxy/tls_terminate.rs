@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::{rustls, server::TlsStream, TlsAcceptor};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::cert_store::CertResolver;
 
@@ -319,39 +319,6 @@ impl Proxy {
         .context("failed to accept tls connection")
     }
 
-    /// Accept a TLS connection and hand the socket over to kernel TLS.
-    ///
-    /// The handshake still runs in rustls; afterwards the negotiated keys are
-    /// installed into the kernel TLS ULP so record encryption happens there.
-    /// The inner IO must be wrapped in `CorkStream` because that is the only
-    /// way to drain a rustls stream cleanly at a record boundary.
-    async fn tls_accept_ktls(
-        &self,
-        inbound: TcpStream,
-        buffer: Vec<u8>,
-        h2: bool,
-    ) -> Result<ktls::KtlsStream<MergedStream>> {
-        let stream = ktls::CorkStream::new(MergedStream {
-            buffer,
-            buffer_cursor: 0,
-            inbound,
-        });
-        let acceptor = if h2 {
-            &self.h2_acceptor
-        } else {
-            &self.acceptor
-        };
-        let tls_stream = timeout(
-            self.config.proxy.timeouts.handshake,
-            acceptor.accept(stream),
-        )
-        .await
-        .context("handshake timeout")?
-        .context("failed to accept tls connection")?;
-        super::stats::record_ktls_offload(ktls::config_ktls_server(tls_stream).await)
-            .context("failed to enable kernel TLS")
-    }
-
     pub(super) async fn proxy(
         &self,
         inbound: TcpStream,
@@ -394,7 +361,15 @@ impl Proxy {
                 )
                 .await;
             }
-            let tls_stream = self.tls_accept_ktls(inbound, buffer, h2).await?;
+            let tls_stream = self.tls_accept_corked(inbound, buffer, h2).await?;
+            let tls_stream = match offload_to_kernel(tls_stream).await? {
+                Offload::Kernel(stream) => stream,
+                Offload::Declined(stream) => {
+                    return self
+                        .relay_to_app(stream, addresses, port, app_id, pp_header, log)
+                        .await;
+                }
+            };
             if let Some(splice) = splice {
                 // With kTLS the socket carries plaintext from userspace's point
                 // of view, so the payload can be relayed with splice and never
@@ -516,6 +491,47 @@ impl Proxy {
         .context("bridge error")?;
         Ok(())
     }
+}
+
+/// Outcome of handing a TLS connection to the kernel.
+pub(super) enum Offload<IO: std::os::fd::AsRawFd> {
+    Kernel(ktls::KtlsStream<IO>),
+    /// The kernel refused the TLS ULP; the rustls stream is intact and is
+    /// served in userspace.
+    Declined(Box<TlsStream<ktls::CorkStream<IO>>>),
+}
+
+/// Hand an accepted TLS connection over to kernel TLS.
+///
+/// The kernel attaches the TLS ULP only to an established socket. Under TLS 1.3
+/// a client can finish the handshake, send its request and half-close before we
+/// get here, so the ULP is attached while the rustls stream is still intact and
+/// a refusal keeps the connection in userspace instead of dropping it.
+pub(super) async fn offload_to_kernel<IO>(
+    tls: TlsStream<ktls::CorkStream<IO>>,
+) -> Result<Offload<IO>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsRawFd + ktls::AsyncReadReady,
+{
+    if let Err(err) = ktls::setup_ulp(tls.get_ref().0.io.as_raw_fd()) {
+        if peer_left_established(&err) {
+            super::stats::record_ktls_offload_declined();
+            debug!("client left ESTABLISHED before kTLS handover, staying in userspace: {err}");
+        } else {
+            super::stats::record_ktls_offload_failed();
+            warn!("kernel refused the TLS ULP, staying in userspace: {err}");
+        }
+        return Ok(Offload::Declined(Box::new(tls)));
+    }
+    super::stats::record_ktls_offload(ktls::config_ktls_server(tls).await)
+        .map(Offload::Kernel)
+        .context("failed to switch connection to kernel TLS")
+}
+
+/// The kernel attaches the TLS ULP only in ESTABLISHED and reports any other
+/// state as `ENOTCONN`, so that error means the peer half-closed or reset first.
+fn peer_left_established(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOTCONN)
 }
 
 /// Give up the raw socket *and* anything still buffered in front of it.
@@ -689,6 +705,39 @@ mod tests {
         assert_eq!(&sink, b"clienthello");
         let (remainder, _socket) = stream.into_socket_parts();
         assert!(remainder.is_empty(), "got {remainder:?}");
+    }
+
+    #[test]
+    fn only_a_peer_leaving_established_counts_as_a_declined_offload() {
+        let os = io::Error::from_raw_os_error;
+        assert!(peer_left_established(&os(libc::ENOTCONN)));
+        for errno in [libc::ENOENT, libc::EEXIST, libc::EINVAL, libc::ENOPROTOOPT] {
+            assert!(!peer_left_established(&os(errno)), "errno {errno}");
+        }
+    }
+
+    /// Pins the kernel behaviour the classification relies on. Skipped where
+    /// the kernel has no TLS ULP.
+    #[tokio::test]
+    async fn the_kernel_refuses_the_ulp_once_the_client_half_closes() {
+        use std::os::fd::AsRawFd as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (established, _) = listener.accept().await.unwrap();
+        if let Err(err) = ktls::setup_ulp(established.as_raw_fd()) {
+            eprintln!("skipping: kernel has no TLS ULP: {err}");
+            return;
+        }
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut half_closed, _) = listener.accept().await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(half_closed.read(&mut buf).await.unwrap(), 0);
+        let err = ktls::setup_ulp(half_closed.as_raw_fd()).unwrap_err();
+        assert!(peer_left_established(&err), "got {err}");
     }
 
     fn tcb_info_with_compose(extra: serde_json::Value) -> String {

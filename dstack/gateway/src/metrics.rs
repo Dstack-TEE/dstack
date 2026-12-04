@@ -250,9 +250,16 @@ pub(crate) fn render(snapshot: &Snapshot) -> String {
     counter(
         &mut out,
         "dstack_gateway_ktls_offload_failed_total",
-        "Connections whose kernel TLS handover failed.",
+        "Connections whose kernel TLS handover failed, whether served in userspace or dropped.",
         "",
         snapshot.accel.ktls_offload_failed,
+    );
+    counter(
+        &mut out,
+        "dstack_gateway_ktls_offload_declined_total",
+        "Connections served in userspace because the client left ESTABLISHED before the kernel TLS handover.",
+        "",
+        snapshot.accel.ktls_offload_declined,
     );
     counter(
         &mut out,
@@ -512,6 +519,7 @@ mod tests {
                 splice_mode: "off".to_string(),
                 ktls_offloaded: 5,
                 ktls_offload_failed: 1,
+                ktls_offload_declined: 2,
                 splice_engaged: 4,
             },
             stores: vec![StoreSnapshot {
@@ -563,6 +571,7 @@ mod tests {
             "dstack_gateway_connections 12",
             "dstack_gateway_cluster_nodes_active 2",
             "dstack_gateway_ktls_offload_failed_total 1",
+            "dstack_gateway_ktls_offload_declined_total 2",
             "dstack_gateway_cluster_kv_keys{store=\"persistent\"} 42",
             "dstack_gateway_kv_dirty{store=\"persistent\"} 1",
             "dstack_gateway_cluster_cert_not_after_seconds{domain=\"app.example.com\"} 1800000000",
