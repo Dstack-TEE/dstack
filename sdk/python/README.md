@@ -671,6 +671,14 @@ epochs of the response: the guest decrypts with the key of the epochs the
 envelope names. Send the JSON's UTF-8 bytes in VMM's
 `sealed_env` field (hex for JSON RPC). The legacy encryption API is unchanged.
 
+`seal_env_v2(envs, xwing_public_key_hex, root_epoch, app_epoch)` returns a
+version 2 envelope encrypted with the post-quantum hybrid X-Wing KEM
+(ML-KEM-768 + X25519). Use it when the target image lists 2 in
+`sealed_env_versions`: check the response's `xwing_public_key` and
+`xwing_signature` with `verify_sealed_env_public_key_v2(...)`, which takes the
+same arguments as `verify_sealed_env_public_key`, and never fall back to
+version 1 if they are missing.
+
 See [the SealedEnv protocol](../../docs/sealed-env.md) for file precedence,
 automatic migration, and the old-OS rollback requirement.
 
