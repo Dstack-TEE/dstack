@@ -160,3 +160,57 @@ func TestVerifySealedEnvPublicKeyInvalidInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifySealedEnvPublicKeyV2(t *testing.T) {
+	privateKey, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := []byte("0x" + hex.EncodeToString(privateKey.PubKey().SerializeCompressed()))
+	publicKey := bytes.Repeat([]byte{0x22}, 1216)
+	app := bytes.Repeat([]byte{0x11}, 20)
+	appID := hex.EncodeToString(app)
+	now := uint64(time.Now().Unix())
+	sign := func(prefix string) []byte {
+		var message bytes.Buffer
+		message.WriteString(prefix)
+		message.Write(app)
+		for _, field := range []any{uint32(3), uint32(2), publicKey, now} {
+			if err := binary.Write(&message, binary.BigEndian, field); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hash := sha3.NewLegacyKeccak256()
+		hash.Write(message.Bytes())
+		compact := ecdsa.SignCompact(privateKey, hash.Sum(nil), true)
+		return append(append([]byte(nil), compact[1:]...), compact[0]-31)
+	}
+	signature := sign("dstack-sealed-env-pubkey-v2:")
+	signer, err := dstack.VerifySealedEnvPublicKeyV2(publicKey, signature, appID, 3, 2, now, nil)
+	if err != nil || !bytes.Equal(signer, pin) {
+		t.Fatalf("expected trusted signer, got %q, %v", signer, err)
+	}
+	for name, verify := range map[string]func() ([]byte, error){
+		"root_epoch": func() ([]byte, error) {
+			return dstack.VerifySealedEnvPublicKeyV2(publicKey, signature, appID, 4, 2, now, nil)
+		},
+		"app_epoch": func() ([]byte, error) {
+			return dstack.VerifySealedEnvPublicKeyV2(publicKey, signature, appID, 3, 1, now, nil)
+		},
+		"historical": func() ([]byte, error) {
+			return dstack.VerifySealedEnvPublicKeyV2(publicKey, sign("dstack-sealed-env-pubkey-historical-v2:"), appID, 3, 2, now, nil)
+		},
+		"v1_verifier": func() ([]byte, error) {
+			return dstack.VerifySealedEnvPublicKey(publicKey, signature, appID, 3, 2, now, nil)
+		},
+		"x25519_size": func() ([]byte, error) {
+			return dstack.VerifySealedEnvPublicKeyV2(publicKey[:32], signature, appID, 3, 2, now, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if signer, err := verify(); err == nil && bytes.Equal(signer, pin) {
+				t.Fatal("changed context recovered trusted signer")
+			}
+		})
+	}
+}

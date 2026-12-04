@@ -13,9 +13,9 @@
 //     pre-0.6 applications and never extended.
 //
 // The package also carries the deployment-time helpers: compose hashing via
-// [GetComposeHash], sealed environment encryption via [SealEnv], and KMS
-// response verification via [VerifySealedEnvPublicKey] and
-// [VerifyEnvEncryptPublicKeyWithTimestamp].
+// [GetComposeHash], sealed environment encryption via [SealEnv] and
+// [SealEnvV2], and KMS response verification via [VerifySealedEnvPublicKey],
+// [VerifySealedEnvPublicKeyV2] and [VerifyEnvEncryptPublicKeyWithTimestamp].
 //
 // RA-TLS certificate verification for dstack TEE applications lives in the
 // separate module github.com/Dstack-TEE/dstack/sdk/go/ratls. The retired

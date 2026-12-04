@@ -5,6 +5,7 @@
 package dstack_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -115,5 +116,62 @@ func TestSealEnvInvalidKey(t *testing.T) {
 				t.Fatal("expected invalid key error and no envelope")
 			}
 		})
+	}
+}
+
+func TestSealEnvV2RoundTripAndBinding(t *testing.T) {
+	scheme := hpke.KEM_XWING.Scheme()
+	privateKey, err := scheme.UnmarshalBinaryPrivateKey(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := privateKey.Public().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envs := []dstack.EnvVar{{Key: "MESSAGE", Value: "Hello 世界"}}
+	sealed, err := dstack.SealEnvV2(envs, hex.EncodeToString(key), 3, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Version    uint32 `json:"version"`
+		RootEpoch  uint32 `json:"root_epoch"`
+		AppEpoch   uint32 `json:"app_epoch"`
+		Enc        []byte `json:"enc"`
+		Ciphertext []byte `json:"ciphertext"`
+	}
+	if err := json.Unmarshal([]byte(sealed), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Version != 2 || envelope.RootEpoch != 3 || envelope.AppEpoch != 2 || len(envelope.Enc) != 1120 {
+		t.Fatal("invalid sealed env v2 envelope")
+	}
+	suite := hpke.NewSuite(hpke.KEM_XWING, hpke.KDF_HKDF_SHA256, hpke.AEAD_AES256GCM)
+	open := func(info string) ([]byte, error) {
+		receiver, err := suite.NewReceiver(privateKey, []byte(info))
+		if err != nil {
+			return nil, err
+		}
+		opener, err := receiver.Setup(envelope.Enc)
+		if err != nil {
+			return nil, err
+		}
+		return opener.Open(envelope.Ciphertext, nil)
+	}
+	plaintext, err := open("dstack-sealed-env-v2:3:2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(plaintext) != `{"env":[{"key":"MESSAGE","value":"Hello 世界"}]}` {
+		t.Fatalf("unexpected plaintext: %s", plaintext)
+	}
+	for _, info := range []string{"dstack-sealed-env-v1:3:2", "dstack-sealed-env-v2:3:0"} {
+		if _, err := open(info); err == nil {
+			t.Fatalf("accepted wrong info %s", info)
+		}
+	}
+	if _, err := dstack.SealEnvV2(envs, strings.Repeat("11", 32), 3, 2); err == nil {
+		t.Fatal("accepted an X25519 key")
 	}
 }
