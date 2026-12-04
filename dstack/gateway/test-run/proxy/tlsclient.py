@@ -35,7 +35,7 @@ class HalfCloseTlsClient:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_3
         self._tls = ctx.wrap_bio(self._incoming, self._outgoing, server_hostname=sni)
         self._eof = False
         self._run(self._tls.do_handshake)

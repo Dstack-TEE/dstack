@@ -30,7 +30,7 @@ use tracing::debug;
 
 use super::idle::IdleWatchdog;
 use super::splice::{splice_bidirectional, CloseKind};
-use super::tls_terminate::SocketParts;
+use super::tls_terminate::{offload_to_kernel, Offload, SocketParts};
 use crate::config::{EngageAfter, SpliceConfig};
 
 /// Why the userspace relay phase stopped.
@@ -42,10 +42,11 @@ enum Phase {
 }
 
 /// Relay both directions in userspace until either side closes or `gate` fires.
+/// Without a gate the relay runs until the connection closes.
 async fn relay_until<S>(
     tls: &mut S,
     upstream: &mut TcpStream,
-    gate: &EngageAfter,
+    gate: Option<&EngageAfter>,
     idle: Option<Duration>,
 ) -> Result<Phase>
 where
@@ -149,7 +150,7 @@ where
                 write_watched!(tw, up, n, "write to client failed");
             }
         }
-        if gate.reached(moved, start) {
+        if gate.is_some_and(|gate| gate.reached(moved, start)) {
             // Flush before handing the socket to the kernel so no plaintext is
             // still sitting in a rustls write buffer.
             tw.flush().await.context("flush before offload failed")?;
@@ -172,7 +173,7 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsRawFd + ktls::AsyncReadReady,
     IO: SocketParts,
 {
-    match relay_until(&mut tls, &mut upstream, ktls, idle).await? {
+    match relay_until(&mut tls, &mut upstream, Some(ktls), idle).await? {
         Phase::Eof => return Ok(()),
         Phase::Gated => {}
     }
@@ -180,8 +181,13 @@ where
 
     // config_ktls_server corks the stream, drains rustls to a record boundary
     // and installs the current traffic secrets into the kernel.
-    let ktls_stream = super::stats::record_ktls_offload(ktls::config_ktls_server(tls).await)
-        .context("failed to switch connection to kernel TLS")?;
+    let ktls_stream = match offload_to_kernel(tls).await? {
+        Offload::Kernel(stream) => stream,
+        Offload::Declined(mut tls) => {
+            relay_until(&mut tls, &mut upstream, None, idle).await?;
+            return Ok(());
+        }
+    };
     let (drained, io) = ktls_stream.into_raw();
     if let Some(drained) = drained {
         if !drained.is_empty() {
@@ -228,17 +234,6 @@ mod tests {
         (client, server)
     }
 
-    /// A gate no test connection reaches, so the relay stays in the userspace
-    /// phase for the whole exchange. `relay_until` is generic over the client
-    /// stream, so a plain socket stands in for the TLS one and the half-close
-    /// handling is exercised without a handshake.
-    fn ungated() -> EngageAfter {
-        EngageAfter {
-            after_bytes: Some(1 << 30),
-            after_duration: None,
-        }
-    }
-
     /// Shrink the socket buffers so a few KiB of unread data parks a write.
     fn throttle(stream: &TcpStream) {
         let sock = socket2::SockRef::from(stream);
@@ -262,7 +257,7 @@ mod tests {
         let idle = Duration::from_secs(1);
         let relayed = tokio::time::timeout(
             idle * 10,
-            relay_until(&mut tls_side, &mut upstream, &ungated(), Some(idle)),
+            relay_until(&mut tls_side, &mut upstream, None, Some(idle)),
         )
         .await
         .expect("the relay outlived its idle window");
@@ -273,9 +268,10 @@ mod tests {
     async fn response_survives_a_client_half_close_before_the_gate() {
         let (mut client, mut tls_side) = connected_pair().await;
         let (mut upstream, mut backend) = connected_pair().await;
-        let relay = tokio::spawn(async move {
-            relay_until(&mut tls_side, &mut upstream, &ungated(), None).await
-        });
+        let relay =
+            tokio::spawn(
+                async move { relay_until(&mut tls_side, &mut upstream, None, None).await },
+            );
 
         client.write_all(b"ping").await.unwrap();
         client.shutdown().await.unwrap();
@@ -299,9 +295,10 @@ mod tests {
     async fn request_survives_an_app_half_close_before_the_gate() {
         let (mut client, mut tls_side) = connected_pair().await;
         let (mut upstream, mut backend) = connected_pair().await;
-        let relay = tokio::spawn(async move {
-            relay_until(&mut tls_side, &mut upstream, &ungated(), None).await
-        });
+        let relay =
+            tokio::spawn(
+                async move { relay_until(&mut tls_side, &mut upstream, None, None).await },
+            );
 
         backend.write_all(b"early").await.unwrap();
         backend.shutdown().await.unwrap();
