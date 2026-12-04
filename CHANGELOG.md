@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **WireGuard pre-shared keys between CVMs and gateways.** A CVM now sends a
+  random pre-shared key with `RegisterCvm`. Once an operator turns on
+  `SetWgPresharedKeyConfig`, every gateway node and the CVM mix it into their
+  WireGuard handshakes, so recorded tunnel traffic stays confidential even if
+  Curve25519 is later broken. It is off until set, and must stay off until
+  every gateway node runs this release. Old CVMs keep working without a key.
+
 ## [0.6.8] - 2026-12-10
 
 ### Upgrade notes
@@ -116,6 +125,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directories after pulling, and the mkosi build refuses to run with them as
   untracked files: delete `os/yocto/` and `.git/modules/os/yocto/`.
 
+||||||| parent of 8ade26fe34 (docs(gateway): document WireGuard pre-shared keys)
 ## [0.6.7] - 2026-12-01
 
 ### Upgrade notes
