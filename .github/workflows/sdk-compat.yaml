@@ -130,7 +130,7 @@ jobs:
           save-if: false
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           # The `go` directive in the released sdk/go/go.mod.
           go-version: '1.24'
