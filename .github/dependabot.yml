@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Weekly version updates, one grouped PR per directory for minor and patch
-# bumps; major bumps arrive as their own PRs. The cooldown keeps freshly
-# published releases out for a week. Security updates bypass both.
+# bumps; major bumps arrive as their own PRs, except for packages that must
+# move in lockstep, which are grouped across all update types. The cooldown
+# keeps freshly published releases out for a week. Security updates bypass
+# both.
 version: 2
 
 updates:
@@ -35,6 +37,8 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      noble:
+        patterns: ["@noble/*"]
       bun:
         update-types: ["minor", "patch"]
 
@@ -45,6 +49,8 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      protobufjs:
+        patterns: ["protobufjs", "protobufjs-cli"]
       npm:
         update-types: ["minor", "patch"]
 
