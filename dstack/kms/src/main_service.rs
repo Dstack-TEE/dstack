@@ -38,7 +38,10 @@ use upgrade_authority::{
 
 use crate::{
     config::{KmsConfig, RootKeyPaths},
-    crypto::{app_epoch_context, derive_k256_key, sign_message, sign_message_with_timestamp},
+    crypto::{
+        app_epoch_context, derive_k256_key, sealed_env_xwing_public_key, sign_message,
+        sign_message_with_timestamp,
+    },
 };
 
 pub(crate) mod amd_attest;
@@ -1101,25 +1104,32 @@ impl KmsRpc for RpcHandler {
                 .duration_since(std::time::UNIX_EPOCH)
                 .context("system time before UNIX epoch")?
                 .as_secs();
-            let mut message = Vec::with_capacity(8 + 32 + 8);
-            message.extend_from_slice(&epoch.to_be_bytes());
-            message.extend_from_slice(&app_epoch.to_be_bytes());
-            message.extend_from_slice(&public_key);
-            message.extend_from_slice(&timestamp.to_be_bytes());
-            // An older epoch's key may be retired. A distinct tag keeps verifiers
-            // that expect the current key from accepting it.
-            let prefix: &[u8] = if app_epoch == current {
-                b"dstack-sealed-env-pubkey-v1"
-            } else {
-                b"dstack-sealed-env-pubkey-historical-v1"
+            let xwing_public_key = sealed_env_xwing_public_key(&secret)?;
+            let sign = |version: &str, public_key: &[u8]| {
+                let message = [
+                    &epoch.to_be_bytes()[..],
+                    &app_epoch.to_be_bytes(),
+                    public_key,
+                    &timestamp.to_be_bytes(),
+                ]
+                .concat();
+                // An older epoch's key may be retired. A distinct tag keeps verifiers
+                // that expect the current key from accepting it.
+                let prefix = if app_epoch == current {
+                    format!("dstack-sealed-env-pubkey-{version}")
+                } else {
+                    format!("dstack-sealed-env-pubkey-historical-{version}")
+                };
+                sign_message(&root.k256, prefix.as_bytes(), &request.app_id, &message)
             };
-            let signature = sign_message(&root.k256, prefix, &request.app_id, &message)?;
             Ok(SealedEnvPubKeyResponse {
+                signature: sign("v1", &public_key)?,
+                xwing_signature: sign("v2", &xwing_public_key)?,
                 public_key: public_key.to_vec(),
+                xwing_public_key,
                 root_epoch: epoch,
                 app_epoch,
                 timestamp,
-                signature,
             })
         }
         .await;
@@ -2908,6 +2918,25 @@ mod tests {
         .unwrap();
         // The recoverable signature is deterministic (RFC 6979).
         assert_eq!(response.signature, signature);
+
+        let xwing_public_key = sealed_env_xwing_public_key(&secret).unwrap();
+        assert_eq!(xwing_public_key.len(), 1216);
+        assert_eq!(response.xwing_public_key, xwing_public_key);
+        let message = [
+            &0u32.to_be_bytes()[..],
+            &1u32.to_be_bytes(),
+            &xwing_public_key,
+            &response.timestamp.to_be_bytes(),
+        ]
+        .concat();
+        let signature = sign_message(
+            &root.k256,
+            b"dstack-sealed-env-pubkey-v2",
+            &app_id,
+            &message,
+        )
+        .unwrap();
+        assert_eq!(response.xwing_signature, signature);
     }
 
     #[rocket::async_test]
@@ -2953,6 +2982,25 @@ mod tests {
         assert_ne!(
             response.signature,
             signature(b"dstack-sealed-env-pubkey-v1").unwrap()
+        );
+        let xwing_public_key = sealed_env_xwing_public_key(&secret).unwrap();
+        assert_eq!(response.xwing_public_key, xwing_public_key);
+        let message = [
+            &0u32.to_be_bytes()[..],
+            &0u32.to_be_bytes(),
+            &xwing_public_key,
+            &response.timestamp.to_be_bytes(),
+        ]
+        .concat();
+        assert_eq!(
+            response.xwing_signature,
+            sign_message(
+                &root.k256,
+                b"dstack-sealed-env-pubkey-historical-v2",
+                &[0x11; 20],
+                &message
+            )
+            .unwrap()
         );
 
         let err = request(Some(2)).await.0.unwrap_err();

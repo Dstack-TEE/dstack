@@ -264,5 +264,5 @@ Go provides `GetKeyAtEpochs` with pointer selectors. Responses report both epoch
 Sealing helpers (`seal_env`, `SealEnv`, `sealEnv`) and the SealedEnv public-key
 verifiers take both epochs, with no default: they work offline and cannot know
 the current epochs, so pass the ones `GetSealedEnvPubKey` returned with the key. See [SealedEnv](sealed-env.md) for the wire and signature
-formats. The VMM UI and CLI use the epochs returned with the encryption key. SealedEnv
-uses a single version-1 format that always includes both epochs.
+formats. The VMM UI and CLI use the epochs returned with the encryption key. Both
+SealedEnv versions always include both epochs.

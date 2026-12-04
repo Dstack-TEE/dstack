@@ -39,6 +39,10 @@ pub struct ImageInfo {
     /// Whether this guest supports SealedEnv. Missing metadata means legacy only.
     #[serde(default)]
     pub sealed_env: bool,
+    /// SealedEnv envelope versions this guest opens. Missing means `[1]` when
+    /// `sealed_env` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_env_versions: Option<Vec<u32>>,
     /// Whether this guest understands the MrConfigV3 `app_epoch` pin. Older
     /// guests reject a document carrying it.
     #[serde(default)]
@@ -65,6 +69,31 @@ impl ImageInfo {
     pub fn version(&self) -> Option<Version> {
         Version::parse(&self.version)
     }
+
+    pub fn sealed_env_versions(&self) -> Vec<u32> {
+        match &self.sealed_env_versions {
+            Some(versions) => versions.clone(),
+            None if self.sealed_env => vec![1],
+            None => vec![],
+        }
+    }
+}
+
+/// Reject a SealedEnv whose declared envelope version the guest cannot open.
+///
+/// Bytes that are not a SealedEnv envelope are left to the guest, which
+/// rejects them at boot.
+pub fn check_sealed_env_version(versions: &[u32], envelope: &[u8]) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        version: u32,
+    }
+    if let Ok(Envelope { version }) = serde_json::from_slice(envelope) {
+        if !versions.contains(&version) {
+            bail!("sealed_env version {version} is not supported by the image");
+        }
+    }
+    Ok(())
 }
 
 impl ImageInfo {
