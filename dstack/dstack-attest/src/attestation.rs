@@ -753,7 +753,7 @@ pub type VerifiedAttestation = Attestation<DstackVerifiedReport>;
 pub struct TdxQuote {
     /// The quote gererated by Intel QE
     pub quote: Vec<u8>,
-    /// The event log
+    /// Platform event log (`imr == 3` entries are not verified against `runtime_events`).
     pub event_log: Vec<TdxEvent>,
 }
 
@@ -797,7 +797,7 @@ pub enum VersionedAttestation {
         /// The attestation report
         attestation: Attestation,
     },
-    /// CBOR-encoded attestation schema.
+    /// MessagePack-encoded attestation schema.
     V1 {
         /// The version 1 attestation.
         attestation: AttestationV1,
@@ -937,7 +937,7 @@ pub trait TdxAttestationExt {
     /// Returns the raw TDX quote bytes if the attestation is backed by TDX.
     fn tdx_quote_bytes(&self) -> Option<Vec<u8>>;
 
-    /// Returns the parsed TDX event log if the attestation is backed by TDX.
+    /// Returns the platform TDX event log (`imr == 3` entries are not verified against `runtime_events`).
     fn tdx_event_log(&self) -> Option<&[TdxEvent]>;
 
     /// Returns the TDX event log serialized as JSON.
@@ -1570,7 +1570,7 @@ pub struct Attestation<R = ()> {
     /// The quote
     pub quote: AttestationQuote,
 
-    /// Runtime events carried by runtime-event-sourced platforms.
+    /// Authoritative runtime events replayed against RTMR3 / PCR14 and read by `decode_app_info*`.
     pub runtime_events: Vec<RuntimeEvent>,
 
     /// The report data
