@@ -10,6 +10,7 @@ Use these resources to understand dstack's trust model, production requirements,
 - [Security Audit](./dstack-audit.pdf) - zkSecurity audit report
 - [Public Security Reports](./public-security-reports.md) - status of already-public reports and findings
 - [CVM Boundaries](./cvm-boundaries.md) - data exchanged across the CVM, host, KMS, and gateway
+- [Post-Quantum Readiness](./post-quantum.md) - which cryptography is post-quantum today and the migration plan for the rest
 
 ## Report a Vulnerability
 
