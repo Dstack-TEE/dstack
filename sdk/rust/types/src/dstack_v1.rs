@@ -82,7 +82,7 @@ pub struct GetKeyConfig {
     /// derives another.
     #[builder(into)]
     pub domain: String,
-    /// `secp256k1` or `ed25519`. There is no default and no `k256` alias -- a
+    /// `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`. There is no default and no `k256` alias -- a
     /// typo is an error rather than a key of the wrong type under a name the
     /// caller misread.
     #[builder(into)]
@@ -148,11 +148,13 @@ pub struct IssueCertResponse {
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
 #[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
 pub struct GetKeyResponse {
-    /// The derived private key. 32 bytes for both algorithms.
+    /// The derived private key. 32 bytes for every algorithm (the FIPS 204 seed
+    /// for ML-DSA).
     #[serde(with = "hex::serde")]
     pub key: Vec<u8>,
     /// The corresponding public key. SEC1 compressed (33 bytes) for secp256k1,
-    /// raw (32 bytes) for ed25519.
+    /// raw (32 bytes) for ed25519, FIPS 204 encoded (1952 or 2592 bytes) for
+    /// ml-dsa-65 or ml-dsa-87.
     ///
     /// This is the exact byte string the chain's first link commits to, so a
     /// relying party never has to re-derive it from `key`.
