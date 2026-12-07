@@ -50,7 +50,7 @@ jobs:
           workspaces: dstack
 
       - name: Install Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # The `go` directive in the released sdk/go/dstack/go.mod. sdk/go/ratls
           # and sdk/go/tappd ask for 1.24, so this one toolchain covers all
@@ -141,7 +141,7 @@ jobs:
 
       - name: GitHub Release
         if: github.event_name == 'push'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           name: "Go SDK ${{ steps.meta.outputs.version }}"
           body: |
