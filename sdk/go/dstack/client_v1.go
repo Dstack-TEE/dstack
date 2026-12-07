@@ -32,11 +32,13 @@ type IssueCertV1Response struct {
 
 // Response from a v1 key derivation request.
 type GetKeyV1Response struct {
-	// The derived private key: 32 raw bytes for both supported algorithms.
+	// The derived private key: 32 raw bytes for every algorithm (the FIPS 204
+	// seed for ML-DSA).
 	Key []byte
 	// The corresponding public key: SEC1 compressed (33 bytes) for secp256k1,
-	// raw (32 bytes) for ed25519. These are the exact bytes the chain's first
-	// link commits to.
+	// raw (32 bytes) for ed25519, FIPS 204 encoded (1952 or 2592 bytes) for
+	// ml-dsa-65 or ml-dsa-87. These are the exact bytes the chain's first link
+	// commits to.
 	PublicKey []byte
 	// Two links: [0] the app root key over the v1 key claim, [1] the KMS root
 	// key over the app root public key. See `docs/guest-api-v1.md` for the claim
@@ -454,7 +456,7 @@ func (c *DstackClientV1) IssueCert(ctx context.Context, options ...IssueCertV1Op
 // GetKey derives an application key from (domain, algorithm) and returns it
 // with its signature chain.
 //
-// algorithm is `secp256k1` or `ed25519`, and is required: v1 has no default and
+// algorithm is `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`, and is required: v1 has no default and
 // no `k256` alias, because a typo that silently yields a key of another type
 // under a name the caller thought meant something else is worse than an error.
 //
@@ -474,7 +476,7 @@ func (c *DstackClientV1) GetKeyAtEpochs(ctx context.Context, domain, algorithm s
 
 func (c *DstackClientV1) getKey(ctx context.Context, domain string, algorithm string, rootEpoch *uint32, appEpoch *uint32) (*GetKeyV1Response, error) {
 	if algorithm == "" {
-		return nil, fmt.Errorf("algorithm is required, use `secp256k1` or `ed25519`")
+		return nil, fmt.Errorf("algorithm is required, use `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`")
 	}
 
 	payload := map[string]interface{}{

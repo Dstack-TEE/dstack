@@ -89,7 +89,7 @@ impl DstackClientV1 {
     /// this CVM's current key epochs. See [`GetKeyConfig`].
     pub async fn get_key(&self, config: GetKeyConfig) -> Result<GetKeyResponse> {
         if config.algorithm.is_empty() {
-            anyhow::bail!("algorithm is required, use `secp256k1` or `ed25519`")
+            anyhow::bail!("algorithm is required, use `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`")
         }
         let (root_epoch, app_epoch) = (config.root_epoch, config.app_epoch);
         let response: serde_json::Value = self.send_rpc_request("GetKey", &config).await?;
