@@ -459,6 +459,9 @@ Each event in the log has these fields:
 | `event` | Human-readable event name |
 | `event_payload` | Hex-encoded payload data |
 
+> [!WARNING]
+> Replaying the log's self-reported `digest` field alone does **not** bind `event` or `event_payload` to `RTMR3`. Recompute each runtime event's SHA-384 digest from its type, name, and payload and read boot claims before `system-ready` (first match) — or submit the attestation to `dstack-verifier` and use `details.app_info`.
+
 ### Decode and verify known events
 
 For this TDX flow, the event log records everything that was measured into RTMR3 during boot:

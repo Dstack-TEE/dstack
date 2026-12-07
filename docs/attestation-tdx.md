@@ -29,7 +29,7 @@ The MR register values indicate the following:
 
 MRTD, RTMR0, RTMR1, and RTMR2 can be pre-calculated from the built image (given CPU+RAM specifications). Compare these with the verified quote's MRs to confirm correct base image code execution.
 
-RTMR3 differs as it contains runtime information like compose hash and instance id. Verify this by replaying the event log - if the calculated RTMR3 matches the quote's RTMR3, the event log information is valid. Then verify the compose hash, key provider, and other event log details match expectations.
+RTMR3 differs as it contains runtime information like compose hash and instance id. Verify this by replaying the event log — recomputing each runtime event's SHA-384 digest from its type, name, and payload rather than trusting the log's self-reported `digest` field, and taking system claims from the first matching entry before `system-ready` — or by submitting the evidence to `dstack-verifier` and reading `details.app_info`. Then verify the compose hash, key provider, and other event log details match expectations.
 
 After `compose-hash`, each configured init script produces an ordered
 `init-script-hash` event whose payload is the SHA-256 digest of the exact UTF-8

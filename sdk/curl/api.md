@@ -398,9 +398,11 @@ during boot, byte for byte. Requesting it does not perform a new attestation,
 and it is **not** bound to `report_data`.
 
 To authenticate it on TDX, first verify the quote and replay the supplied event
-log to the quote's RTMR3. Then decode the `gpu-attestation` event payload and
-compare its `evidence_sha256` with the SHA-256 digest of the exact returned
-string:
+log to the quote's RTMR3 (recomputing each runtime event's SHA-384 digest from
+its type, name, and payload rather than trusting `event["digest"]` directly).
+Then take the single `gpu-attestation` event before `system-ready`, decode its
+JSON payload, and compare `evidence_sha256` with the SHA-256 digest of the
+exact returned bytes:
 
 ```python
 import hashlib

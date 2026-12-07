@@ -62,8 +62,8 @@ contract DstackKms is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable, E
         bytes caPubkey;
         bytes k256Pubkey;
         // Where to fetch the generating KMS's attestation. Its report data binds
-        // both public keys, so the evidence proves itself: anyone can check the
-        // keys came from an approved KMS in a TEE.
+        // both public keys, so no on-chain hash is needed; epoch assignment and
+        // active status come from this registry, not the evidence.
         string evidenceUrl;
         // Commits to the public keys of this epoch and every earlier one:
         // keccak256(previous chainHash || keccak256(caPubkey) ||
@@ -76,7 +76,7 @@ contract DstackKms is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable, E
     // Root keys of each KMS root epoch, indexed by epoch; epoch 0 is the
     // original roots. A registered epoch's keys and chain hash never change.
     // A pending epoch can be popped, and the owner can update evidenceUrl:
-    // the evidence proves itself, so the URL only says where it is stored.
+    // report data binds the registered keys, so the URL only names a location.
     RootEpoch[] private _rootEpochs;
 
     // The epoch KMS instances serve. Registering epoch 0 makes it current;
@@ -265,7 +265,7 @@ contract DstackKms is Initializable, Ownable2StepUpgradeable, UUPSUpgradeable, E
     }
 
     // Point an epoch at a new copy of its evidence, for when the old location
-    // goes away. The evidence proves itself, so only its location changes.
+    // goes away. report data binds the registered keys, so only the URL changes.
     function setRootEpochEvidenceUrl(uint256 epoch, string calldata evidenceUrl) external onlyOwner {
         if (epoch >= _rootEpochs.length) revert UnknownRootEpoch();
         if (bytes(evidenceUrl).length == 0) revert EmptyEpochEvidenceUrl();
