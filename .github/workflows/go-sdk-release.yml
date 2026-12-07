@@ -50,7 +50,7 @@ jobs:
           workspaces: dstack
 
       - name: Install Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # The `go` directive in the released sdk/go/dstack/go.mod. sdk/go/ratls
           # and sdk/go/tappd ask for 1.24, so this one toolchain covers all
