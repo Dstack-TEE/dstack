@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/docker-build-check.yml':
         - 'actions/checkout@v7'
-        - 'docker/build-push-action@v5'
+        - 'docker/build-push-action@v7'
         - 'docker/setup-buildx-action@v3'
         - 'foundry-rs/foundry-toolchain@v1'
     '.github/workflows/foundry-test.yml':
@@ -53,14 +53,14 @@ workflows:
     '.github/workflows/key-recovery-release.yml':
         - 'actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25'
+        - 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f'
         - 'softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3'
     '.github/workflows/kms-auth-eth.yml':
         - 'actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8'
+        - 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f'
         - 'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6'
@@ -77,7 +77,7 @@ workflows:
     '.github/workflows/local-key-provider-release.yml':
         - 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a'
+        - 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e'
         - 'softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3'
@@ -262,24 +262,14 @@ dependencies:
         commit: 'sha1-ea165f8d65b6e75b540449e92b4886f43607fa02'
         owner_id: 44036562
         repo_id: 192625955
-    'docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8':
-        ref: 'v6.19.2'
-        commit: 'sha1-10e90e3645eae34f1e60eeb005ba3a3d33f178e8'
+    'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc':
+        ref: 'v7.4.0'
+        commit: 'sha1-c3c9e263c25d99ce0380d002d59b67737d91b0dc'
         owner_id: 5429470
         repo_id: 241092383
-    'docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a':
-        ref: 'v7.3.0'
-        commit: 'sha1-53b7df96c91f9c12dcc8a07bcb9ccacbed38856a'
-        owner_id: 5429470
-        repo_id: 241092383
-    'docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25':
-        ref: 'v5.4.0'
-        commit: 'sha1-ca052bb54ab0790a636c9b5f226502c73d547a25'
-        owner_id: 5429470
-        repo_id: 241092383
-    'docker/build-push-action@v5':
-        ref: 'v5'
-        commit: 'sha1-ca052bb54ab0790a636c9b5f226502c73d547a25'
+    'docker/build-push-action@v7':
+        ref: 'v7'
+        commit: 'sha1-c3c9e263c25d99ce0380d002d59b67737d91b0dc'
         owner_id: 5429470
         repo_id: 241092383
     'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550':

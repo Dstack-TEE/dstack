@@ -73,7 +73,7 @@ jobs:
           driver: docker
 
       - name: Build Gateway Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: dstack/gateway/dstack-app/builder
           push: false
@@ -128,7 +128,7 @@ jobs:
           driver: docker
 
       - name: Build KMS Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: dstack/kms/dstack-app/builder
           push: false
@@ -184,7 +184,7 @@ jobs:
           driver: docker
 
       - name: Build Verifier Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: dstack/verifier
           file: dstack/verifier/builder/Dockerfile
