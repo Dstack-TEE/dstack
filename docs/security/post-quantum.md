@@ -11,6 +11,8 @@ dstack uses hybrid constructions that pair a classical algorithm with ML-KEM
 (FIPS 203), so a break of either one alone does not expose traffic. This
 follows the IETF hybrid key exchange drafts and the X-Wing KEM.
 
+Progress is tracked in [#1738](https://github.com/Dstack-TEE/dstack/issues/1738).
+
 ## Confidentiality
 
 | Data | Path | Status |
@@ -22,6 +24,8 @@ follows the IETF hybrid key exchange drafts and the X-Wing KEM.
 | Disk sealing key from the local key provider | Sealed box through the host | HPKE X-Wing when both ends support it ([#1716]) |
 | Legacy encrypted environment variables | X25519 + AES-256-GCM | Classical. Superseded by sealed env v2 |
 | `dstack-util encrypt` chunked format | HPKE | Header version 1 uses X-Wing ([#1717]) |
+| CPU to GPU traffic on confidential GPUs | NVIDIA SPDM session | Classical key exchange. Follows NVIDIA and DMTF ([#1739]) |
+| SSH into dev images | OpenSSH 10 (Debian trixie) | `mlkem768x25519-sha256` by default |
 | Disk encryption, AEAD payloads | AES-256 | Not affected |
 
 TLS 1.2 cannot carry ML-KEM. The gateway still accepts TLS 1.2 for old clients,
@@ -32,19 +36,19 @@ and those connections remain classical.
 | Key | Algorithm | Plan |
 |---|---|---|
 | Application signing keys (`GetKey` v1) | secp256k1, Ed25519 | ML-DSA-65 and ML-DSA-87 available ([#1715]) |
-| Guest agent API tokens | Ed25519 JWT, expire within an hour | Switch to ML-DSA together with the roots below |
+| Guest agent API tokens | Ed25519 JWT | Switch to ML-DSA together with the roots below ([#1735]) |
 | Gateway WireGuard key proof | HMAC keyed by X25519 | Proves key possession at registration. Replaced with the tunnel keys |
 | KMS root CA and RA-TLS certificates | ECDSA P-256 | Move to ML-DSA through a new KMS root epoch once rustls, webpki and rcgen support ML-DSA without unstable features |
 | KMS signature chain, on-chain governance | secp256k1 | Bound to Ethereum. Changes when the chain offers a post-quantum signature scheme |
 | Public ingress certificates | ECDSA from the ACME CA | Follows the Web PKI. Let's Encrypt does not issue post-quantum certificates yet |
-| TEE attestation (TDX, SEV-SNP, Nitro, TPM) | Vendor ECDSA roots | Follows the hardware vendors |
+| TEE attestation (TDX, SEV-SNP, Nitro, TPM, NVIDIA GPUs) | Vendor ECDSA roots | Follows the hardware vendors |
 
 A forged signature only matters if it is accepted while a quantum computer
 exists, and the TEE attestation roots at the bottom of this table are the
 weakest link: anyone who can forge a vendor-signed quote can impersonate a CVM
-regardless of the keys above it. dstack therefore migrates its own short-lived
-credentials, such as API tokens, together with the long-lived roots rather than
-ahead of them.
+regardless of the keys above it. dstack therefore migrates its own signing keys,
+such as the API token issuers, together with the roots rather than ahead of
+them.
 
 The KMS root epoch mechanism ([application key epochs](../app-key-epochs.md))
 is the path for replacing the root CA, because it already rotates every key that
@@ -66,3 +70,5 @@ a deployment needs one.
 [#1716]: https://github.com/Dstack-TEE/dstack/pull/1716
 [#1717]: https://github.com/Dstack-TEE/dstack/pull/1717
 [#1718]: https://github.com/Dstack-TEE/dstack/pull/1718
+[#1735]: https://github.com/Dstack-TEE/dstack/issues/1735
+[#1739]: https://github.com/Dstack-TEE/dstack/issues/1739
