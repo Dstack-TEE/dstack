@@ -49,25 +49,6 @@ pub(crate) struct State {
     pub(crate) kms_vm_id: Option<String>,
     #[serde(default)]
     pub(crate) kms_url: String,
-    /// expected 20-byte KMS app ID (hex) recorded when `dstackup` deploys the
-    /// KMS CVM, so re-runs enforce the same identity checks.
-    #[serde(default)]
-    pub(crate) kms_app_id: Option<String>,
-    /// expected 32-byte KMS compose hash (hex) recorded when `dstackup` deploys
-    /// the KMS CVM.
-    #[serde(default)]
-    pub(crate) kms_compose_hash: Option<String>,
-    /// expected 32-byte OS image hash (hex) pinned when `dstackup` deploys the
-    /// KMS CVM (absent only when deployed with `--allow-unpinned-image`).
-    #[serde(default)]
-    pub(crate) kms_os_image_hash: Option<String>,
-    /// local guest OS image directory recorded when `dstackup` deploys the KMS
-    /// CVM (used for legacy TDX measurement verification on re-runs).
-    #[serde(default)]
-    pub(crate) kms_image_dir: Option<String>,
-    /// whether the KMS CVM was explicitly deployed with `--allow-unpinned-image`.
-    #[serde(default)]
-    pub(crate) kms_allow_unpinned_image: bool,
     /// guest image selected by install for KMS and app deployments.
     #[serde(default)]
     pub(crate) image: Option<String>,

@@ -14,8 +14,82 @@
 
 use crate::host::Platform;
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
+
+pub const MIN_KMS_VERSION: (u64, u64, u64) = (0, 6, 6);
+pub const MIN_KMS_VERSION_STR: &str = "0.6.6";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AllowlistFile {
+    #[serde(default)]
+    os_images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kms_contract_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_epochs: Option<Vec<AllowlistRootEpoch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_root_epoch: Option<usize>,
+    #[serde(default)]
+    apps: BTreeMap<String, AllowlistAppEntry>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AllowlistRootEpoch {
+    #[serde(default)]
+    ca_pubkey: String,
+    #[serde(default)]
+    k256_pubkey: String,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AllowlistAppEntry {
+    #[serde(default)]
+    compose_hashes: Vec<String>,
+    #[serde(default)]
+    devices: Vec<String>,
+    #[serde(default)]
+    allow_any_device: bool,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AllowlistFile {
+    fn load_optional(path: &Path) -> Result<Option<Self>> {
+        let body = match std::fs::read_to_string(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading allowlist {}", path.display()))
+            }
+        };
+        let parsed = serde_json::from_str(&body)
+            .with_context(|| format!("parsing allowlist {}", path.display()))?;
+        Ok(Some(parsed))
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        crate::fsutil::write_atomic(path, &serde_json::to_string_pretty(self)?)
+            .with_context(|| format!("writing allowlist {}", path.display()))
+    }
+}
+
+fn validate_kms_app_id(raw: &str, context_desc: &str) -> Result<String> {
+    let norm = norm_hex(raw);
+    if norm.len() != 40 || hex::decode(&norm).is_err() {
+        bail!("{context_desc} '{raw}': expected 20 hex-encoded bytes");
+    }
+    Ok(norm)
+}
 
 /// normalize a hex string for comparison: trim, drop a single `0x`/`0X`
 /// prefix, lowercase. MUST stay in sync with `dstack-auth`'s `norm()` — the
@@ -56,28 +130,20 @@ pub fn register_app_in_allowlist(path: &Path, app_id: &str, compose_hash: &str) 
         }
         Err(e) => return Err(e).with_context(|| format!("reading allowlist {}", path.display())),
     };
-    let mut v: serde_json::Value = serde_json::from_str(&body).context("parsing allowlist json")?;
-    let apps = v
-        .get_mut("apps")
-        .and_then(|a| a.as_object_mut())
-        .context("allowlist has no `apps` object")?;
-    let entry = apps
+    let mut allowlist: AllowlistFile =
+        serde_json::from_str(&body).context("parsing allowlist json")?;
+    let entry = allowlist
+        .apps
         .entry(norm_hex(app_id))
-        .or_insert_with(|| json!({ "composeHashes": [], "devices": [], "allowAnyDevice": true }));
-    let hashes = entry
-        .get_mut("composeHashes")
-        .and_then(|h| h.as_array_mut())
-        .context("app entry missing `composeHashes`")?;
+        .or_insert_with(|| AllowlistAppEntry {
+            allow_any_device: true,
+            ..Default::default()
+        });
     let norm = norm_hex(compose_hash);
-    let present = hashes
-        .iter()
-        .any(|h| h.as_str().map(|s| norm_hex(s) == norm).unwrap_or(false));
-    if !present {
-        hashes.push(serde_json::Value::String(norm));
+    if !entry.compose_hashes.iter().any(|h| norm_hex(h) == norm) {
+        entry.compose_hashes.push(norm);
     }
-    crate::fsutil::write_atomic(path, &serde_json::to_string_pretty(&v)?)
-        .with_context(|| format!("writing allowlist {}", path.display()))?;
-    Ok(())
+    allowlist.save(path)
 }
 
 /// Ensure the auth allowlist exists on disk without clobbering previously
@@ -88,37 +154,20 @@ pub fn register_app_in_allowlist(path: &Path, app_id: &str, compose_hash: &str) 
 /// `cfg.os_image_hash` to `osImages` when non-empty and not already present.
 pub fn ensure_allowlist(path: &Path, cfg: &HostConfig) -> Result<()> {
     let _lock = crate::fsutil::lock_exclusive(path)?;
-    match std::fs::read_to_string(path) {
-        Ok(body) => {
-            let mut v: serde_json::Value = serde_json::from_str(&body)
-                .with_context(|| format!("parsing allowlist {}", path.display()))?;
-            let obj = v
-                .as_object_mut()
-                .with_context(|| format!("allowlist {} must be a JSON object", path.display()))?;
-            if !cfg.os_image_hash.is_empty() {
-                let images = obj
-                    .entry("osImages")
-                    .or_insert_with(|| json!([]))
-                    .as_array_mut()
-                    .context("allowlist `osImages` must be an array")?;
-                let target = norm_hex(&cfg.os_image_hash);
-                let present = images
-                    .iter()
-                    .any(|entry| entry.as_str().is_some_and(|s| norm_hex(s) == target));
-                if !present {
-                    images.push(serde_json::Value::String(cfg.os_image_hash.clone()));
-                }
+    match AllowlistFile::load_optional(path)? {
+        Some(mut allowlist) => {
+            if cfg.os_image_hash.is_empty() {
+                return Ok(());
             }
-            crate::fsutil::write_atomic(path, &serde_json::to_string_pretty(&v)?)
-                .with_context(|| format!("writing allowlist {}", path.display()))?;
-            Ok(())
+            let target = norm_hex(&cfg.os_image_hash);
+            if allowlist.os_images.iter().any(|s| norm_hex(s) == target) {
+                return Ok(());
+            }
+            allowlist.os_images.push(cfg.os_image_hash.clone());
+            allowlist.save(path)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            crate::fsutil::write_atomic(path, &auth_allowlist_json(cfg))
-                .with_context(|| format!("writing allowlist {}", path.display()))?;
-            Ok(())
-        }
-        Err(e) => Err(e).with_context(|| format!("reading allowlist {}", path.display())),
+        None => crate::fsutil::write_atomic(path, &auth_allowlist_json(cfg))
+            .with_context(|| format!("writing allowlist {}", path.display())),
     }
 }
 
@@ -143,45 +192,23 @@ pub struct RegisteredKmsRoot {
 /// field is malformed, `currentRootEpoch` is out of range, or the active epoch
 /// keys are missing/invalid hex.
 pub fn read_registered_kms_root(path: &Path) -> Result<Option<RegisteredKmsRoot>> {
-    let body = match std::fs::read_to_string(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading allowlist {}", path.display())),
+    let Some(allowlist) = AllowlistFile::load_optional(path)? else {
+        return Ok(None);
     };
-    let v: serde_json::Value = serde_json::from_str(&body)
-        .with_context(|| format!("parsing allowlist {}", path.display()))?;
-    let obj = v
-        .as_object()
-        .with_context(|| format!("allowlist {} must be a JSON object", path.display()))?;
-
-    let kms_app_id = match obj.get("kmsContractAddr") {
-        None | Some(serde_json::Value::Null) => String::new(),
-        Some(serde_json::Value::String(s)) => norm_hex(s),
-        Some(_) => bail!("allowlist `kmsContractAddr` must be a string"),
-    };
-    let epochs = match obj.get("rootEpochs") {
-        None | Some(serde_json::Value::Null) => &[][..],
-        Some(serde_json::Value::Array(a)) => a.as_slice(),
-        Some(_) => bail!("allowlist `rootEpochs` must be an array"),
-    };
+    let kms_app_id = allowlist
+        .kms_contract_addr
+        .as_deref()
+        .map(norm_hex)
+        .unwrap_or_default();
+    let epochs = allowlist.root_epochs.as_deref().unwrap_or(&[]);
     if kms_app_id.is_empty() || epochs.is_empty() {
         return Ok(None);
     }
-    if kms_app_id.len() != 40 || hex::decode(&kms_app_id).is_err() {
-        bail!(
-            "allowlist {} has invalid kmsContractAddr '{kms_app_id}': expected 20 hex-encoded bytes",
-            path.display()
-        );
-    }
-    let current_epoch = match obj.get("currentRootEpoch") {
-        None | Some(serde_json::Value::Null) => 0usize,
-        Some(val) => {
-            let n = val
-                .as_u64()
-                .context("allowlist `currentRootEpoch` must be a non-negative integer")?;
-            usize::try_from(n).context("allowlist `currentRootEpoch` out of range")?
-        }
-    };
+    let kms_app_id = validate_kms_app_id(
+        &kms_app_id,
+        &format!("allowlist {} has invalid kmsContractAddr", path.display()),
+    )?;
+    let current_epoch = allowlist.current_root_epoch.unwrap_or(0);
     let epoch = epochs.get(current_epoch).with_context(|| {
         format!(
             "allowlist {} sets currentRootEpoch={current_epoch}, but only {} root epoch(s) are registered",
@@ -189,25 +216,14 @@ pub fn read_registered_kms_root(path: &Path) -> Result<Option<RegisteredKmsRoot>
             epochs.len()
         )
     })?;
-    let epoch_obj = epoch.as_object().with_context(|| {
-        format!("allowlist `rootEpochs[{current_epoch}]` must be a JSON object")
-    })?;
-    let ca_hex = epoch_obj
-        .get("caPubkey")
-        .and_then(|s| s.as_str())
-        .map(norm_hex)
-        .filter(|s| !s.is_empty())
-        .with_context(|| {
-            format!("allowlist `rootEpochs[{current_epoch}].caPubkey` is missing or empty")
-        })?;
-    let k256_hex = epoch_obj
-        .get("k256Pubkey")
-        .and_then(|s| s.as_str())
-        .map(norm_hex)
-        .filter(|s| !s.is_empty())
-        .with_context(|| {
-            format!("allowlist `rootEpochs[{current_epoch}].k256Pubkey` is missing or empty")
-        })?;
+    let ca_hex = norm_hex(&epoch.ca_pubkey);
+    if ca_hex.is_empty() {
+        bail!("allowlist `rootEpochs[{current_epoch}].caPubkey` is missing or empty");
+    }
+    let k256_hex = norm_hex(&epoch.k256_pubkey);
+    if k256_hex.is_empty() {
+        bail!("allowlist `rootEpochs[{current_epoch}].k256Pubkey` is missing or empty");
+    }
     let ca_pubkey = hex::decode(&ca_hex).with_context(|| {
         format!("allowlist `rootEpochs[{current_epoch}].caPubkey` is not valid hex")
     })?;
@@ -225,54 +241,63 @@ pub fn read_registered_kms_root(path: &Path) -> Result<Option<RegisteredKmsRoot>
 /// Fail fast before deploying a fresh KMS CVM if `auth-allowlist.json` already
 /// registers `rootEpochs` or a conflicting `kmsContractAddr`.
 ///
+/// Pass `expected_app_id = None` during preflight (before the KMS compose hash
+/// is computed) to reject populated `rootEpochs` early; pass `Some(app_id)`
+/// right before `CreateVm` to also catch a conflicting pre-set
+/// `kmsContractAddr`.
+///
 /// A freshly bootstrapped KMS generates new root keys and stalls forever in
 /// `wait_for_servable_epoch` before serving `GetMeta` if `rootEpochs` already
 /// contains an earlier KMS's keys.
-pub fn check_allowlist_ready_for_fresh_kms(path: &Path, expected_app_id: &str) -> Result<()> {
-    let expected_norm = norm_hex(expected_app_id);
-    if expected_norm.len() != 40 || hex::decode(&expected_norm).is_err() {
-        bail!("invalid KMS app ID '{expected_app_id}': expected 20 hex-encoded bytes");
-    }
-    let body = match std::fs::read_to_string(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading allowlist {}", path.display())),
+pub fn check_allowlist_ready_for_fresh_kms(
+    path: &Path,
+    expected_app_id: Option<&str>,
+) -> Result<()> {
+    let expected_norm = match expected_app_id {
+        Some(id) => Some(validate_kms_app_id(id, "invalid KMS app ID")?),
+        None => None,
     };
-    let v: serde_json::Value = serde_json::from_str(&body)
-        .with_context(|| format!("parsing allowlist {}", path.display()))?;
-    let obj = v
-        .as_object()
-        .with_context(|| format!("allowlist {} must be a JSON object", path.display()))?;
+    let Some(allowlist) = AllowlistFile::load_optional(path)? else {
+        return Ok(());
+    };
 
-    match obj.get("kmsContractAddr") {
-        Some(serde_json::Value::String(existing)) if !norm_hex(existing).is_empty() => {
-            if norm_hex(existing) != expected_norm {
-                bail!(
-                    "allowlist {} already sets kmsContractAddr to {existing}, which conflicts \
-                     with the new KMS app ID 0x{expected_norm}; run `dstackup destroy --purge` \
-                     or clean up {} before deploying a fresh KMS CVM",
-                    path.display(),
-                    path.display()
-                );
-            }
+    if let (Some(expected_norm), Some(existing)) = (
+        expected_norm.as_deref(),
+        allowlist.kms_contract_addr.as_deref(),
+    ) {
+        let existing_norm = norm_hex(existing);
+        if !existing_norm.is_empty() && existing_norm != expected_norm {
+            bail!(
+                "allowlist {} already sets kmsContractAddr to {existing}, which conflicts \
+                 with the new KMS app ID 0x{expected_norm}; clean up {} or run \
+                 `dstackup destroy --purge` (wipes KMS keys) before deploying a fresh KMS CVM",
+                path.display(),
+                path.display()
+            );
         }
-        None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => {}
-        Some(_) => bail!("allowlist `kmsContractAddr` must be a string"),
     }
 
-    match obj.get("rootEpochs") {
-        Some(serde_json::Value::Array(epochs)) if !epochs.is_empty() => {
+    if let Some(epochs) = allowlist.root_epochs.as_deref() {
+        if !epochs.is_empty() {
             bail!(
                 "allowlist {} already registers {} root epoch(s); a freshly bootstrapped KMS \
-                 generates new root keys and cannot serve against existing rootEpochs — run \
-                 `dstackup destroy --purge` or clean up {} before deploying a fresh KMS CVM",
+                 generates new root keys and cannot serve against existing rootEpochs — clean up \
+                 {} or run `dstackup destroy --purge` (wipes KMS keys) before deploying a fresh \
+                 KMS CVM",
                 path.display(),
                 epochs.len(),
                 path.display()
             );
         }
-        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Array(_)) => {}
-        Some(_) => bail!("allowlist `rootEpochs` must be an array"),
+    }
+
+    if let Some(epoch) = allowlist.current_root_epoch.filter(|&e| e > 0) {
+        bail!(
+            "allowlist {} sets currentRootEpoch={epoch} without matching rootEpochs; clean up {} \
+             or run `dstackup destroy --purge` (wipes KMS keys) before deploying a fresh KMS CVM",
+            path.display(),
+            path.display()
+        );
     }
 
     Ok(())
@@ -291,10 +316,7 @@ pub fn register_kms_root_epoch_in_allowlist(
     ca_pubkey: &[u8],
     k256_pubkey: &[u8],
 ) -> Result<()> {
-    let norm_app_id = norm_hex(kms_app_id);
-    if norm_app_id.len() != 40 || hex::decode(&norm_app_id).is_err() {
-        bail!("invalid KMS app ID '{kms_app_id}': expected 20 hex-encoded bytes");
-    }
+    let norm_app_id = validate_kms_app_id(kms_app_id, "invalid KMS app ID")?;
     if ca_pubkey.is_empty() {
         bail!("KMS root CA public key must not be empty");
     }
@@ -303,17 +325,12 @@ pub fn register_kms_root_epoch_in_allowlist(
     }
 
     let _lock = crate::fsutil::lock_exclusive(path)?;
-    let body = std::fs::read_to_string(path)
+    let mut allowlist = AllowlistFile::load_optional(path)?
         .with_context(|| format!("reading allowlist {}", path.display()))?;
-    let mut v: serde_json::Value = serde_json::from_str(&body)
-        .with_context(|| format!("parsing allowlist {}", path.display()))?;
-    let obj = v
-        .as_object_mut()
-        .with_context(|| format!("allowlist {} must be a JSON object", path.display()))?;
 
     let formatted_addr = format!("0x{norm_app_id}");
-    match obj.get("kmsContractAddr") {
-        Some(serde_json::Value::String(existing)) if !norm_hex(existing).is_empty() => {
+    match allowlist.kms_contract_addr.as_deref() {
+        Some(existing) if !norm_hex(existing).is_empty() => {
             if norm_hex(existing) != norm_app_id {
                 bail!(
                     "allowlist {} already sets kmsContractAddr to {existing}, \
@@ -322,32 +339,17 @@ pub fn register_kms_root_epoch_in_allowlist(
                 );
             }
         }
-        None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => {
-            obj.insert(
-                "kmsContractAddr".to_string(),
-                serde_json::Value::String(formatted_addr),
-            );
+        _ => {
+            allowlist.kms_contract_addr = Some(formatted_addr);
         }
-        Some(_) => bail!("allowlist `kmsContractAddr` must be a string"),
     }
 
     let ca_hex = hex::encode(ca_pubkey);
     let k256_hex = hex::encode(k256_pubkey);
-    match obj.get("rootEpochs") {
-        Some(serde_json::Value::Array(epochs)) if !epochs.is_empty() => {
-            let epoch0 = epochs[0]
-                .as_object()
-                .context("allowlist `rootEpochs[0]` must be a JSON object")?;
-            let existing_ca = epoch0
-                .get("caPubkey")
-                .and_then(|s| s.as_str())
-                .map(norm_hex)
-                .unwrap_or_default();
-            let existing_k256 = epoch0
-                .get("k256Pubkey")
-                .and_then(|s| s.as_str())
-                .map(norm_hex)
-                .unwrap_or_default();
+    match allowlist.root_epochs.as_deref() {
+        Some(epochs) if !epochs.is_empty() => {
+            let existing_ca = norm_hex(&epochs[0].ca_pubkey);
+            let existing_k256 = norm_hex(&epochs[0].k256_pubkey);
             if existing_ca != ca_hex || existing_k256 != k256_hex {
                 bail!(
                     "allowlist {} already registers a different rootEpochs[0]; \
@@ -356,30 +358,32 @@ pub fn register_kms_root_epoch_in_allowlist(
                 );
             }
         }
-        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Array(_)) => {
-            obj.insert(
-                "rootEpochs".to_string(),
-                json!([{
-                    "caPubkey": format!("0x{ca_hex}"),
-                    "k256Pubkey": format!("0x{k256_hex}"),
-                }]),
-            );
-            obj.entry("currentRootEpoch").or_insert_with(|| json!(0));
+        _ => {
+            if let Some(epoch) = allowlist.current_root_epoch.filter(|&e| e > 0) {
+                bail!(
+                    "allowlist {} sets currentRootEpoch={epoch} with empty rootEpochs; \
+                     refusing to register epoch 0 against an inconsistent currentRootEpoch",
+                    path.display()
+                );
+            }
+            allowlist.root_epochs = Some(vec![AllowlistRootEpoch {
+                ca_pubkey: format!("0x{ca_hex}"),
+                k256_pubkey: format!("0x{k256_hex}"),
+                extra: serde_json::Map::new(),
+            }]);
+            allowlist.current_root_epoch = Some(0);
         }
-        Some(_) => bail!("allowlist `rootEpochs` must be an array"),
     }
 
-    crate::fsutil::write_atomic(path, &serde_json::to_string_pretty(&v)?)
-        .with_context(|| format!("writing allowlist {}", path.display()))?;
-    Ok(())
+    allowlist.save(path)
 }
 
-/// Reject empty or explicitly pre-0.6 KMS container image tags.
+/// Reject empty or explicitly pre-0.6.6 KMS container image tags.
 ///
-/// `dstackup` renders the 0.6+ `[listeners.*]` `kms.toml` layout and registers
-/// root epoch 0 after bootstrap, neither of which pre-0.6 KMS releases support.
-/// Unversioned tags (such as `latest` or custom local tags) and digest-only
-/// references are allowed.
+/// `dstackup` renders the 0.6.6+ `[listeners.*]` + `core.keyring_dir` `kms.toml`
+/// layout and registers root epoch 0 after bootstrap. Unversioned tags (such as
+/// `latest` or custom local tags) and digest-only references are allowed; when a
+/// digest (`@sha256:...`) is also present, the tag check is advisory.
 pub fn validate_kms_image(image: &str) -> Result<()> {
     let image = image.trim();
     if image.is_empty() {
@@ -388,12 +392,15 @@ pub fn validate_kms_image(image: &str) -> Result<()> {
     let without_digest = image.split('@').next().unwrap_or(image);
     let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
     if let Some((_, tag)) = last_segment.split_once(':') {
-        if let Some((major, minor)) = parse_semver_major_minor(tag) {
-            if (major, minor) < (0, 6) {
+        if let Some(parsed) = parse_semver(tag) {
+            let ver = (parsed.major, parsed.minor, parsed.patch);
+            let too_old = ver < MIN_KMS_VERSION || (ver == MIN_KMS_VERSION && parsed.is_prerelease);
+            if too_old {
                 bail!(
-                    "--kms-image '{image}' targets KMS {major}.{minor}, which is older than 0.6; \
-                     dstackup requires KMS 0.6+ for the [listeners.*] config layout and \
-                     root-epoch authorization"
+                    "--kms-image '{image}' targets KMS {}, which is older than \
+                     {MIN_KMS_VERSION_STR}; dstackup requires KMS {MIN_KMS_VERSION_STR}+ for the \
+                     [listeners.*] and core.keyring_dir config layout and root-epoch authorization",
+                    parsed.display
                 );
             }
         }
@@ -401,7 +408,15 @@ pub fn validate_kms_image(image: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_semver_major_minor(tag: &str) -> Option<(u64, u64)> {
+struct ParsedSemver<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    is_prerelease: bool,
+    display: &'a str,
+}
+
+fn parse_semver(tag: &str) -> Option<ParsedSemver<'_>> {
     let s = tag
         .strip_prefix('v')
         .or_else(|| tag.strip_prefix('V'))
@@ -415,11 +430,43 @@ fn parse_semver_major_minor(tag: &str) -> Option<(u64, u64)> {
         return None;
     }
     let minor_str = &rest[..minor_len];
-    let trailing = &rest[minor_len..];
-    if !trailing.is_empty() && !matches!(trailing.as_bytes()[0], b'.' | b'-' | b'+' | b'_') {
+    let rest = &rest[minor_len..];
+    let (patch, trailing) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let patch_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if patch_len == 0 {
+            return None;
+        }
+        (
+            after_dot[..patch_len].parse().ok()?,
+            &after_dot[patch_len..],
+        )
+    } else {
+        (0, rest)
+    };
+    if !trailing.is_empty()
+        && !matches!(trailing.as_bytes()[0], b'.' | b'-' | b'+' | b'_')
+        && !trailing.as_bytes()[0].is_ascii_alphabetic()
+    {
         return None;
     }
-    Some((major_str.parse().ok()?, minor_str.parse().ok()?))
+    let is_prerelease = !trailing.starts_with('+') && {
+        let suffix = trailing.trim_start_matches(['-', '.', '_']);
+        let alpha_len = suffix
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+        matches!(
+            suffix[..alpha_len].to_ascii_lowercase().as_str(),
+            "rc" | "alpha" | "beta" | "pre" | "dev"
+        )
+    };
+    Some(ParsedSemver {
+        major: major_str.parse().ok()?,
+        minor: minor_str.parse().ok()?,
+        patch,
+        is_prerelease,
+        display: s,
+    })
 }
 
 /// public OS-image download URL template used by the KMS image-hash verifier.
@@ -531,21 +578,25 @@ auto_bootstrap_domain = "{bootstrap_domain}"
 /// allowlist is empty (no replication; self-bootstrap is hands-off), and per-app
 /// compose hashes are added by `dstack run`.
 pub fn auth_allowlist_json(cfg: &HostConfig) -> String {
-    let allowlist = json!({
-        "osImages": if cfg.os_image_hash.is_empty() {
-            Vec::<String>::new()
-        } else {
-            vec![cfg.os_image_hash.clone()]
-        },
-        "kms": {
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "kms".to_string(),
+        json!({
             "mrAggregated": [],
             "devices": [],
             "allowAnyDevice": true
+        }),
+    );
+    let allowlist = AllowlistFile {
+        os_images: if cfg.os_image_hash.is_empty() {
+            Vec::new()
+        } else {
+            vec![cfg.os_image_hash.clone()]
         },
-        "apps": {}
-    });
-    // infallible pretty-print via Value's Display; see compose::build_app_compose.
-    format!("{allowlist:#}")
+        extra,
+        ..Default::default()
+    };
+    serde_json::to_string_pretty(&allowlist).unwrap_or_default()
 }
 
 /// default reproducibly-built KMS image, digest-pinned since it is measured into the
@@ -948,12 +999,23 @@ mod tests {
     }
 
     #[test]
-    fn validate_kms_image_requires_0_6_or_newer() {
+    fn validate_kms_image_requires_0_6_6_or_newer() {
+        assert_eq!(
+            MIN_KMS_VERSION_STR,
+            format!(
+                "{}.{}.{}",
+                MIN_KMS_VERSION.0, MIN_KMS_VERSION.1, MIN_KMS_VERSION.2
+            )
+        );
         for ok in [
             DEFAULT_KMS_IMAGE,
-            "ghcr.io/dstack-tee/dstack-kms:0.6.0",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.6",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.6-snp",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.6+build1",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.7-rc1",
             "ghcr.io/dstack-tee/dstack-kms:0.6.7-snp",
             "ghcr.io/dstack-tee/dstack-kms:v0.6.7@sha256:abcdef",
+            "ghcr.io/dstack-tee/dstack-kms:0.7",
             "ghcr.io/dstack-tee/dstack-kms:1.0.0",
             "ghcr.io/dstack-tee/dstack-kms:latest",
             "localhost:5000/dstack-kms:dev",
@@ -972,6 +1034,17 @@ mod tests {
             "ghcr.io/dstack-tee/dstack-kms:0.5",
             "ghcr.io/dstack-tee/dstack-kms:0.5.0-rc1",
             "ghcr.io/dstack-tee/dstack-kms:0.4.2",
+            "ghcr.io/dstack-tee/dstack-kms:0.6",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.0",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.4",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.5",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.5snp",
+            "ghcr.io/dstack-tee/dstack-kms:v0.6.5-rc1",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.5@sha256:abcdef",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.6-rc1",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.6-alpha",
+            "ghcr.io/dstack-tee/dstack-kms:0.6.6-beta.2",
+            "ghcr.io/dstack-tee/dstack-kms:v0.6.6rc1",
             "localhost:5000/dstack-kms:0.5.11",
         ] {
             assert!(
@@ -979,6 +1052,11 @@ mod tests {
                 "expected {bad} to be rejected"
             );
         }
+
+        let err = validate_kms_image("ghcr.io/dstack-tee/dstack-kms:0.6")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("KMS 0.6,"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1050,7 +1128,14 @@ mod tests {
             .unwrap();
         register_app_in_allowlist(&path, &"33".repeat(20), &"44".repeat(32)).unwrap();
 
-        // Re-running with a new OS image appends it without wiping apps or KMS roots.
+        // Re-running with a new OS image appends it without wiping apps, KMS roots,
+        // or unknown policy fields.
+        let mut with_policy: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        with_policy["allowedTcbStatuses"] = json!(["UpToDate"]);
+        with_policy["apps"]["33".repeat(20)]["currentAppEpoch"] = json!(2);
+        std::fs::write(&path, serde_json::to_string_pretty(&with_policy).unwrap()).unwrap();
+
         ensure_allowlist(
             &path,
             &HostConfig {
@@ -1064,7 +1149,9 @@ mod tests {
         assert_eq!(v["osImages"], json!(["0xaa", "0xbb"]));
         assert_eq!(v["kmsContractAddr"], format!("0x{}", "11".repeat(20)));
         assert_eq!(v["rootEpochs"].as_array().unwrap().len(), 1);
-        assert!(v["apps"].get("33".repeat(20)).is_some());
+        assert_eq!(v["allowedTcbStatuses"], json!(["UpToDate"]));
+        assert_eq!(v["kms"]["allowAnyDevice"], json!(true));
+        assert_eq!(v["apps"]["33".repeat(20)]["currentAppEpoch"], json!(2));
     }
 
     #[test]
@@ -1074,12 +1161,14 @@ mod tests {
         let kms_id = "11".repeat(20);
         let other_id = "22".repeat(20);
 
-        // Missing or fresh allowlist is ready.
-        check_allowlist_ready_for_fresh_kms(&path, &kms_id).unwrap();
+        // Missing or fresh allowlist is ready (both preflight and pre-CreateVm).
+        check_allowlist_ready_for_fresh_kms(&path, None).unwrap();
+        check_allowlist_ready_for_fresh_kms(&path, Some(&kms_id)).unwrap();
         ensure_allowlist(&path, &HostConfig::default()).unwrap();
-        check_allowlist_ready_for_fresh_kms(&path, &kms_id).unwrap();
+        check_allowlist_ready_for_fresh_kms(&path, None).unwrap();
+        check_allowlist_ready_for_fresh_kms(&path, Some(&kms_id)).unwrap();
 
-        // Conflicting kmsContractAddr without rootEpochs is rejected.
+        // Conflicting kmsContractAddr without rootEpochs is rejected once expected_app_id is known.
         std::fs::write(
             &path,
             serde_json::to_string_pretty(&json!({
@@ -1089,20 +1178,42 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err = check_allowlist_ready_for_fresh_kms(&path, &kms_id)
+        check_allowlist_ready_for_fresh_kms(&path, None).unwrap();
+        let err = check_allowlist_ready_for_fresh_kms(&path, Some(&kms_id))
             .unwrap_err()
             .to_string();
         assert!(err.contains("kmsContractAddr"), "unexpected error: {err}");
         assert!(err.contains("destroy --purge"), "unexpected error: {err}");
 
-        // Populated rootEpochs is rejected even when kmsContractAddr matches.
+        // Populated rootEpochs is rejected immediately in preflight (None) and before CreateVm.
         std::fs::write(&path, auth_allowlist_json(&HostConfig::default())).unwrap();
         register_kms_root_epoch_in_allowlist(&path, &kms_id, &[0x30; 48], &[0x02; 33]).unwrap();
-        let err = check_allowlist_ready_for_fresh_kms(&path, &kms_id)
+        for expected in [None, Some(kms_id.as_str())] {
+            let err = check_allowlist_ready_for_fresh_kms(&path, expected)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("rootEpochs"), "unexpected error: {err}");
+            assert!(err.contains("destroy --purge"), "unexpected error: {err}");
+        }
+
+        // Nonzero currentRootEpoch with empty rootEpochs is rejected in preflight and registration.
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "currentRootEpoch": 1,
+                "rootEpochs": [],
+                "apps": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = check_allowlist_ready_for_fresh_kms(&path, None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("rootEpochs"), "unexpected error: {err}");
-        assert!(err.contains("destroy --purge"), "unexpected error: {err}");
+        assert!(err.contains("currentRootEpoch"), "unexpected error: {err}");
+        assert!(
+            register_kms_root_epoch_in_allowlist(&path, &kms_id, &[0x30; 48], &[0x02; 33]).is_err()
+        );
     }
 
     #[test]

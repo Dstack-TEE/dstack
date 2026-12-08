@@ -14,42 +14,38 @@
 //! before writing `kmsContractAddr` and `rootEpochs[0]` into
 //! `auth-allowlist.json`.
 
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use dstack_attest::attestation::{
-    AttestationVerifier, DstackVerifiedReport, VerifiedAttestation, VersionedAttestation,
+use dstack_attest::attestation::AttestationVerifier;
+use dstack_cli_core::config::{
+    norm_hex, RegisteredKmsRoot, DEFAULT_IMAGE_DOWNLOAD_URL, MIN_KMS_VERSION_STR,
 };
-use dstack_cli_core::config::{norm_hex, RegisteredKmsRoot};
 use dstack_cli_core::host::Platform;
 use dstack_cli_core::vmm::Vmm;
 use dstack_kms_rpc::{kms_client::KmsClient, GetMetaResponse};
-use dstack_mr::TdxMeasurements;
-use dstack_types::TdxAttestationVariant;
+use dstack_verifier::{CvmVerifier, VerificationRequest};
 use ra_rpc::client::RaClientConfig;
+use ra_tls::attestation::TeeVariant;
 use ra_tls::traits::CertExt;
 use sha3::{Digest, Keccak256};
 use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo, X509Certificate};
 
 const KMS_RPC_CERT_USAGE: &str = "kms:rpc";
+const VERIFIER_IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Expected identity of the KMS CVM being bootstrapped on this host.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpectedKms<'a> {
     pub platform: Platform,
     /// Expected 20-byte KMS app ID (hex, with or without `0x`).
     pub app_id: &'a str,
     /// Expected 32-byte KMS compose hash (hex, with or without `0x`).
     pub compose_hash: &'a str,
-    /// Expected 32-byte OS image hash (hex, with or without `0x`), unless
-    /// `--allow-unpinned-image` was explicitly requested.
-    pub os_image_hash: Option<&'a str>,
-    /// Local guest OS image directory, required when verifying legacy TDX
-    /// measurements against the pinned image files.
-    pub image_dir: Option<&'a Path>,
+    /// Expected 32-byte OS image hash (hex, with or without `0x`).
+    pub os_image_hash: &'a str,
 }
 
 /// Verified RA-TLS peer certificate captured during a `KMS.GetMeta` call.
@@ -103,17 +99,37 @@ pub(crate) fn generated_keys_report_data(ca_pubkey: &[u8], k256_pubkey: &[u8]) -
 
 /// Poll `KMS.GetMeta` on `kms_url` until the bootstrapped KMS serves its
 /// attested `bootstrap_info`, then cryptographically verify the bootstrap
-/// evidence and return the material to record in `auth-allowlist.json`.
+/// evidence via [`CvmVerifier`] and return the material to record in
+/// `auth-allowlist.json`.
 pub(crate) async fn wait_and_verify_kms_bootstrap(
     vmm: &Vmm,
     vm_id: &str,
     kms_url: &str,
     expected: &ExpectedKms<'_>,
+    image_cache_dir: &Path,
     timeout: Duration,
 ) -> Result<VerifiedKmsBootstrap> {
-    let (meta, peer, verifier) =
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (meta, peer, attestation_verifier) =
         poll_kms_get_meta(vmm, vm_id, kms_url, expected.platform, timeout).await?;
-    verify_kms_bootstrap(&meta, Some(peer.as_ref()), expected, &verifier).await
+    let cvm_verifier = CvmVerifier::new(
+        image_cache_dir.display().to_string(),
+        DEFAULT_IMAGE_DOWNLOAD_URL.to_string(),
+        VERIFIER_IMAGE_DOWNLOAD_TIMEOUT,
+        attestation_verifier,
+    );
+    loop {
+        match verify_kms_bootstrap(&meta, Some(peer.as_ref()), expected, &cvm_verifier).await {
+            Ok(verified) => return Ok(verified),
+            Err(err)
+                if sev_snp_qvl::collateral_unavailable(&err)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Poll `KMS.GetMeta` on `kms_url` for an already-registered KMS CVM and check
@@ -155,7 +171,7 @@ async fn poll_kms_get_meta(
             let Some(attestation) = info.attestation else {
                 bail!("KMS server certificate has no verified attestation");
             };
-            verify_platform_report(&attestation, platform)?;
+            verify_platform_variant(Some(attestation.quote.variant()), platform)?;
             let app_info = attestation
                 .decode_app_info(false)
                 .context("decoding KMS app info from server certificate attestation")?;
@@ -231,26 +247,15 @@ async fn poll_kms_get_meta(
     }
 }
 
-fn verify_platform_report(verified: &VerifiedAttestation, expected: Platform) -> Result<()> {
-    match expected {
-        Platform::Tdx => {
-            if !matches!(verified.report, DstackVerifiedReport::DstackTdx(_)) {
-                bail!(
-                    "expected a TDX KMS attestation, got {:?}",
-                    verified.quote.variant()
-                );
-            }
-        }
-        Platform::AmdSevSnp => {
-            if !matches!(verified.report, DstackVerifiedReport::DstackAmdSevSnp(_)) {
-                bail!(
-                    "expected an AMD SEV-SNP KMS attestation, got {:?}",
-                    verified.quote.variant()
-                );
-            }
+fn verify_platform_variant(variant: Option<TeeVariant>, expected: Platform) -> Result<()> {
+    match (expected, variant) {
+        (Platform::Tdx, Some(TeeVariant::DstackTdx))
+        | (Platform::AmdSevSnp, Some(TeeVariant::DstackAmdSevSnp)) => Ok(()),
+        (Platform::Tdx, other) => bail!("expected a TDX KMS attestation, got {other:?}"),
+        (Platform::AmdSevSnp, other) => {
+            bail!("expected an AMD SEV-SNP KMS attestation, got {other:?}")
         }
     }
-    Ok(())
 }
 
 fn verify_ca_and_peer_cert(
@@ -345,12 +350,14 @@ pub(crate) async fn verify_kms_bootstrap(
     meta: &GetMetaResponse,
     peer: Option<VerifiedPeerCert<'_>>,
     expected: &ExpectedKms<'_>,
-    verifier: &AttestationVerifier,
+    verifier: &CvmVerifier,
 ) -> Result<VerifiedKmsBootstrap> {
-    let bootstrap = meta.bootstrap_info.as_ref().context(
-        "KMS GetMeta returned no bootstrap_info attestation \
-         (requires KMS 0.6+ with attested bootstrap)",
-    )?;
+    let bootstrap = meta.bootstrap_info.as_ref().with_context(|| {
+        format!(
+            "KMS GetMeta returned no bootstrap_info attestation \
+             (requires KMS {MIN_KMS_VERSION_STR}+ with attested bootstrap)"
+        )
+    })?;
     if bootstrap.ca_pubkey.is_empty() {
         bail!("KMS bootstrap_info has empty ca_pubkey");
     }
@@ -370,24 +377,43 @@ pub(crate) async fn verify_kms_bootstrap(
         peer.map(|p| p.cert_der),
     )?;
 
-    let versioned = VersionedAttestation::from_bytes(&bootstrap.attestation)
-        .context("decoding KMS bootstrap attestation")?;
-    let verified = versioned
-        .into_v1()
-        .verify(verifier)
+    let response = verifier
+        .verify(VerificationRequest {
+            quote: None,
+            event_log: None,
+            vm_config: None,
+            attestation: Some(bootstrap.attestation.clone()),
+        })
         .await
-        .context("KMS bootstrap attestation verification failed")?;
+        .context("verifying KMS bootstrap attestation")?;
+    if !response.is_valid {
+        bail!(
+            "KMS bootstrap attestation verification failed: {}",
+            response.reason.as_deref().unwrap_or("unknown reason")
+        );
+    }
+    if !response.details.quote_verified
+        || !response.details.os_image_hash_verified
+        || !response.details.event_log_verified
+    {
+        bail!("KMS bootstrap attestation did not complete all verification checks");
+    }
 
-    verify_platform_report(&verified, expected.platform)?;
+    verify_platform_variant(response.details.tee_variant, expected.platform)?;
 
-    let expected_rd = generated_keys_report_data(&bootstrap.ca_pubkey, &bootstrap.k256_pubkey);
-    if verified.report_data != expected_rd {
+    let expected_rd = hex::encode(generated_keys_report_data(
+        &bootstrap.ca_pubkey,
+        &bootstrap.k256_pubkey,
+    ));
+    if response.details.report_data.as_deref() != Some(expected_rd.as_str()) {
         bail!("KMS bootstrap attestation report_data does not match bootstrap_info public keys");
     }
 
-    let app_info = verified
-        .decode_app_info(false)
-        .context("decoding KMS app info from bootstrap attestation")?;
+    let app_info = response
+        .details
+        .app_info
+        .as_ref()
+        .context("KMS bootstrap verification returned no app_info")?;
     if app_info.app_id.len() != 20 {
         bail!(
             "attested KMS app_id must be 20 bytes, got {}",
@@ -427,31 +453,15 @@ pub(crate) async fn verify_kms_bootstrap(
         );
     }
 
-    if let Some(expected_os_image) = expected.os_image_hash {
-        let verified_os_image = match &verified.report {
-            DstackVerifiedReport::DstackAmdSevSnp(report) => {
-                let binding = dstack_mr::sev::verify_sev_launch(
-                    &report.measurement,
-                    &report.host_data,
-                    &verified.config,
-                )
-                .context("verifying AMD SEV-SNP launch measurement for KMS")?;
-                hex::encode(&binding.os_image_hash)
-            }
-            DstackVerifiedReport::DstackTdx(_) => {
-                verify_tdx_os_image(&verified, expected.image_dir)?
-            }
-            _ => bail!(
-                "unsupported KMS attestation quote variant: {:?}",
-                verified.quote.variant()
-            ),
-        };
-        if norm_hex(&verified_os_image) != norm_hex(expected_os_image) {
-            bail!(
-                "attested KMS os_image_hash 0x{verified_os_image} does not match pinned 0x{}",
-                norm_hex(expected_os_image)
-            );
-        }
+    if app_info.os_image_hash.is_empty() {
+        bail!("attested KMS bootstrap evidence does not carry os_image_hash");
+    }
+    let verified_os_image = hex::encode(&app_info.os_image_hash);
+    if norm_hex(&verified_os_image) != norm_hex(expected.os_image_hash) {
+        bail!(
+            "attested KMS os_image_hash 0x{verified_os_image} does not match pinned 0x{}",
+            norm_hex(expected.os_image_hash)
+        );
     }
 
     Ok(VerifiedKmsBootstrap {
@@ -459,105 +469,6 @@ pub(crate) async fn verify_kms_bootstrap(
         ca_pubkey: bootstrap.ca_pubkey.clone(),
         k256_pubkey: bootstrap.k256_pubkey.clone(),
     })
-}
-
-/// Cryptographically bind a TDX KMS attestation's `vm_config.os_image_hash` to
-/// the hardware-signed `MRTD` and `RTMR[0..=2]` registers.
-///
-/// - For `TdxAttestationVariant::Lite`, verifies the embedded `tdx_measurement`
-///   document and ACPI table digests via [`dstack_mr::tdx::verify_tdx_lite_os`].
-/// - For `TdxAttestationVariant::Legacy`, verifies `sha256sum.txt` in the local
-///   guest image directory and recomputes expected MRs from its `metadata.json`
-///   artifacts via [`dstack_mr::Machine`].
-fn verify_tdx_os_image(verified: &VerifiedAttestation, image_dir: Option<&Path>) -> Result<String> {
-    let report = verified
-        .report
-        .tdx_report()
-        .context("missing TDX report in KMS bootstrap attestation")?
-        .report
-        .as_td10()
-        .context("decoding TDX 1.0 report in KMS bootstrap attestation")?;
-    let verified_mrs = TdxMeasurements {
-        mrtd: report.mr_td.to_vec(),
-        rtmr0: report.rt_mr0.to_vec(),
-        rtmr1: report.rt_mr1.to_vec(),
-        rtmr2: report.rt_mr2.to_vec(),
-    };
-    let vm_config = verified
-        .decode_vm_config(&verified.config)
-        .context("decoding KMS vm_config from bootstrap attestation")?;
-    match vm_config.tdx_attestation_variant {
-        TdxAttestationVariant::Lite => {
-            let tdx_quote = verified
-                .tdx_quote()
-                .context("missing TDX quote in KMS bootstrap attestation")?;
-            dstack_mr::tdx::verify_tdx_lite_os(&verified_mrs, &tdx_quote.event_log, &vm_config)
-                .context("verifying TDX lite OS image measurements for KMS")?;
-        }
-        TdxAttestationVariant::Legacy => {
-            let image_dir = image_dir.context(
-                "legacy TDX OS image verification requires the local guest image directory",
-            )?;
-            let sha256sum_path = image_dir.join("sha256sum.txt");
-            let sha256sum_doc = fs::read_to_string(&sha256sum_path)
-                .with_context(|| format!("reading {}", sha256sum_path.display()))?;
-            let local_digest = dstack_types::image_hash_from_sha256sum(sha256sum_doc.as_bytes());
-            if vm_config.os_image_hash != local_digest {
-                bail!(
-                    "KMS vm_config os_image_hash 0x{} does not match local sha256sum.txt digest 0x{}",
-                    hex::encode(&vm_config.os_image_hash),
-                    hex::encode(local_digest)
-                );
-            }
-            let meta_path = image_dir.join("metadata.json");
-            let image_info: dstack_types::ImageInfo = serde_json::from_str(
-                &fs::read_to_string(&meta_path)
-                    .with_context(|| format!("reading {}", meta_path.display()))?,
-            )
-            .with_context(|| format!("parsing {}", meta_path.display()))?;
-            let fw_path = image_dir.join(&image_info.bios).display().to_string();
-            let kernel_path = image_dir.join(&image_info.kernel).display().to_string();
-            let initrd_path = image_dir.join(&image_info.initrd).display().to_string();
-            let kernel_cmdline = dstack_mr::tdx::measured_kernel_cmdline(&image_info.cmdline);
-            let expected_mrs = dstack_mr::Machine::builder()
-                .cpu_count(vm_config.cpu_count)
-                .memory_size(vm_config.memory_size)
-                .firmware(&fw_path)
-                .kernel(&kernel_path)
-                .initrd(&initrd_path)
-                .kernel_cmdline(&kernel_cmdline)
-                .root_verity(true)
-                .hotplug_off(vm_config.hotplug_off)
-                .maybe_two_pass_add_pages(vm_config.qemu_single_pass_add_pages)
-                .normalized_setup_header(image_info.kernel_header_normalized)
-                .maybe_pic(vm_config.pic)
-                .maybe_qemu_version(vm_config.qemu_version.clone())
-                .maybe_pci_hole64_size(if vm_config.pci_hole64_size > 0 {
-                    Some(vm_config.pci_hole64_size)
-                } else {
-                    None
-                })
-                .hugepages(vm_config.hugepages)
-                .numa_nodes(&vm_config.numa_nodes)
-                .num_gpus(vm_config.num_gpus)
-                .num_nics(vm_config.num_nics)
-                .num_verity_volumes(vm_config.num_verity_volumes)
-                .extra_root_devices(&vm_config.extra_root_devices)
-                .swtpm(vm_config.swtpm)
-                .num_nvswitches(vm_config.num_nvswitches)
-                .host_share_mode(vm_config.host_share_mode.clone())
-                .ovmf_variant(vm_config.ovmf_variant.unwrap_or_default())
-                .build()
-                .measure()
-                .context("computing expected TDX measurements from local guest image")?;
-            dstack_mr::tdx::assert_tdx_mrs_eq(&expected_mrs, &verified_mrs)
-                .context("TDX KMS bootstrap measurements do not match local guest image")?;
-        }
-    }
-    if vm_config.os_image_hash.is_empty() {
-        bail!("attested KMS bootstrap evidence does not carry os_image_hash");
-    }
-    Ok(hex::encode(&vm_config.os_image_hash))
 }
 
 #[cfg(test)]
@@ -574,10 +485,22 @@ mod tests {
         OvmfSectionParam, SnpMeasurementDocument,
     };
     use dstack_types::mr_config::MrConfigV3;
-    use dstack_types::{KeyProviderKind, VmConfig};
+    use dstack_types::{KeyProviderKind, TdxAttestationVariant, VmConfig};
     use ra_tls::cert::CertRequest;
     use ra_tls::rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
     use sha2::{Sha256, Sha384};
+
+    fn test_cvm_verifier(
+        cache_dir: &Path,
+        attestation_verifier: AttestationVerifier,
+    ) -> CvmVerifier {
+        CvmVerifier::new(
+            cache_dir.display().to_string(),
+            String::new(),
+            Duration::from_secs(5),
+            Arc::new(attestation_verifier),
+        )
+    }
 
     struct SnpFixture {
         meta: GetMetaResponse,
@@ -585,7 +508,7 @@ mod tests {
         app_id: String,
         compose_hash: String,
         os_image_hash: String,
-        verifier: AttestationVerifier,
+        verifier: CvmVerifier,
         _server: tokio::task::JoinHandle<()>,
         _dir: tempfile::TempDir,
     }
@@ -742,6 +665,8 @@ mod tests {
             ..Default::default()
         };
 
+        let verifier = test_cvm_verifier(dir.path(), verifier);
+
         SnpFixture {
             meta,
             peer_cert_der: rpc_cert.der().to_vec(),
@@ -776,7 +701,7 @@ mod tests {
         mrtd: [u8; 48],
         rtmrs: [[u8; 48]; 4],
         tdx_gen: Arc<mock_attestation::tdx::TdxGenerator>,
-        verifier: AttestationVerifier,
+        verifier: CvmVerifier,
         _server: tokio::task::JoinHandle<()>,
         _dir: tempfile::TempDir,
     }
@@ -901,6 +826,8 @@ mod tests {
             ..Default::default()
         };
 
+        let verifier = test_cvm_verifier(dir.path(), verifier);
+
         TdxLiteFixture {
             meta,
             peer_cert_der: rpc_cert.der().to_vec(),
@@ -925,8 +852,7 @@ mod tests {
             platform: Platform::AmdSevSnp,
             app_id: &fx.app_id,
             compose_hash: &fx.compose_hash,
-            os_image_hash: Some(&fx.os_image_hash),
-            image_dir: None,
+            os_image_hash: &fx.os_image_hash,
         };
         let peer = VerifiedPeerCert {
             cert_der: &fx.peer_cert_der,
@@ -1010,7 +936,7 @@ mod tests {
 
         let wrong_os_hash = "dd".repeat(32);
         let wrong_os = ExpectedKms {
-            os_image_hash: Some(&wrong_os_hash),
+            os_image_hash: &wrong_os_hash,
             ..expected.clone()
         };
         assert!(
@@ -1059,14 +985,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verifies_tdx_lite_measurements_and_rejects_unmeasured_or_legacy_mismatch() {
+    async fn verifies_tdx_lite_measurements_and_rejects_tampering_or_unavailable_legacy_image() {
         let fx = build_tdx_lite_fixture().await;
         let expected = ExpectedKms {
             platform: Platform::Tdx,
             app_id: &fx.app_id,
             compose_hash: &fx.compose_hash,
-            os_image_hash: Some(&fx.os_image_hash),
-            image_dir: None,
+            os_image_hash: &fx.os_image_hash,
         };
         let peer = VerifiedPeerCert {
             cert_der: &fx.peer_cert_der,
@@ -1112,11 +1037,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{err:#}").contains("TDX lite OS image measurements"),
+            format!("{err:#}").contains("OS image hash verification failed"),
             "unexpected error: {err:#}"
         );
 
-        // Legacy TDX must fail closed when local image_dir is absent or sha256sum.txt mismatches.
+        // Legacy TDX must fail closed when the OS image is not available to CvmVerifier.
         let mut legacy_vm_config = fx.vm_config.clone();
         legacy_vm_config.tdx_attestation_variant = TdxAttestationVariant::Legacy;
         legacy_vm_config.tdx_measurement = None;
@@ -1141,26 +1066,10 @@ mod tests {
         legacy_meta.bootstrap_info.as_mut().unwrap().attestation = legacy_att;
         let err = verify_kms_bootstrap(&legacy_meta, Some(peer), &expected, &fx.verifier)
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(
-            err.contains("local guest image directory"),
-            "unexpected error: {err}"
-        );
-
-        let fake_img_dir = tempfile::tempdir().unwrap();
-        std::fs::write(fake_img_dir.path().join("sha256sum.txt"), "wrong\n").unwrap();
-        let legacy_expected = ExpectedKms {
-            image_dir: Some(fake_img_dir.path()),
-            ..expected.clone()
-        };
-        let err = verify_kms_bootstrap(&legacy_meta, Some(peer), &legacy_expected, &fx.verifier)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("sha256sum.txt digest"),
-            "unexpected error: {err}"
+            format!("{err:#}").contains("OS image hash verification failed"),
+            "unexpected error: {err:#}"
         );
     }
 
