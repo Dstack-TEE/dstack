@@ -103,6 +103,14 @@ impl Vmm {
             .map_err(|e| anyhow!("vmm CreateVm rpc failed: {e}"))
     }
 
+    /// start a stopped VM by id.
+    pub async fn start_vm(&self, id: &str) -> Result<()> {
+        self.rpc
+            .start_vm(Id { id: id.to_string() })
+            .await
+            .map_err(|e| anyhow!("vmm StartVm rpc failed: {e}"))
+    }
+
     /// stop a VM by id, keeping its disk (so its keys survive a re-install).
     pub async fn stop_vm(&self, id: &str) -> Result<()> {
         self.rpc

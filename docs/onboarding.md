@@ -245,7 +245,13 @@ sudo /opt/dstack-test/bin/dstackup destroy --prefix /opt/dstack-test --purge
 This onboarding path is designed for one operator on one host.
 
 - The VMM dashboard and management API bind to `127.0.0.1` by default. Use SSH tunneling for remote access.
-- `dstackup install` pins the app OS image hash from the selected guest image (`digest.txt` on all platforms). If pinning is enabled and the digest cannot be read, install fails.
+- `dstackup install` pins the app OS image hash from the selected guest image
+  (`digest.txt` on all platforms). If the digest cannot be read in KMS mode,
+  install fails before creating any VM.
+- Re-running `dstackup install` preserves existing `apps`, `kmsContractAddr`,
+  and `rootEpochs` in `auth-allowlist.json`, and appends any newly selected
+  image digest to `osImages` (append-only; edit `auth-allowlist.json` directly
+  or run `dstackup destroy --purge` to revoke an older OS image).
 - `dstack deploy` registers the app compose hash in the local auth allowlist from `dstackup install`. Without that allowlist update, a KMS-mode app can boot but will not receive keys.
 - Gateway is not part of this flow. Apps are exposed through direct host port mappings.
 
@@ -273,7 +279,7 @@ All platforms pin apps with `digest.txt`. If the selected image does not contain
 no os-image pin: could not read digest.txt
 ```
 
-Use `--image` or `--image-path` with an image that contains `digest.txt`. Do not use `--allow-unpinned-image` for onboarding unless you intentionally want apps to boot without OS-image pinning.
+Use `--image` or `--image-path` with an image that contains `digest.txt` (or pass `--no-kms` if you only want VMM + auth without KMS).
 
 ### No key provider on TDX
 
@@ -315,14 +321,30 @@ The KMS VM ID is printed by `dstackup install` when it creates or reuses the KMS
 
 ### Upgrading the local KMS to root epochs
 
-Upgrade the bundled `dstack-auth` together with the KMS. Before normal key release,
-set `kmsContractAddr` in the host's `auth-allowlist.json` to the KMS's attested app ID
-and register the verified bootstrap CA/k256 public keys in `rootEpochs` (epoch zero).
-Use the bootstrap evidence to verify these keys; do not trust an unauthenticated
-metadata response. Set `currentRootEpoch` to the active registered epoch (initially
-zero). See [root registration and rotation](deployment.md#rotating-kms-root-keys).
-The local installer does not register these keys automatically; an older installed
-KMS can continue using the legacy boot routes while this migration is prepared.
+Fresh `dstackup install` runs deploy KMS 0.6.6+ and automatically verify the KMS
+bootstrap attestation before recording `kmsContractAddr` and `rootEpochs[0]` in
+`auth-allowlist.json`. Bootstrap verification requires outbound network access
+to the configured PCCS on TDX (default `https://pccs.phala.network`), AMD KDS
+on SEV-SNP, and `download.dstack.org` if you boot a legacy TDX guest image
+without `measurement.tdx.cbor`. On re-runs (including after a non-purge `dstackup destroy`, which keeps `auth-allowlist.json` and the
+KMS VM disk), `dstackup install` reuses the existing KMS CVM and verifies that
+it matches the active registered root epoch. When no KMS CVM exists, `dstackup
+install` refuses in preflight to deploy a fresh KMS CVM against an allowlist
+that already registers `rootEpochs` (clean up `auth-allowlist.json` or run
+`dstackup destroy --purge` first; note that `--purge` deletes KMS keys).
+
+Re-running `dstackup install` on an existing pre-0.6.6 local install preserves
+the existing KMS CVM and keys, skips automatic root-epoch registration, and
+prints a warning pointing to this section. Note that re-running `dstackup
+install` does not upgrade an existing KMS CVM in place or restart an already
+running `dstack-auth` unit. When upgrading an older local install manually,
+restart the upgraded `dstack-auth` service together with the KMS upgrade, set
+`kmsContractAddr` in the host's `auth-allowlist.json` to the KMS's attested app
+ID, and register the verified bootstrap CA/k256 public keys in `rootEpochs`
+(epoch zero). Use the bootstrap evidence to verify these keys; do not trust an
+unauthenticated metadata response. Set `currentRootEpoch` to the active
+registered epoch (initially zero). See
+[root registration and rotation](deployment.md#rotating-kms-root-keys).
 
 The Rust backend implements `/authorizeKms` and `/authorizeApp` with the same
 registered-root requirement as the other backends. Missing registration denies key

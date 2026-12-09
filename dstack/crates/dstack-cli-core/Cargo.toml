@@ -10,9 +10,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+hex = { workspace = true, features = ["alloc"] }
 http-client = { workspace = true, features = ["prpc"] }
 dstack-vmm-rpc.workspace = true
 dstack-types.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 safe-write.workspace = true
 # advisory file locking (flock) for the allowlist/state read-modify-write;
@@ -20,4 +22,5 @@ safe-write.workspace = true
 rustix = { version = "0.38", features = ["fs"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 toml.workspace = true

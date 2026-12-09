@@ -6,6 +6,9 @@
 
 use crate::cid::pick_cid_start;
 use crate::cli::{InstallOpts, DEFAULT_AUTH_BIN, DEFAULT_SUPERVISOR_BIN, DEFAULT_VMM_BIN};
+use crate::kms_bootstrap::{
+    wait_and_verify_kms_bootstrap, wait_and_verify_registered_kms, ExpectedKms,
+};
 use crate::state::{read_state, write, write_state, State};
 use crate::systemd::{auth_unit_file, install_unit, tool, unit_active, unit_name, vmm_unit_file};
 use anyhow::{bail, Context, Result};
@@ -14,12 +17,20 @@ use dstack_cli_core::host::Platform;
 use dstack_cli_core::layout::{path_string, InstallLayout};
 use dstack_cli_core::vmm::Vmm;
 use dstack_cli_core::{host, ports, rpc};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as PCommand;
 use std::time::Duration;
+
+const ANN_KMS_APP_ID: &str = "dstackup.kms.app_id";
+const ANN_KMS_COMPOSE_HASH: &str = "dstackup.kms.compose_hash";
+const ANN_KMS_OS_IMAGE_HASH: &str = "dstackup.kms.os_image_hash";
+const ANN_KMS_PREFIX: &str = "dstackup.kms.";
 
 const USER_BINARIES: &[(&str, &str)] = &[("dstack", "dstack")];
 
@@ -80,7 +91,8 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
     let bind = o.expose.clone().unwrap_or_else(|| "127.0.0.1".to_string());
     let dashboard_addr = format!("tcp:{bind}:{}", o.dashboard_port);
     let client_url = format!("http://{bind}:{}", o.dashboard_port);
-    let kms_port = resolve_kms_port(&o, &st)?;
+    let vm_dir = layout.state_dir.join("vm");
+    let allow_path = layout.config_dir.join("auth-allowlist.json");
 
     // management-API token: reuse the one a prior install wrote (so re-runs and
     // an already-running VMM keep matching credentials), else mint a fresh one
@@ -89,26 +101,76 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
     let token_path = layout.config_dir.join("vmm-auth-token");
     let existing_token = read_token_file(&token_path);
 
+    let persisted_kms = if o.no_kms {
+        None
+    } else {
+        scan_persisted_kms_vm(&vm_dir, st.kms_vm_id.as_deref())?
+    };
+    let preferred_kms_id = st
+        .kms_vm_id
+        .as_deref()
+        .or_else(|| persisted_kms.as_ref().map(|k| k.id.as_str()));
+    let live_kms_probe = if o.no_kms {
+        None
+    } else {
+        probe_live_kms_vm(&client_url, existing_token.as_deref(), preferred_kms_id).await?
+    };
+    if let Some(live_vm) = &live_kms_probe {
+        reconcile_live_and_persisted_kms(
+            persisted_kms.as_ref(),
+            live_vm.as_ref(),
+            &vm_dir,
+            if st.vmm_unit.is_empty() {
+                "dstack-vmm"
+            } else {
+                &st.vmm_unit
+            },
+        )?;
+    }
+    let live_kms_vm = live_kms_probe.flatten();
+    let has_existing_kms_vm = persisted_kms.is_some();
+    if !o.no_kms && !o.no_start && !has_existing_kms_vm {
+        config::validate_kms_image(&o.kms_image)?;
+    }
+    let kms_port = resolve_kms_port(&o, &st, persisted_kms.as_ref())?;
+
     // 4. preflight - fail BEFORE any side effect (image download, key provider,
-    //    dirs, units), so a CID/port clash can't half-install the host.
+    //    dirs, units), so a CID/port/allowlist clash can't half-install the host.
+    preflight_allowlist(&allow_path, o.no_kms, o.no_start, has_existing_kms_vm)?;
     let cid_start = pick_cid_start(o.cid_start, st.cid_start, &host::occupied_cid_ranges())?;
     let kms_owned = kms_port_owned(
         &st,
+        persisted_kms.as_ref(),
+        live_kms_vm.as_ref(),
         &client_url,
-        existing_token.as_deref(),
         kms_port,
         o.no_kms,
-    )
-    .await;
-    let port_plan = tcp_port_plan(&o, &st, platform, &bind, &client_url, kms_port, kms_owned);
+    );
+    let port_plan = tcp_port_plan(
+        &o,
+        &st,
+        platform,
+        &bind,
+        &client_url,
+        kms_port,
+        kms_owned,
+        persisted_kms.as_ref(),
+    );
     preflight_ports(&port_plan)?;
 
     // 5. resolve the guest image: explicit --image, else the newest present
-    //    locally. In KMS mode, bootstrap needs an image now; if the image store is
-    //    empty, download the latest CPU image through the verified image path.
-    //    Pinning is validated before installing managed binaries, so an
-    //    incompatible image fails without leaving a half-built host install.
-    let required_image_files = required_image_files(!o.no_kms && !o.allow_unpinned_image);
+    //    locally. In KMS mode, bootstrap needs an image with digest.txt now;
+    //    if the image store is empty, download the latest CPU image through
+    //    the verified image path. Pinning is validated before installing
+    //    managed binaries, so an incompatible image fails without leaving a
+    //    half-built host install.
+    let required_image_files = required_image_files(!o.no_kms);
+    if o.allow_unpinned_image && !o.no_kms {
+        println!(
+            "  [!]  --allow-unpinned-image is deprecated and ignored in KMS mode: KMS bootstrap \
+             verification requires digest.txt"
+        );
+    }
     o.image = crate::image::resolve_or_pull_image(
         &images,
         o.image.as_deref(),
@@ -118,6 +180,21 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
     )
     .await?;
     let os_image_hash = resolve_image_pin(&o, &images, platform)?;
+    if !o.no_kms && !has_existing_kms_vm && platform == Platform::Tdx {
+        if let Some(img) = o.image.as_deref() {
+            if !Path::new(&images)
+                .join(img)
+                .join("measurement.tdx.cbor")
+                .is_file()
+            {
+                println!(
+                    "  [!]  image {img} has no measurement.tdx.cbor (legacy TDX); bootstrap \
+                     verification will download the image archive from download.dstack.org \
+                     if not cached"
+                );
+            }
+        }
+    }
 
     // 6. install the binaries managed by dstackup. The bootstrap installer only
     //    installs dstackup; this step owns the local dstack CLI and host daemons.
@@ -177,7 +254,7 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
         host_api_port: o.host_api_port,
         key_provider_addr: kp_addr,
         key_provider_port: kp_port as u32,
-        kms_url,
+        kms_url: kms_url.clone(),
         kms_urls: kms_urls.clone(),
         platform,
         auth_enabled: true,
@@ -191,6 +268,7 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
     // measurement.snp.cbor committed by sha256sum.txt), so an app cannot boot
     // under a different, unmeasured image and still receive keys.
     // bootAuth/kms ignores osImages, so the KMS bootstrap itself is unaffected.
+    let os_image_hash_pin = os_image_hash.clone();
     let host_cfg = HostConfig {
         auth_webhook_url: format!("http://10.0.2.2:{}", o.auth_port),
         os_image_hash: os_image_hash.unwrap_or_default(),
@@ -199,14 +277,12 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
         ..Default::default()
     };
     let kms = config::kms_toml(&host_cfg);
-    let allowlist = config::auth_allowlist_json(&host_cfg);
 
     let vmm_path = layout.config_dir.join("vmm.toml");
     let kms_path = layout.config_dir.join("kms.toml");
-    let allow_path = layout.config_dir.join("auth-allowlist.json");
     write(&vmm_path, &vmm)?;
     write(&kms_path, &kms)?;
-    write(&allow_path, &allowlist)?;
+    config::ensure_allowlist(&allow_path, &host_cfg)?;
     println!(
         "  [ok] wrote {}, {}, {}",
         vmm_path.display(),
@@ -275,60 +351,27 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
     st.kp_own_project = kp_own_project;
     write_state(&layout.state_dir, &st)?;
 
-    // 12. deploy + bootstrap the KMS-in-CVM (idempotent).
+    // 12. deploy + bootstrap the KMS-in-CVM and register epoch 0 (idempotent).
     if o.no_kms {
         println!("  (--no-kms: skipping KMS deploy)");
     } else {
         let vmm = Vmm::connect_with_token(&client_url, Some(&vmm_token))?;
-        let existing = match &st.kms_vm_id {
-            Some(id) if vmm.has_vm(id).await => Some(id.clone()),
-            _ => None,
+        let ctx = KmsInstallCtx {
+            vmm: &vmm,
+            layout: &layout,
+            vm_dir: &vm_dir,
+            allow_path: &allow_path,
+            vmm_unit: &vmm_unit,
+            kms_toml: &kms,
+            kms_image: &o.kms_image,
+            guest_image: o.image.as_deref(),
+            os_image_hash: os_image_hash_pin.as_deref(),
+            kms_port,
+            kms_url: &kms_url,
+            platform,
+            persisted_kms: persisted_kms.as_ref(),
         };
-        if let Some(id) = existing {
-            println!("  [ok] KMS CVM already deployed (vm {id})");
-        } else {
-            let img = o
-                .image
-                .clone()
-                .context("kms deploy needs --image <version> (or pass --no-kms)")?;
-            let compose = config::kms_app_compose(&kms, &o.kms_image, platform);
-            let cfg = rpc::VmConfiguration {
-                name: "dstack-kms".into(),
-                image: img.clone(),
-                compose_file: compose,
-                vcpu: 4,
-                memory: 8192,
-                disk_size: 20,
-                ports: vec![rpc::PortMapping {
-                    protocol: "tcp".into(),
-                    host_address: "127.0.0.1".into(),
-                    host_port: kms_port as u32,
-                    vm_port: 8000,
-                    // Unpinned: this deploys the node default topology, which
-                    // is one NIC, and the VMM resolves that itself.
-                    nic_index: None,
-                }],
-                ..Default::default()
-            };
-            println!("  [..] deploying KMS CVM (os {img}, kms {})", o.kms_image);
-            let vm_id = vmm
-                .create_vm(cfg)
-                .await
-                .context("createVm for the kms cvm failed")?;
-            print!("  [..] waiting for KMS CVM boot (vm {vm_id}) ");
-            match wait_kms_vm_booted(&vmm, &vm_id, Duration::from_secs(240)).await {
-                KmsVmBootState::Ready => println!("=> booted"),
-                KmsVmBootState::Failed(reason) => {
-                    println!("=> failed ({reason}; check `dstack logs {vm_id}` / VMM log)")
-                }
-                KmsVmBootState::Pending => {
-                    println!("=> not ready in time (check `dstack logs {vm_id}` / VMM log)")
-                }
-            }
-            st.kms_vm_id = Some(vm_id);
-            st.kms_url = format!("https://10.0.2.2:{kms_port}");
-            write_state(&layout.state_dir, &st)?;
-        }
+        ensure_kms_cvm(&ctx, &mut st).await?;
     }
 
     println!();
@@ -349,6 +392,548 @@ pub(crate) async fn cmd_install(mut o: InstallOpts, release_api_base_url: &str) 
         layout.hello_nginx_compose().display()
     );
     Ok(())
+}
+
+struct KmsInstallCtx<'a> {
+    vmm: &'a Vmm,
+    layout: &'a InstallLayout,
+    vm_dir: &'a Path,
+    allow_path: &'a Path,
+    vmm_unit: &'a str,
+    kms_toml: &'a str,
+    kms_image: &'a str,
+    guest_image: Option<&'a str>,
+    os_image_hash: Option<&'a str>,
+    kms_port: u16,
+    kms_url: &'a str,
+    platform: Platform,
+    persisted_kms: Option<&'a PersistedKmsVm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistedKmsVm {
+    id: String,
+    host_port: Option<u16>,
+    annotations: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct PersistedVmManifest {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    port_map: Vec<PersistedPortMapping>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct PersistedPortMapping {
+    #[serde(default)]
+    from: u16,
+    #[serde(default)]
+    to: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedKmsIdentity {
+    app_id: String,
+    compose_hash: String,
+    os_image_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExistingKmsBootstrap {
+    /// Pre-0.6.6 KMS VM without `dstackup.kms.*` annotations; skip automatic
+    /// registration so existing KMS keys are preserved.
+    LegacyNoAnnotations,
+    /// Saved 0.6.6+ bootstrap identity stored in VM annotations at `CreateVm`.
+    Expected(SavedKmsIdentity),
+}
+
+async fn ensure_kms_cvm(ctx: &KmsInstallCtx<'_>, st: &mut State) -> Result<()> {
+    let preferred_id = st
+        .kms_vm_id
+        .as_deref()
+        .or_else(|| ctx.persisted_kms.map(|k| k.id.as_str()));
+    let live_vm = find_existing_kms_vm(ctx.vmm, preferred_id).await?;
+    reconcile_live_and_persisted_kms(
+        ctx.persisted_kms,
+        live_vm.as_ref(),
+        ctx.vm_dir,
+        ctx.vmm_unit,
+    )?;
+    match (ctx.persisted_kms, live_vm) {
+        (Some(persisted), Some(vm)) => reuse_existing_kms(ctx, st, &vm, persisted).await,
+        (None, None) => deploy_fresh_kms(ctx, st).await,
+        // Already rejected by `reconcile_live_and_persisted_kms` above.
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("internal error: mismatched persisted and live KMS VM state")
+        }
+    }
+}
+
+fn reconcile_live_and_persisted_kms(
+    persisted_kms: Option<&PersistedKmsVm>,
+    live_vm: Option<&rpc::VmInfo>,
+    vm_dir: &Path,
+    vmm_unit: &str,
+) -> Result<()> {
+    match (persisted_kms, live_vm) {
+        (Some(persisted), Some(live)) if persisted.id == live.id => Ok(()),
+        (Some(persisted), Some(live)) => bail!(
+            "running VMM reports KMS VM {} while {} has persisted KMS VM {}; resolve the \
+             mismatch before running install",
+            live.id,
+            vm_dir.display(),
+            persisted.id
+        ),
+        (None, Some(live)) => bail!(
+            "running VMM reports KMS VM {} that is not present under {}; check vmm.toml \
+             run_path or stop the mismatched VMM before running install",
+            live.id,
+            vm_dir.display()
+        ),
+        (Some(persisted), None) => bail!(
+            "KMS VM {} exists under {} but the VMM did not load it; check \
+             `journalctl -u {vmm_unit}` (for example, a missing or moved guest image) — \
+             refusing to deploy a second KMS",
+            persisted.id,
+            vm_dir.display()
+        ),
+        (None, None) => Ok(()),
+    }
+}
+
+fn running_kms_needs_boot_wait(boot_progress: &str) -> bool {
+    !matches!(boot_progress.trim(), "done" | "N/A" | "running")
+}
+
+async fn reuse_existing_kms(
+    ctx: &KmsInstallCtx<'_>,
+    st: &mut State,
+    vm: &rpc::VmInfo,
+    persisted: &PersistedKmsVm,
+) -> Result<()> {
+    let id = &vm.id;
+    if st.kms_vm_id.as_deref() != Some(id.as_str()) || st.kms_url.is_empty() {
+        st.kms_vm_id = Some(id.clone());
+        st.kms_url = format!("https://10.0.2.2:{}", ctx.kms_port);
+        write_state(&ctx.layout.state_dir, st)?;
+    }
+
+    let needs_boot_wait = if vm.running {
+        println!("  [ok] KMS CVM already deployed (vm {id})");
+        running_kms_needs_boot_wait(&vm.boot_progress)
+    } else {
+        println!("  [..] starting existing KMS CVM (vm {id})");
+        ctx.vmm
+            .start_vm(id)
+            .await
+            .with_context(|| format!("starting existing KMS CVM {id}"))?;
+        true
+    };
+
+    if let Some(registered) = config::read_registered_kms_root(ctx.allow_path)? {
+        if needs_boot_wait {
+            wait_for_kms_vm_ready(ctx.vmm, id, Duration::from_secs(240)).await?;
+        }
+        print!(
+            "  [..] verifying running KMS matches registered root epoch {} ",
+            registered.current_epoch
+        );
+        let _ = std::io::stdout().flush();
+        wait_and_verify_registered_kms(
+            ctx.vmm,
+            id,
+            ctx.kms_url,
+            ctx.platform,
+            &registered,
+            Duration::from_secs(180),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "verifying running KMS against {} (check `dstack logs {id}` / VMM log)",
+                ctx.allow_path.display()
+            )
+        })?;
+        println!(
+            "=> verified (kms 0x{}, epoch {})",
+            registered.kms_app_id, registered.current_epoch
+        );
+        return Ok(());
+    }
+
+    match classify_existing_kms_annotations(&persisted.annotations, id)? {
+        ExistingKmsBootstrap::LegacyNoAnnotations => {
+            println!(
+                "  [!]  existing KMS CVM (vm {id}) has no saved bootstrap identity and {} has \
+                 no registered rootEpochs; skipping automatic root-epoch registration to \
+                 preserve existing KMS keys",
+                ctx.allow_path.display()
+            );
+            println!(
+                "       see docs/onboarding.md (\"Upgrading the local KMS to root epochs\") \
+                 to register kmsContractAddr and rootEpochs manually"
+            );
+            Ok(())
+        }
+        ExistingKmsBootstrap::Expected(saved) => {
+            if needs_boot_wait {
+                wait_for_kms_vm_ready(ctx.vmm, id, Duration::from_secs(240)).await?;
+            }
+            let expected = ExpectedKms {
+                platform: ctx.platform,
+                app_id: &saved.app_id,
+                compose_hash: &saved.compose_hash,
+                os_image_hash: &saved.os_image_hash,
+            };
+            verify_and_register_kms(ctx, id, &expected).await
+        }
+    }
+}
+
+async fn deploy_fresh_kms(ctx: &KmsInstallCtx<'_>, st: &mut State) -> Result<()> {
+    let img = ctx
+        .guest_image
+        .context("kms deploy needs --image <version> (or pass --no-kms)")?
+        .to_string();
+    let os_image_hash = ctx
+        .os_image_hash
+        .context("kms deploy needs a guest image digest (digest.txt)")?;
+    let compose = config::kms_app_compose(ctx.kms_toml, ctx.kms_image, ctx.platform);
+    let mut cfg = rpc::VmConfiguration {
+        name: "dstack-kms".into(),
+        image: img.clone(),
+        compose_file: compose,
+        vcpu: 4,
+        memory: 8192,
+        disk_size: 20,
+        ports: vec![rpc::PortMapping {
+            protocol: "tcp".into(),
+            host_address: "127.0.0.1".into(),
+            host_port: ctx.kms_port as u32,
+            vm_port: 8000,
+            // Unpinned: this deploys the node default topology, which
+            // is one NIC, and the VMM resolves that itself.
+            nic_index: None,
+        }],
+        ..Default::default()
+    };
+    let expected_compose_hash = ctx
+        .vmm
+        .get_compose_hash(&cfg)
+        .await
+        .context("computing KMS compose hash")?;
+    let norm_compose = config::norm_hex(&expected_compose_hash);
+    let expected_app_id = norm_compose
+        .get(..40)
+        .context("KMS compose hash shorter than 20 bytes")?;
+    // Defense in depth right before CreateVm: catches a pre-populated
+    // conflicting kmsContractAddr (even when rootEpochs was empty in preflight).
+    config::check_allowlist_ready_for_fresh_kms(ctx.allow_path, Some(expected_app_id))?;
+
+    // Persist the expected KMS identity in VMM annotations (stored atomically
+    // with vm-manifest.json and never passed to or measured by the guest), so
+    // re-runs and non-purge destroy -> install still enforce the full check.
+    cfg.annotations
+        .insert(ANN_KMS_APP_ID.to_string(), expected_app_id.to_string());
+    cfg.annotations
+        .insert(ANN_KMS_COMPOSE_HASH.to_string(), norm_compose.clone());
+    cfg.annotations.insert(
+        ANN_KMS_OS_IMAGE_HASH.to_string(),
+        config::norm_hex(os_image_hash),
+    );
+
+    println!("  [..] deploying KMS CVM (os {img}, kms {})", ctx.kms_image);
+    let vm_id = ctx
+        .vmm
+        .create_vm(cfg)
+        .await
+        .context("createVm for the kms cvm failed")?;
+    st.kms_vm_id = Some(vm_id.clone());
+    st.kms_url = format!("https://10.0.2.2:{}", ctx.kms_port);
+    write_state(&ctx.layout.state_dir, st)?;
+    wait_for_kms_vm_ready(ctx.vmm, &vm_id, Duration::from_secs(240)).await?;
+    let expected = ExpectedKms {
+        platform: ctx.platform,
+        app_id: expected_app_id,
+        compose_hash: &norm_compose,
+        os_image_hash,
+    };
+    verify_and_register_kms(ctx, &vm_id, &expected).await
+}
+
+async fn verify_and_register_kms(
+    ctx: &KmsInstallCtx<'_>,
+    vm_id: &str,
+    expected: &ExpectedKms<'_>,
+) -> Result<()> {
+    let verifier_cache_dir = ctx.layout.cache_dir.join("verifier-images");
+    print!("  [..] verifying KMS bootstrap attestation and registering root epoch 0 ");
+    let _ = std::io::stdout().flush();
+    let verified = wait_and_verify_kms_bootstrap(
+        ctx.vmm,
+        vm_id,
+        ctx.kms_url,
+        expected,
+        &verifier_cache_dir,
+        Duration::from_secs(180),
+    )
+    .await
+    .with_context(|| {
+        format!("verifying KMS bootstrap attestation (check `dstack logs {vm_id}` / VMM log)")
+    })?;
+    config::register_kms_root_epoch_in_allowlist(
+        ctx.allow_path,
+        &verified.kms_app_id,
+        &verified.ca_pubkey,
+        &verified.k256_pubkey,
+    )?;
+    println!("=> registered (kms 0x{})", verified.kms_app_id);
+    Ok(())
+}
+
+/// Inspect `<state_dir>/vm/*/vm-manifest.json` for a non-removing VM named
+/// `"dstack-kms"`. Used during preflight (before VMM is started, e.g. after a
+/// non-purge `dstackup destroy` removed `dstackup-state.json`) so we preserve
+/// the existing KMS VM's host port, refuse unreadable or ambiguous manifests,
+/// and never deploy a second KMS alongside an unloaded one.
+fn scan_persisted_kms_vm(vm_dir: &Path, saved_id: Option<&str>) -> Result<Option<PersistedKmsVm>> {
+    let entries = match fs::read_dir(vm_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading VM dir {}", vm_dir.display())),
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+
+    let mut matches = Vec::new();
+    for dir in dirs {
+        if dir.join(".removing").exists() {
+            continue;
+        }
+        let manifest_path = dir.join("vm-manifest.json");
+        let body = match fs::read_to_string(&manifest_path) {
+            Ok(body) => body,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "reading VM manifest {} (fix or remove the broken VM directory before \
+                         running install)",
+                        manifest_path.display()
+                    )
+                })
+            }
+        };
+        let manifest: PersistedVmManifest = serde_json::from_str(&body).with_context(|| {
+            format!(
+                "parsing VM manifest {} (fix or remove the broken VM directory before running \
+                 install)",
+                manifest_path.display()
+            )
+        })?;
+        let id = if !manifest.id.is_empty() {
+            manifest.id
+        } else {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let host_port = manifest
+            .port_map
+            .iter()
+            .find(|p| p.to == 8000 && p.from != 0)
+            .map(|p| p.from);
+        let vm = PersistedKmsVm {
+            id: id.clone(),
+            host_port,
+            annotations: manifest.annotations,
+        };
+        if saved_id.is_some_and(|saved| !saved.is_empty() && saved == id) {
+            return Ok(Some(vm));
+        }
+        if manifest.name == "dstack-kms" {
+            matches.push(vm);
+        }
+    }
+
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => {
+            let ids: Vec<&str> = matches.iter().map(|m| m.id.as_str()).collect();
+            bail!(
+                "found multiple persisted dstack-kms VMs under {} ({}); remove the extra VM \
+                 before running install",
+                vm_dir.display(),
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+/// Probe an already-running VMM during preflight. Returns `Ok(None)` when no
+/// VMM is reachable yet, or `Ok(Some(vm))` with the live KMS VM (if any) when
+/// the VMM answered `Status`.
+async fn probe_live_kms_vm(
+    client_url: &str,
+    token: Option<&str>,
+    preferred_id: Option<&str>,
+) -> Result<Option<Option<rpc::VmInfo>>> {
+    let Ok(vmm) = Vmm::connect_with_token(client_url, token) else {
+        return Ok(None);
+    };
+    let Ok(status) = vmm.status().await else {
+        return Ok(None);
+    };
+    select_existing_kms_vm(&status.vms, preferred_id).map(Some)
+}
+
+/// Validate `auth-allowlist.json` during preflight before building binaries or
+/// rewriting configs/units. Always validates existing allowlist JSON/schema;
+/// when starting a fresh KMS install, fails fast if `rootEpochs` or a nonzero
+/// `currentRootEpoch` is already present.
+fn preflight_allowlist(
+    allow_path: &Path,
+    no_kms: bool,
+    no_start: bool,
+    has_existing_kms_vm: bool,
+) -> Result<()> {
+    config::read_registered_kms_root(allow_path).with_context(|| {
+        format!(
+            "checking allowlist {} (fix or remove it before running install)",
+            allow_path.display()
+        )
+    })?;
+    if !no_kms && !no_start && !has_existing_kms_vm {
+        config::check_allowlist_ready_for_fresh_kms(allow_path, None)?;
+    }
+    Ok(())
+}
+
+async fn find_existing_kms_vm(vmm: &Vmm, saved_id: Option<&str>) -> Result<Option<rpc::VmInfo>> {
+    let status = vmm
+        .status()
+        .await
+        .context("querying VMM status for existing KMS VM")?;
+    select_existing_kms_vm(&status.vms, saved_id)
+}
+
+fn select_existing_kms_vm(
+    vms: &[rpc::VmInfo],
+    saved_id: Option<&str>,
+) -> Result<Option<rpc::VmInfo>> {
+    if let Some(vm) = saved_id.and_then(|id| vms.iter().find(|vm| vm.id == id)) {
+        if vm.status == "removing" {
+            bail!(
+                "existing KMS VM {} is currently being removed; wait for removal to finish \
+                 and re-run `dstackup install`",
+                vm.id
+            );
+        }
+        return Ok(Some(vm.clone()));
+    }
+
+    let named: Vec<&rpc::VmInfo> = vms.iter().filter(|vm| vm.name == "dstack-kms").collect();
+    let active: Vec<&rpc::VmInfo> = named
+        .iter()
+        .copied()
+        .filter(|vm| vm.status != "removing")
+        .collect();
+    match active.len() {
+        0 => {
+            if let Some(removing) = named.first() {
+                bail!(
+                    "existing KMS VM {} is currently being removed; wait for removal to finish \
+                     and re-run `dstackup install`",
+                    removing.id
+                );
+            }
+            Ok(None)
+        }
+        1 => Ok(Some(active[0].clone())),
+        _ => {
+            let ids: Vec<&str> = active.iter().map(|vm| vm.id.as_str()).collect();
+            bail!(
+                "VMM reports multiple dstack-kms VMs ({}); remove the extra VM before running \
+                 `dstackup install`",
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+async fn wait_for_kms_vm_ready(vmm: &Vmm, vm_id: &str, timeout: Duration) -> Result<()> {
+    print!("  [..] waiting for KMS CVM boot (vm {vm_id}) ");
+    let _ = std::io::stdout().flush();
+    match wait_kms_vm_booted(vmm, vm_id, timeout).await {
+        KmsVmBootState::Ready => {
+            println!("=> booted");
+            Ok(())
+        }
+        KmsVmBootState::Failed(reason) => {
+            println!("=> failed ({reason}; check `dstack logs {vm_id}` / VMM log)");
+            bail!("KMS CVM failed to boot: {reason}");
+        }
+        KmsVmBootState::Pending => {
+            println!("=> not ready in time (check `dstack logs {vm_id}` / VMM log)");
+            bail!("KMS CVM did not finish booting within timeout");
+        }
+    }
+}
+
+fn validate_hex_annotation(
+    annotations: &BTreeMap<String, String>,
+    key: &str,
+    expected_bytes: usize,
+    vm_id: &str,
+) -> Result<String> {
+    let raw = annotations
+        .get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| {
+            format!(
+                "KMS VM {vm_id} annotation `{key}` is missing or empty; cannot verify bootstrap \
+                 attestation safely (register rootEpochs manually per docs/onboarding.md, or \
+                 wipe and redeploy with `dstackup destroy --purge`)"
+            )
+        })?;
+    let norm = config::norm_hex(raw);
+    if norm.len() != expected_bytes * 2 || hex::decode(&norm).is_err() {
+        bail!(
+            "KMS VM {vm_id} annotation `{key}` is invalid ('{raw}'): expected {expected_bytes} \
+             hex-encoded bytes"
+        );
+    }
+    Ok(norm)
+}
+
+fn classify_existing_kms_annotations(
+    annotations: &BTreeMap<String, String>,
+    vm_id: &str,
+) -> Result<ExistingKmsBootstrap> {
+    if !annotations.keys().any(|k| k.starts_with(ANN_KMS_PREFIX)) {
+        return Ok(ExistingKmsBootstrap::LegacyNoAnnotations);
+    }
+    let app_id = validate_hex_annotation(annotations, ANN_KMS_APP_ID, 20, vm_id)?;
+    let compose_hash = validate_hex_annotation(annotations, ANN_KMS_COMPOSE_HASH, 32, vm_id)?;
+    let os_image_hash = validate_hex_annotation(annotations, ANN_KMS_OS_IMAGE_HASH, 32, vm_id)?;
+    Ok(ExistingKmsBootstrap::Expected(SavedKmsIdentity {
+        app_id,
+        compose_hash,
+        os_image_hash,
+    }))
 }
 
 fn apply_layout_overrides(layout: &mut InstallLayout, o: &InstallOpts) {
@@ -944,23 +1529,18 @@ fn resolve_os_image_hash(images: &str, image: Option<&str>, platform: Platform) 
 }
 
 /// resolve the OS-image pin, failing CLOSED: in KMS mode a missing/empty
-/// image digest is a hard error (an unpinned app could boot any unmeasured
-/// image and still get keys), unless the operator opts out with
-/// `--allow-unpinned-image`. Returns Some(hash) to pin, or None when pinning
-/// is deliberately off (`--no-kms`, or the explicit opt-out).
+/// image digest is a hard error (KMS bootstrap attestation verification via
+/// `CvmVerifier` requires `digest.txt`, and apps must be pinned to a measured
+/// OS image). Returns `Some(hash)` when present, or `None` under `--no-kms`.
 fn resolve_image_pin(o: &InstallOpts, images: &str, platform: Platform) -> Result<Option<String>> {
     let hash = resolve_os_image_hash(images, o.image.as_deref(), platform);
     match &hash {
         Some(h) => println!("  [ok] pinning app os image {h}"),
         None if o.no_kms => {}
-        None if o.allow_unpinned_image => {
-            println!("  [!]  app os image not pinned (--allow-unpinned-image) - apps' image is unchecked")
-        }
         None => bail!(
             "no os-image pin: could not read {digest_file} for image {:?} under {images}. \
-             {} apps must be pinned to the measured OS image before they can receive keys. \
-             use --image/--image-path with an image that contains {digest_file}, or pass \
-             --allow-unpinned-image to proceed unpinned (not recommended)",
+             {} KMS bootstrap verification and app pinning require {digest_file}; use \
+             --image/--image-path with an image that contains {digest_file}, or pass --no-kms",
             o.image.as_deref().unwrap_or("<none>"),
             platform.vmm_str(),
             digest_file = os_image_digest_file(platform),
@@ -969,11 +1549,29 @@ fn resolve_image_pin(o: &InstallOpts, images: &str, platform: Platform) -> Resul
     Ok(hash)
 }
 
-fn resolve_kms_port(o: &InstallOpts, st: &State) -> Result<u16> {
+fn resolve_kms_port(
+    o: &InstallOpts,
+    st: &State,
+    persisted_kms: Option<&PersistedKmsVm>,
+) -> Result<u16> {
     if o.no_kms {
         return Ok(0);
     }
     if let Some(p) = o.kms_port {
+        if let Some(existing) = persisted_kms {
+            if let Some(existing_port) = existing.host_port {
+                if p != existing_port {
+                    bail!(
+                        "existing KMS VM {} forwards host port {existing_port}; omit --kms-port \
+                         or pass --kms-port {existing_port}",
+                        existing.id
+                    );
+                }
+            }
+        }
+        return Ok(p);
+    }
+    if let Some(p) = persisted_kms.and_then(|k| k.host_port) {
         return Ok(p);
     }
     if let Some(p) = state_kms_port(st) {
@@ -993,8 +1591,10 @@ struct TcpPortCheck {
     addr: String,
     port: u16,
     check_free: bool,
+    fixed_conflict_msg: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tcp_port_plan(
     o: &InstallOpts,
     st: &State,
@@ -1003,6 +1603,7 @@ fn tcp_port_plan(
     client_url: &str,
     kms_port: u16,
     kms_owned: bool,
+    persisted_kms: Option<&PersistedKmsVm>,
 ) -> Vec<TcpPortCheck> {
     let auth_owned =
         st.auth_port == o.auth_port && !st.auth_unit.is_empty() && unit_active(&st.auth_unit);
@@ -1016,6 +1617,7 @@ fn tcp_port_plan(
             addr: bind.to_string(),
             port: o.dashboard_port,
             check_free: !vmm_owned,
+            fixed_conflict_msg: None,
         },
         TcpPortCheck {
             what: "auth webhook",
@@ -1023,15 +1625,26 @@ fn tcp_port_plan(
             addr: "127.0.0.1".to_string(),
             port: o.auth_port,
             check_free: !auth_owned,
+            fixed_conflict_msg: None,
         },
     ];
     if !o.no_kms {
+        let fixed_conflict_msg = persisted_kms
+            .filter(|k| k.host_port == Some(kms_port))
+            .map(|k| {
+                format!(
+                    "existing KMS VM {} forwards host port 127.0.0.1:{kms_port}, which is \
+                     already in use; free the port before re-running install",
+                    k.id
+                )
+            });
         ports.push(TcpPortCheck {
             what: "kms",
             flag: "--kms-port",
             addr: "127.0.0.1".to_string(),
             port: kms_port,
             check_free: !kms_owned,
+            fixed_conflict_msg,
         });
     }
     if platform == Platform::Tdx && o.use_existing_key_provider.is_none() {
@@ -1043,33 +1656,29 @@ fn tcp_port_plan(
             addr: "127.0.0.1".to_string(),
             port: o.key_provider_port,
             check_free: !key_provider_owned,
+            fixed_conflict_msg: None,
         });
     }
     ports
 }
 
-async fn kms_port_owned(
+fn kms_port_owned(
     st: &State,
+    persisted_kms: Option<&PersistedKmsVm>,
+    live_kms_vm: Option<&rpc::VmInfo>,
     client_url: &str,
-    token: Option<&str>,
     kms_port: u16,
     no_kms: bool,
 ) -> bool {
-    if no_kms
-        || st.client_url != client_url
-        || state_kms_port(st) != Some(kms_port)
-        || st.vmm_unit.is_empty()
-        || !unit_active(&st.vmm_unit)
-    {
+    if no_kms || !live_kms_vm.is_some_and(|vm| vm.running) {
         return false;
     }
-    let Some(kms_vm_id) = &st.kms_vm_id else {
-        return false;
-    };
-    match Vmm::connect_with_token(client_url, token) {
-        Ok(vmm) => vmm.has_vm(kms_vm_id).await,
-        Err(_) => false,
-    }
+    let saved_match = st.client_url == client_url
+        && state_kms_port(st) == Some(kms_port)
+        && !st.vmm_unit.is_empty()
+        && unit_active(&st.vmm_unit);
+    let persisted_match = persisted_kms.and_then(|k| k.host_port) == Some(kms_port);
+    saved_match || persisted_match
 }
 
 /// fail BEFORE any side effect if a port we need is already taken, so a clash
@@ -1095,6 +1704,9 @@ fn preflight_ports(ports: &[TcpPortCheck]) -> Result<()> {
             bail!("{} must be between 1 and 65535", port.flag);
         }
         if port.check_free && !ports::tcp_port_free(&port.addr, port.port) {
+            if let Some(msg) = &port.fixed_conflict_msg {
+                bail!("{msg}");
+            }
             bail!(
                 "{} port {}:{} is already in use; pass {} <free-port>",
                 port.what,
@@ -1271,6 +1883,7 @@ mod tests {
             addr: "127.0.0.1".to_string(),
             port,
             check_free: false,
+            fixed_conflict_msg: None,
         }
     }
 
@@ -1374,5 +1987,315 @@ mod tests {
             kms_vm_boot_state("running", "done", "failed to start containers", Some("abc")),
             KmsVmBootState::Failed("boot error: failed to start containers".to_string())
         );
+    }
+
+    #[test]
+    fn resolve_image_pin_requires_digest_in_kms_mode_even_with_deprecated_unpinned_flag() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("dstack-test")).unwrap();
+        let images = dir.path().display().to_string();
+
+        for args in [
+            vec!["dstackup", "install", "--image", "dstack-test"],
+            vec![
+                "dstackup",
+                "install",
+                "--image",
+                "dstack-test",
+                "--allow-unpinned-image",
+            ],
+        ] {
+            let cli = crate::cli::Cli::try_parse_from(args).unwrap();
+            let crate::cli::Command::Install(opts) = cli.command else {
+                unreachable!();
+            };
+            assert!(resolve_image_pin(&opts, &images, Platform::Tdx).is_err());
+        }
+
+        // --no-kms still works without digest.txt.
+        let cli = crate::cli::Cli::try_parse_from([
+            "dstackup",
+            "install",
+            "--no-kms",
+            "--image",
+            "dstack-test",
+        ])
+        .unwrap();
+        let crate::cli::Command::Install(opts) = cli.command else {
+            unreachable!();
+        };
+        assert_eq!(
+            resolve_image_pin(&opts, &images, Platform::Tdx).unwrap(),
+            None
+        );
+
+        // With digest.txt present, pinning succeeds.
+        fs::write(dir.path().join("dstack-test/digest.txt"), "aa".repeat(32)).unwrap();
+        let cli = crate::cli::Cli::try_parse_from([
+            "dstackup",
+            "install",
+            "--image",
+            "dstack-test",
+            "--allow-unpinned-image",
+        ])
+        .unwrap();
+        let crate::cli::Command::Install(opts) = cli.command else {
+            unreachable!();
+        };
+        assert_eq!(
+            resolve_image_pin(&opts, &images, Platform::Tdx).unwrap(),
+            Some("aa".repeat(32))
+        );
+    }
+
+    #[test]
+    fn classify_existing_kms_annotations_distinguishes_legacy_malformed_and_complete() {
+        // No dstackup.kms.* annotations means a pre-PR KMS VM: warn and skip.
+        let mut annotations = BTreeMap::new();
+        annotations.insert("other.tool/key".to_string(), "value".to_string());
+        assert_eq!(
+            classify_existing_kms_annotations(&annotations, "vm-1").unwrap(),
+            ExistingKmsBootstrap::LegacyNoAnnotations
+        );
+
+        // Any partial or malformed dstackup.kms.* annotation fails closed.
+        annotations.insert(ANN_KMS_APP_ID.to_string(), "11".repeat(20));
+        assert!(classify_existing_kms_annotations(&annotations, "vm-1").is_err());
+
+        annotations.insert(ANN_KMS_COMPOSE_HASH.to_string(), "22".repeat(32));
+        assert!(classify_existing_kms_annotations(&annotations, "vm-1").is_err());
+
+        annotations.insert(ANN_KMS_OS_IMAGE_HASH.to_string(), "not-hex".to_string());
+        assert!(classify_existing_kms_annotations(&annotations, "vm-1").is_err());
+
+        // Complete valid annotations survive non-purge destroy and verify cleanly.
+        annotations.insert(ANN_KMS_OS_IMAGE_HASH.to_string(), "33".repeat(32));
+        assert_eq!(
+            classify_existing_kms_annotations(&annotations, "vm-1").unwrap(),
+            ExistingKmsBootstrap::Expected(SavedKmsIdentity {
+                app_id: "11".repeat(20),
+                compose_hash: "22".repeat(32),
+                os_image_hash: "33".repeat(32),
+            })
+        );
+    }
+
+    #[test]
+    fn scan_persisted_kms_vm_rediscovers_port_annotations_and_rejects_broken_or_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm_dir = dir.path();
+
+        let app_dir = vm_dir.join("vm-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("vm-manifest.json"),
+            r#"{"id":"vm-app","name":"hello-nginx","port_map":[{"from":18080,"to":80}]}"#,
+        )
+        .unwrap();
+
+        let removing_dir = vm_dir.join("vm-kms-old");
+        fs::create_dir_all(&removing_dir).unwrap();
+        fs::write(
+            removing_dir.join("vm-manifest.json"),
+            r#"{"id":"vm-kms-old","name":"dstack-kms","port_map":[{"from":19999,"to":8000}]}"#,
+        )
+        .unwrap();
+        fs::write(removing_dir.join(".removing"), b"").unwrap();
+
+        assert_eq!(scan_persisted_kms_vm(vm_dir, None).unwrap(), None);
+
+        let kms_dir = vm_dir.join("vm-kms");
+        fs::create_dir_all(&kms_dir).unwrap();
+        fs::write(
+            kms_dir.join("vm-manifest.json"),
+            format!(
+                r#"{{"id":"vm-kms","name":"dstack-kms","port_map":[{{"from":14567,"to":8000}}],"annotations":{{"{ANN_KMS_APP_ID}":"{}"}}}}"#,
+                "11".repeat(20)
+            ),
+        )
+        .unwrap();
+
+        let found = scan_persisted_kms_vm(vm_dir, None).unwrap().unwrap();
+        assert_eq!(found.id, "vm-kms");
+        assert_eq!(found.host_port, Some(14567));
+        assert_eq!(
+            found.annotations.get(ANN_KMS_APP_ID).map(String::as_str),
+            Some("11".repeat(20).as_str())
+        );
+
+        // resolve_kms_port preserves the rediscovered port when state was deleted
+        // (non-purge destroy -> install) and rejects a conflicting explicit --kms-port.
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from(["dstackup", "install"]).unwrap();
+        let crate::cli::Command::Install(opts) = cli.command else {
+            unreachable!();
+        };
+        assert_eq!(
+            resolve_kms_port(&opts, &State::default(), Some(&found)).unwrap(),
+            14567
+        );
+
+        let cli_conflict =
+            crate::cli::Cli::try_parse_from(["dstackup", "install", "--kms-port", "15000"])
+                .unwrap();
+        let crate::cli::Command::Install(opts_conflict) = cli_conflict.command else {
+            unreachable!();
+        };
+        assert!(resolve_kms_port(&opts_conflict, &State::default(), Some(&found)).is_err());
+
+        // Reconciling live and persisted KMS VMs enforces 1:1 identity and refuses unloaded
+        // or mismatched states.
+        let matching_live = rpc::VmInfo {
+            id: "vm-kms".to_string(),
+            name: "dstack-kms".to_string(),
+            status: "running".to_string(),
+            running: true,
+            ..Default::default()
+        };
+        reconcile_live_and_persisted_kms(Some(&found), Some(&matching_live), vm_dir, "dstack-vmm")
+            .unwrap();
+        reconcile_live_and_persisted_kms(None, None, vm_dir, "dstack-vmm").unwrap();
+
+        let err = reconcile_live_and_persisted_kms(Some(&found), None, vm_dir, "dstack-vmm")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not load it"), "unexpected error: {err}");
+
+        let err =
+            reconcile_live_and_persisted_kms(None, Some(&matching_live), vm_dir, "dstack-vmm")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("not present under"), "unexpected error: {err}");
+
+        let mismatched_live = rpc::VmInfo {
+            id: "vm-kms-other".to_string(),
+            ..matching_live
+        };
+        let err = reconcile_live_and_persisted_kms(
+            Some(&found),
+            Some(&mismatched_live),
+            vm_dir,
+            "dstack-vmm",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("resolve the mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // Multiple persisted dstack-kms VMs without a saved ID fail closed.
+        let second_kms = vm_dir.join("vm-kms-2");
+        fs::create_dir_all(&second_kms).unwrap();
+        fs::write(
+            second_kms.join("vm-manifest.json"),
+            r#"{"id":"vm-kms-2","name":"dstack-kms","port_map":[{"from":14568,"to":8000}]}"#,
+        )
+        .unwrap();
+        assert!(scan_persisted_kms_vm(vm_dir, None).is_err());
+        assert_eq!(
+            scan_persisted_kms_vm(vm_dir, Some("vm-kms"))
+                .unwrap()
+                .unwrap()
+                .id,
+            "vm-kms"
+        );
+        fs::remove_dir_all(&second_kms).unwrap();
+
+        // Unparsable manifest fails closed instead of being silently skipped.
+        let broken_dir = vm_dir.join("vm-broken");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::write(broken_dir.join("vm-manifest.json"), "{not json").unwrap();
+        assert!(scan_persisted_kms_vm(vm_dir, None).is_err());
+    }
+
+    #[test]
+    fn preflight_allowlist_blocks_fresh_install_and_malformed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let allow_path = dir.path().join("auth-allowlist.json");
+
+        // Fresh host with no allowlist passes.
+        preflight_allowlist(&allow_path, false, false, false).unwrap();
+
+        // Populate rootEpochs as after an earlier install + non-purge destroy.
+        config::ensure_allowlist(&allow_path, &HostConfig::default()).unwrap();
+        config::register_kms_root_epoch_in_allowlist(
+            &allow_path,
+            &"11".repeat(20),
+            &[0x30; 48],
+            &[0x02; 33],
+        )
+        .unwrap();
+
+        // Fresh install (no existing KMS VM) fails fast in preflight.
+        assert!(preflight_allowlist(&allow_path, false, false, false).is_err());
+        // Re-install with an existing KMS VM or --no-start/--no-kms passes preflight.
+        preflight_allowlist(&allow_path, false, false, true).unwrap();
+        preflight_allowlist(&allow_path, false, true, false).unwrap();
+        preflight_allowlist(&allow_path, true, false, false).unwrap();
+
+        // Malformed allowlist fails in preflight even under --no-kms or --no-start.
+        fs::write(&allow_path, "{not json").unwrap();
+        assert!(preflight_allowlist(&allow_path, true, false, false).is_err());
+        assert!(preflight_allowlist(&allow_path, false, true, true).is_err());
+    }
+
+    #[test]
+    fn select_existing_kms_vm_matches_id_or_name_and_rejects_removing_or_ambiguous() {
+        let vm = rpc::VmInfo {
+            id: "vm-kms-1".to_string(),
+            name: "dstack-kms".to_string(),
+            status: "stopped".to_string(),
+            running: false,
+            ..Default::default()
+        };
+        let found = select_existing_kms_vm(std::slice::from_ref(&vm), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, "vm-kms-1");
+
+        let second = rpc::VmInfo {
+            id: "vm-kms-2".to_string(),
+            ..vm.clone()
+        };
+        assert!(select_existing_kms_vm(&[vm.clone(), second.clone()], None).is_err());
+        assert_eq!(
+            select_existing_kms_vm(&[vm.clone(), second], Some("vm-kms-2"))
+                .unwrap()
+                .unwrap()
+                .id,
+            "vm-kms-2"
+        );
+
+        let removing = rpc::VmInfo {
+            status: "removing".to_string(),
+            ..vm
+        };
+        assert!(select_existing_kms_vm(&[removing], None).is_err());
+    }
+
+    #[test]
+    fn running_kms_needs_boot_wait_treats_done_na_and_running_as_ready() {
+        assert!(!running_kms_needs_boot_wait("done"));
+        assert!(!running_kms_needs_boot_wait("N/A"));
+        assert!(!running_kms_needs_boot_wait("running"));
+        assert!(running_kms_needs_boot_wait(""));
+        assert!(running_kms_needs_boot_wait("booting"));
+        assert!(running_kms_needs_boot_wait("setting up docker"));
+    }
+
+    #[test]
+    fn preflight_ports_uses_fixed_conflict_message_for_persisted_kms_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut check = tcp_check("kms", "--kms-port", port);
+        check.check_free = true;
+        check.fixed_conflict_msg = Some(format!(
+            "existing KMS VM vm-kms forwards host port 127.0.0.1:{port}, which is already in use"
+        ));
+        let err = preflight_ports(&[check]).unwrap_err().to_string();
+        assert!(err.contains("existing KMS VM vm-kms"), "unexpected: {err}");
+        assert!(!err.contains("pass --kms-port"), "unexpected: {err}");
     }
 }
