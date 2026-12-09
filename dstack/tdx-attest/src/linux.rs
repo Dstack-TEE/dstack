@@ -478,13 +478,9 @@ fn get_quote_via_configfs(report_data: &TdxReportData) -> Result<Vec<u8>> {
         .open(&inblob_path)
         .map_err(|e| TdxAttestError::Unexpected(format!("open {inblob_path}: {e}")))?;
 
-    let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
-    if ret != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(TdxAttestError::Unexpected(format!(
-            "flock {inblob_path}: {err}"
-        )));
-    }
+    lock_file
+        .lock()
+        .map_err(|e| TdxAttestError::Unexpected(format!("flock {inblob_path}: {e}")))?;
 
     let gen1 = read_generation(&generation_path)?;
     write_inblob_with_retry(&inblob_path, report_data)?;

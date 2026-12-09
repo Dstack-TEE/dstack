@@ -12,12 +12,9 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions, Permissions},
     io::{self, Write as _},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            fs::{FileTypeExt, PermissionsExt},
-            net::UnixStream as StdUnixStream,
-        },
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::UnixStream as StdUnixStream,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -536,20 +533,14 @@ impl OperationLock {
             .truncate(false)
             .open(path)
             .with_context(|| format!("failed to open {}", path.display()))?;
-        // SAFETY: flock only acts on the valid file descriptor owned by file.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("failed to lock netd operations");
-        }
+        file.lock().context("failed to lock netd operations")?;
         Ok(Self(file))
     }
 }
 
 impl Drop for OperationLock {
     fn drop(&mut self) {
-        // SAFETY: the file remains alive until after Drop returns.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 

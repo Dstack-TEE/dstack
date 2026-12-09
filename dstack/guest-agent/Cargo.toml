@@ -67,4 +67,5 @@ lspci.workspace = true
 # the synthetic-attestation helpers. Declared here so the production build of
 # this crate does not carry them.
 dstack-attest = { workspace = true, features = ["simulator"] }
+nix = { workspace = true, features = ["fs"] }
 tokio = { workspace = true, features = ["test-util"] }
