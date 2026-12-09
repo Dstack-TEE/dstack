@@ -14,6 +14,7 @@ pub type RtmrLog = Vec<Vec<u8>>;
 pub type RtmrLogs = [RtmrLog; 3];
 
 mod acpi;
+pub mod gcp;
 mod kernel;
 mod machine;
 pub mod measurement;

@@ -221,6 +221,9 @@ class App:
         }
 
 
+GCE_CPUS_PER_NUMA_NODE = 44
+
+
 @dataclass
 class GcpConfig:
     """GCP deployment configuration."""
@@ -660,6 +663,9 @@ class CloudDeploymentManager:
             },
         }
 
+        if platform == "gcp":
+            vm_config.update(self._gcp_machine_shape(platform_config))
+
         sys_config = {
             "kms_urls": kms_urls,
             "gateway_urls": gateway_urls,
@@ -703,6 +709,31 @@ class CloudDeploymentManager:
             raise RuntimeError(f"gcloud command failed: {error_msg}")
 
         return result
+
+    def _gcp_machine_shape(self, config: GcpConfig) -> Dict[str, int]:
+        """vCPUs, memory and GPUs of the machine type.
+
+        The verifier regenerates the ACPI tables GCE measures into RTMR0 from them.
+        """
+        result = self._run_gcloud([
+            "compute", "machine-types", "describe", config.machine_type,
+            f"--zone={config.zone}",
+            f"--project={config.project}",
+            "--format=json",
+        ])
+        machine = json.loads(result.stdout)
+        cpus = machine["guestCpus"]
+        shape = {
+            "cpu_count": cpus,
+            "memory_size": machine["memoryMb"] << 20,
+            "num_gpus": sum(a["guestAcceleratorCount"] for a in machine.get("accelerators", [])),
+        }
+        # GCE places at most 44 vCPUs on a NUMA node; gcloud does not report
+        # the node count. An absent list means one node.
+        nodes = -(-cpus // GCE_CPUS_PER_NUMA_NODE)
+        if nodes > 1:
+            shape["numa_nodes"] = [{} for _ in range(nodes)]
+        return shape
 
     def _run_gsutil(self, args: List[str], check: bool = True) -> subprocess.CompletedProcess:
         """Run a gsutil command."""
