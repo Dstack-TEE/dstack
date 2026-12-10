@@ -422,6 +422,19 @@ jobs:
             echo "| \`dstack-$VERSION-uki.tar.gz\` | \`$UKI_SHA256\` |"
             echo "| \`dstack-$VERSION-kernel-devel.tar.gz\` | \`$KERNEL_DEVEL_SHA256\` |"
             echo
+            echo "\`os_image_hash\` is the SHA-256 of \`sha256sum.txt\` and carries a build"
+            echo "provenance attestation. To verify, extract \`dstack-$VERSION.tar.gz\` and, in"
+            echo "\`dstack-$VERSION/\`, run (after \`gh auth login\`):"
+            echo
+            echo '```bash'
+            echo "gh attestation verify sha256sum.txt -R ${GITHUB_REPOSITORY} \\"
+            echo "  --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/mkosi-build.yml \\"
+            echo "  --source-ref refs/tags/$TAG --source-digest $GITHUB_SHA"
+            echo 'sha256sum -c sha256sum.txt'
+            echo '```'
+            echo
+            echo "Then check that the Git revision above is on \`next\` or a \`release/*\` branch."
+            echo
             echo "To build out-of-tree kernel modules, use"
             echo "\`ghcr.io/dstack-tee/dstack-kernel-builder:$VERSION\`; see"
             echo "[docs/building-guest-os.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/building-guest-os.md#kernel-headers-for-out-of-tree-modules)."

@@ -118,6 +118,23 @@ sha256sum -c sha256sum.txt
 test "$(sha256sum sha256sum.txt | awk '{print $1}')" = "$(cat digest.txt)"
 ```
 
+`os_image_hash` is that SHA-256 of `sha256sum.txt`: compare the output of
+`sha256sum sha256sum.txt` with the value registered on chain. Releases after
+`mkosi-os-v0.6.7` also attest it with GitHub build provenance; earlier
+releases have no attestation. After `gh auth login`, in the extracted
+`dstack-<version>/` directory, check that the release workflow built
+`sha256sum.txt` from the tagged commit, then that the image files match it:
+
+```bash
+gh attestation verify sha256sum.txt -R Dstack-TEE/dstack \
+  --signer-workflow Dstack-TEE/dstack/.github/workflows/mkosi-build.yml \
+  --source-ref refs/tags/mkosi-os-v<version> \
+  --source-digest <git revision from the release notes>
+sha256sum -c sha256sum.txt
+```
+
+Then check that the Git revision is on `next` or a `release/*` branch.
+
 ## Build both production and development flavors
 
 Production is the default. To build both variants once:

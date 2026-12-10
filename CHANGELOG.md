@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dstack_gateway_tls_handshakes_total{kx="post_quantum"|"classical"}` for
   TLS handshakes the gateway terminates for apps, so operators can see how
   much ingress traffic still uses a classical-only key exchange.
+- Guest OS releases publish a GitHub build provenance attestation for
+  `os_image_hash`; see `docs/building-guest-os.md` to verify it.
 
 ### Changed
 
