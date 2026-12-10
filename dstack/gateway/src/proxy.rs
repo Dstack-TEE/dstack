@@ -802,4 +802,133 @@ mod tests {
         // Test non-canonical port
         assert!(parse_dst_info("myapp-08090s").is_err());
     }
+
+    /// One connection through `Proxy::proxy`; returns the group the client
+    /// negotiated once the gateway has finished with the connection.
+    async fn proxied_handshake(
+        state: &crate::main_service::Proxy,
+        dst: DstInfo,
+        backend: &tokio::net::TcpListener,
+        client: tokio_rustls::rustls::ClientConfig,
+    ) -> Option<tokio_rustls::rustls::NamedGroup> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = gateway.local_addr().unwrap();
+        let is_app = dst.app_id == "localhost";
+        let serve = async {
+            let (inbound, _) = gateway.accept().await.unwrap();
+            let mut log = AccessLog::new(&inbound);
+            let pp = crate::pp::get_inbound_pp_header(inbound, &state.config.proxy)
+                .await
+                .unwrap();
+            state
+                .proxy(pp.0, pp.1, Vec::new(), &dst, &mut log)
+                .await
+                .ok();
+        };
+        let app = async {
+            if is_app {
+                drop(backend.accept().await.unwrap());
+            }
+        };
+        let connect = async {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+                .connect("app.kx.test".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
+            let group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            tls.read_to_end(&mut response).await.ok();
+            group
+        };
+        tokio::join!(serve, app, connect).2
+    }
+
+    /// Only connections terminated for an app are counted, by whether the
+    /// client negotiated ML-KEM.
+    #[tokio::test]
+    async fn only_app_handshakes_are_counted_by_key_exchange() {
+        use ra_tls::rcgen::{CertificateParams, KeyPair};
+        use std::sync::Arc;
+        use tokio_rustls::rustls::{self, version, NamedGroup, RootCertStore};
+
+        let state = crate::main_service::tests::create_test_state_with(|config| {
+            config.proxy.insecure_localhost_backend = true;
+        })
+        .await;
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["*.kx.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        state
+            .cert_resolver
+            .update_cert(
+                "kx.test",
+                &crate::kv::CertData {
+                    cert_pem: cert.pem(),
+                    key_pem: key.serialize_pem(),
+                    not_after: now + 3600,
+                    issued_by: 1,
+                    issued_at: now,
+                },
+            )
+            .unwrap();
+        let client = |tls12: bool| {
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.der().clone()).unwrap();
+            let versions: &[_] = if tls12 {
+                &[&version::TLS12]
+            } else {
+                &[&version::TLS13]
+            };
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+        };
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = || DstInfo {
+            app_id: "localhost".to_string(),
+            port: backend.local_addr().unwrap().port(),
+            is_tls: false,
+            is_h2: false,
+        };
+        let health = DstInfo {
+            app_id: "health".to_string(),
+            port: 80,
+            is_tls: false,
+            is_h2: false,
+        };
+
+        let before = stats::key_exchanges();
+        assert_eq!(
+            proxied_handshake(&state, app(), &backend, client(false)).await,
+            Some(NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            proxied_handshake(&state, app(), &backend, client(true)).await,
+            Some(NamedGroup::X25519)
+        );
+        assert!(proxied_handshake(&state, health, &backend, client(false))
+            .await
+            .is_some());
+        let after = stats::key_exchanges();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+    }
 }

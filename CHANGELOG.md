@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets before the handover is served in userspace and counted in the new
   `ktls_offload_declined` field of the `Status` RPC and
   `dstack_gateway_ktls_offload_declined_total`, not in `ktls_offload_failed`.
+- **Gateway counts post-quantum TLS handshakes.** `/metrics` exports
+  `dstack_gateway_tls_handshakes_total{kx="post_quantum"|"classical"}` for
+  TLS handshakes the gateway terminates for apps, so operators can see how
+  much ingress traffic still uses a classical-only key exchange.
 
 ### Changed
 

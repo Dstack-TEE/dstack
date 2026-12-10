@@ -279,19 +279,7 @@ impl Proxy {
             buffer_cursor: 0,
             inbound,
         };
-        let acceptor = if h2 {
-            &self.h2_acceptor
-        } else {
-            &self.acceptor
-        };
-        let tls_stream = timeout(
-            self.config.proxy.timeouts.handshake,
-            acceptor.accept(stream),
-        )
-        .await
-        .context("handshake timeout")?
-        .context("failed to accept tls connection")?;
-        Ok(tls_stream)
+        self.handshake(stream, h2).await
     }
 
     /// Accept a TLS connection keeping the `CorkStream` wrapper, so the
@@ -308,20 +296,26 @@ impl Proxy {
             buffer_cursor: 0,
             inbound,
         });
+        let (tls, secrets) = capture_secrets(self.handshake(stream, h2)).await;
+        Ok((tls?, secrets))
+    }
+
+    async fn handshake<IO>(&self, stream: IO, h2: bool) -> Result<TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
         let acceptor = if h2 {
             &self.h2_acceptor
         } else {
             &self.acceptor
         };
-        let (accepted, secrets) = capture_secrets(timeout(
+        timeout(
             self.config.proxy.timeouts.handshake,
             acceptor.accept(stream),
-        ))
-        .await;
-        let tls = accepted
-            .context("handshake timeout")?
-            .context("failed to accept tls connection")?;
-        Ok((tls, secrets))
+        )
+        .await
+        .context("handshake timeout")?
+        .context("failed to accept tls connection")
     }
 
     pub(super) async fn proxy(
@@ -353,6 +347,7 @@ impl Proxy {
                 // Adaptive: stay in userspace rustls until the connection proves
                 // itself worth the offload, then hand it to the kernel.
                 let (tls_stream, secrets) = self.tls_accept_corked(inbound, buffer, h2).await?;
+                record_key_exchange(&tls_stream);
                 let (mut outbound, _counter, instance_id) =
                     self.connect_upstream(addresses, port, app_id, log).await?;
                 self.send_pp_header(&mut outbound, &instance_id, port, pp_header)
@@ -368,6 +363,7 @@ impl Proxy {
                 .await;
             }
             let (tls_stream, secrets) = self.tls_accept_corked(inbound, buffer, h2).await?;
+            record_key_exchange(&tls_stream);
             let offloaded = match offload_to_kernel(tls_stream, secrets).await? {
                 Offload::Kernel(offloaded) => offloaded,
                 Offload::Declined(stream) => {
@@ -406,6 +402,7 @@ impl Proxy {
             .context("ktls splice error")
         } else {
             let tls_stream = self.tls_accept(inbound, buffer, h2).await?;
+            record_key_exchange(&tls_stream);
             self.relay_to_app(tls_stream, addresses, port, app_id, pp_header, log)
                 .await
         }
@@ -476,6 +473,17 @@ impl Proxy {
         .context("bridge error")?;
         Ok(())
     }
+}
+
+/// Count the key exchange of a connection terminated for an app. Health checks
+/// and the gateway's own endpoints are not ingress traffic and are left out.
+fn record_key_exchange<IO>(tls: &TlsStream<IO>) {
+    super::stats::record_key_exchange(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+    );
 }
 
 /// Outcome of handing a TLS connection to the kernel.
