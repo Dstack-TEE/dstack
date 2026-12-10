@@ -17,9 +17,10 @@ use crate::distributed_certbot::DistributedCertBot;
 use cmd_lib::run_cmd as cmd;
 use dstack_gateway_rpc::{
     gateway_server::{GatewayRpc, GatewayServer},
-    wg_key_proof, AcmeInfoResponse, GatewayNodeInfo, GetPeersResponse, GuestAgentConfig,
-    InfoResponse, PeerInfo, QuotedPublicKey, RegisterCvmRequest, RegisterCvmResponse,
-    WireGuardConfig, WireGuardPeer,
+    wg_key_proof,
+    wg_preshared_key::WgPresharedKey,
+    AcmeInfoResponse, GatewayNodeInfo, GetPeersResponse, GuestAgentConfig, InfoResponse, PeerInfo,
+    QuotedPublicKey, RegisterCvmRequest, RegisterCvmResponse, WireGuardConfig, WireGuardPeer,
 };
 use or_panic::ResultOrPanic;
 use ra_rpc::{CallContext, RemoteEndpoint, RpcCall, VerifiedAttestation};
@@ -329,6 +330,26 @@ impl ProxyInner {
             Ok(stored) => stored.is_some_and(|c| c.require_key_proof),
             Err(err) => {
                 error!("the WireGuard key proof policy is unreadable, requiring proofs: {err:?}");
+                true
+            }
+        }
+    }
+
+    /// Whether to use the pre-shared key a CVM sends at registration: the
+    /// replicated policy, or off when none is stored.
+    ///
+    /// Read per registration, so a toggle reaches each CVM at its next
+    /// registration. A corrupt record fails closed, toward the key: reading it
+    /// as "off" could silently drop a cluster-wide "on" on one node, which
+    /// would then strip the post-quantum protection from every CVM that
+    /// registers with it.
+    pub(crate) fn use_wg_preshared_keys(&self) -> bool {
+        match self.kv_store.get_wg_preshared_key_config() {
+            Ok(stored) => stored.is_some_and(|c| c.use_preshared_keys),
+            Err(err) => {
+                error!(
+                    "the WireGuard preshared key policy is unreadable, using preshared keys: {err:?}"
+                );
                 true
             }
         }
@@ -956,6 +977,9 @@ impl Proxy {
             wg: Some(WireGuardConfig {
                 client_ip: client_info.ip.to_string(),
                 servers,
+                // What was stored is what every node renders, so it is what
+                // the CVM has to set.
+                use_preshared_key: client_info.wg_preshared_key.is_some(),
             }),
             agent: Some(GuestAgentConfig {
                 external_port: port.into(),
@@ -1078,6 +1102,7 @@ fn instance_info_from_record(
         health: data.health_check.unwrap_or(known_gated).into(),
         connections: Default::default(),
         agent_token: data.agent_token,
+        wg_preshared_key: data.wg_preshared_key,
     };
     (info, unreadable)
 }
@@ -1779,7 +1804,10 @@ fn reload_instances_from_kv_store(proxy: &Proxy, store: &KvStore) -> Result<()> 
         let existing = state.state.instances.get(&instance_id).cloned();
         if let Some(existing) = &existing {
             // Check if wg config needs update
-            if existing.public_key != new_info.public_key || existing.ip != new_info.ip {
+            if existing.public_key != new_info.public_key
+                || existing.ip != new_info.ip
+                || existing.wg_preshared_key != new_info.wg_preshared_key
+            {
                 wg_changed = true;
             }
             // WaveKV has already selected the winning value. Materialize it
@@ -2023,6 +2051,7 @@ impl ProxyState {
             port_policy,
             health_check,
             agent_token,
+            wg_preshared_key,
         } = reported;
         if id.is_empty() {
             bail!("instance_id is empty (no_instance_id is set?)");
@@ -2131,6 +2160,18 @@ impl ProxyState {
             if agent_token.is_some() {
                 existing.agent_token = agent_token.clone();
             }
+            // Not that rule: the response tells the CVM whether to set a key,
+            // so the record has to hold exactly what this registration sent,
+            // including none.
+            if existing.wg_preshared_key.is_some() != wg_preshared_key.is_some() {
+                let action = if wg_preshared_key.is_some() {
+                    "set"
+                } else {
+                    "cleared"
+                };
+                info!("WireGuard preshared key {action} for instance {id}");
+            }
+            existing.wg_preshared_key = wg_preshared_key.clone();
             existing.clone()
         });
         if let Some(existing) = edited {
@@ -2183,6 +2224,7 @@ impl ProxyState {
                 health: health_check.unwrap_or(false).into(),
                 connections: Default::default(),
                 agent_token,
+                wg_preshared_key,
             },
         };
         self.add_instance(host_info.clone());
@@ -2584,6 +2626,7 @@ impl ProxyState {
             peers.push(WgPeer {
                 public_key: &info.public_key,
                 ip: info.ip,
+                preshared_key: info.wg_preshared_key.as_ref().map(|k| k.to_base64()),
             });
         }
         let model = WgConf {
@@ -2919,6 +2962,20 @@ fn ensure_wg_key_proof(
     }
 }
 
+/// The pre-shared key to store for a registration, given the cluster's policy
+/// (`enabled`) and the raw key the CVM sent.
+///
+/// A malformed key is refused whatever the policy, rather than ignored: no
+/// correct CVM sends one, and the error says so where the bug is. Empty is a
+/// CVM that predates the field.
+fn wg_preshared_key_to_store(enabled: bool, sent: &[u8]) -> Result<Option<WgPresharedKey>> {
+    if sent.is_empty() {
+        return Ok(None);
+    }
+    let key = WgPresharedKey::from_bytes(sent)?;
+    Ok(enabled.then_some(key))
+}
+
 pub struct RpcHandler {
     remote_endpoint: Option<RemoteEndpoint>,
     remote_app_id: Option<Vec<u8>>,
@@ -2989,6 +3046,10 @@ impl GatewayRpc for RpcHandler {
                 })
                 .transpose()?;
             let agent_token = validated_agent_token(&instance_id, request.agent_token);
+            let wg_preshared_key = wg_preshared_key_to_store(
+                self.state.use_wg_preshared_keys(),
+                &request.wg_preshared_key,
+            )?;
             self.state
                 .register_cvm_async(
                     app_id.clone(),
@@ -3000,6 +3061,7 @@ impl GatewayRpc for RpcHandler {
                         // A real CVM always states its intent, either way.
                         health_check: Some(request.health_check),
                         agent_token,
+                        wg_preshared_key,
                     },
                 )
                 .await

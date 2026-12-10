@@ -43,7 +43,9 @@ impl DebugRpc for DebugRpcHandler {
                 // which keeps this path usable for testing routing without
                 // standing up a guest agent -- and re-registering an id that a real
                 // CVM already claimed leaves that CVM's declaration alone rather
-                // than silently downgrading it out of polling for good.
+                // than silently downgrading it out of polling for good. It sends
+                // no WireGuard preshared key either, which clears one the
+                // instance had: the response tells the caller to set none.
                 Default::default(),
             )
             .await
