@@ -322,8 +322,9 @@ jobs:
 
   release:
     name: Publish release
-    # The tag is the publish decision. Nothing else reaches this job.
-    if: startsWith(github.ref, 'refs/tags/os-v')
+    # The tag push is the publish decision. Nothing else reaches this job, not
+    # even a manual dispatch on a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
     needs: [build, kernel-builder]
     runs-on: ubuntu-latest
     timeout-minutes: 30
