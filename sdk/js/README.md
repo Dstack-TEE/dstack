@@ -262,6 +262,8 @@ The SDK's release versions track guest agent versions — `0.6.0-x` targets dsta
 
 ## Development
 
+Building and testing the SDK needs Node 22.18+ (the minimum for tsdown and vitest); the published package does not.
+
 Run the standalone simulator instead of a real TDX host:
 
 ```bash
