@@ -10,6 +10,7 @@ import "forge-std/Test.sol";
 import "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import "../contracts/AuthorizationOperation.sol";
 import "../contracts/DstackApp.sol";
+import { DstackApp as DstackAppV067 } from "../contracts/test-utils/reference/v0.6.7/DstackAppV067.sol";
 
 function _appAuth(
     DstackApp target,
@@ -32,8 +33,9 @@ function _appAuth(
 ///
 /// Halmos has no symbolic storage, so tests that quantify over policy states
 /// first apply one symbolic owner write on top of setUp's concrete state.
-/// DstackApp reads only the compose hash, device ID and TCB status of an
-/// AppInfo, so those are the symbolic inputs; the remaining fields stay zero.
+/// DstackApp reads only the compose hash, device ID, TCB status and OS image
+/// hash of an AppInfo, so those are the symbolic inputs; the remaining fields
+/// stay zero, the OS image hash too where no OS image policy is in play.
 ///
 /// Run with `halmos --contract DstackAppEpochSymbolicTest`.
 /// @custom:halmos --loop 5
@@ -41,13 +43,21 @@ contract DstackAppEpochSymbolicTest is Test {
     DstackApp internal app;
     address internal constant OWNER = address(0xA11CE);
     uint256 internal constant POLICY_SETTERS = 8;
+    /// The policy setters plus the OS image row setters, which decide only
+    /// while OS images are restricted.
+    uint256 internal constant ROW_SETTERS = 12;
+    bytes32 internal constant OS_IMAGE = bytes32(uint256(0x1a));
 
     function setUp() public {
-        DstackApp impl = new DstackApp();
+        _deploy(address(new DstackApp()));
+    }
+
+    /// Deploy a proxy of `impl` as `app`, with the policy every test starts from.
+    function _deploy(address impl) internal {
         bytes memory initData = abi.encodeWithSignature(
             "initialize(address,bool,bool,bytes32,bytes32)", OWNER, false, false, bytes32(0), bytes32(0)
         );
-        app = DstackApp(address(new ERC1967Proxy(address(impl), initData)));
+        app = DstackApp(address(new ERC1967Proxy(impl, initData)));
         // Epoch 0 keeps the legacy storage fields; epochs 1 and 2 use the
         // per-epoch maps. Each epoch admits some app so that decisions can be
         // allowed as well as denied.
@@ -64,7 +74,8 @@ contract DstackAppEpochSymbolicTest is Test {
     }
 
     /// Calldata of one epoch-scoped policy setter: 0-3 write the row of `epoch`,
-    /// 4-7 are their range forms, writing every row from `epoch` through the next one.
+    /// 4-7 are their range forms, writing every row from `epoch` through the next one;
+    /// 8-11 are the OS image setters, single then range.
     function _policyCall(uint256 which, uint256 epoch, bytes32 word) internal view returns (bytes memory) {
         return _rangePolicyCall(which, epoch, app.currentAppEpoch() + 1, word);
     }
@@ -87,7 +98,25 @@ contract DstackAppEpochSymbolicTest is Test {
         else if (which == 4) data = abi.encodeCall(DstackApp.addComposeHashAtEpochs, (epoch, next, word));
         else if (which == 5) data = abi.encodeCall(DstackApp.removeComposeHashAtEpochs, (epoch, next, word));
         else if (which == 6) data = abi.encodeCall(DstackApp.addDeviceAtEpochs, (epoch, next, word));
-        else data = abi.encodeCall(DstackApp.removeDeviceAtEpochs, (epoch, next, word));
+        else if (which == 7) data = abi.encodeCall(DstackApp.removeDeviceAtEpochs, (epoch, next, word));
+        else if (which == 8) data = abi.encodeCall(DstackApp.addOsImageHashAtEpoch, (epoch, word));
+        else if (which == 9) data = abi.encodeCall(DstackApp.removeOsImageHashAtEpoch, (epoch, word));
+        else if (which == 10) data = abi.encodeCall(DstackApp.addOsImageHashAtEpochs, (epoch, next, word));
+        else data = abi.encodeCall(DstackApp.removeOsImageHashAtEpochs, (epoch, next, word));
+    }
+
+    /// Whether setter `which` writes one row rather than a range.
+    function _single(uint256 which) internal pure returns (bool) {
+        return which < 4 || which == 8 || which == 9;
+    }
+
+    /// Restrict OS images, with OS_IMAGE listed at every epoch, so that the OS
+    /// image rows decide as the other rows do.
+    function _restrictOsImages() internal {
+        vm.startPrank(OWNER);
+        app.addOsImageHashAtEpochs(0, app.currentAppEpoch(), OS_IMAGE);
+        app.setAllowAnyOsImage(false);
+        vm.stopPrank();
     }
 
     function _ownerPolicyWrite(uint256 which, uint256 epoch, bytes32 word) internal {
@@ -147,6 +176,9 @@ contract DstackAppEpochSymbolicTest is Test {
         else if (which == 16) data = abi.encodeCall(DstackApp.setRequireLaunchTicket, (flag));
         else if (which == 17) data = abi.encodeCall(DstackApp.addLaunchTicket, (word, ""));
         else if (which == 18) data = abi.encodeCall(DstackApp.removeLaunchTicket, (word));
+        else if (which == 19) data = abi.encodeCall(DstackApp.setAllowAnyOsImage, (flag));
+        else if (which == 20) data = abi.encodeCall(DstackApp.addOsImageHashAtEpochs, (epoch, epoch, word));
+        else if (which == 21) data = abi.encodeCall(DstackApp.removeOsImageHashAtEpochs, (epoch, epoch, word));
         else return;
 
         vm.prank(caller);
@@ -173,7 +205,7 @@ contract DstackAppEpochSymbolicTest is Test {
     )
         external
     {
-        vm.assume(which < POLICY_SETTERS && (which < 4 ? epoch : to) > app.currentAppEpoch() + 1);
+        vm.assume(which < ROW_SETTERS && (_single(which) ? epoch : to) > app.currentAppEpoch() + 1);
         bytes memory data = _rangePolicyCall(which, epoch, to, word);
         vm.prank(caller);
         (bool ok,) = address(app).call(data);
@@ -268,15 +300,18 @@ contract DstackAppEpochSymbolicTest is Test {
         bytes32 composeHash,
         bytes32 deviceId,
         bool upToDate,
+        bytes32 osImageHash,
         uint256 epoch
     )
         external
     {
-        vm.assume(which < POLICY_SETTERS);
-        vm.assume(which < 4 ? writeEpoch != epoch : epoch < writeEpoch || epoch > writeTo);
+        vm.assume(which < ROW_SETTERS);
+        vm.assume(_single(which) ? writeEpoch != epoch : epoch < writeEpoch || epoch > writeTo);
+        if (which >= POLICY_SETTERS) _restrictOsImages();
         bytes memory data = _rangePolicyCall(which, writeEpoch, writeTo, word);
 
         IAppAuth.AppInfo memory info = _info(composeHash, deviceId, upToDate);
+        info.osImageHash = osImageHash;
         (bool allowedBefore, bytes32 reasonBefore) = _decision(info, epoch);
         vm.prank(OWNER);
         (bool ok,) = address(app).call(data);
@@ -358,49 +393,151 @@ contract DstackAppEpochSymbolicTest is Test {
     )
         external
     {
-        vm.assume(which < POLICY_SETTERS && epoch <= app.currentAppEpoch() + 1);
-        vm.assume(which < 4 ? epoch == from : from <= epoch && epoch <= to && to <= app.currentAppEpoch() + 1);
+        vm.assume(which < ROW_SETTERS && epoch <= app.currentAppEpoch() + 1);
+        vm.assume(_single(which) ? epoch == from : from <= epoch && epoch <= to && to <= app.currentAppEpoch() + 1);
         bytes memory data = _rangePolicyCall(which, from, to, word);
         vm.prank(OWNER);
         (bool ok,) = address(app).call(data);
-        uint256 kind = which % 4;
+        // 0-3 compose hash and device add/remove; 4 and 5 OS image add/remove.
+        uint256 kind = which < POLICY_SETTERS ? which % 4 : 4 + which % 2;
         if (!ok) {
-            assert(word == bytes32(0) && (kind == 0 || kind == 2));
+            assert(word == bytes32(0) && (kind == 0 || kind == 2 || kind == 4));
             return;
         }
         if (kind == 0) assert(app.allowedComposeHashesAtEpoch(epoch, word));
         if (kind == 1) assert(!app.allowedComposeHashesAtEpoch(epoch, word));
         if (kind == 2) assert(app.allowedDeviceIdsAtEpoch(epoch, word));
         if (kind == 3) assert(!app.allowedDeviceIdsAtEpoch(epoch, word));
+        if (kind == 4) assert(app.allowedOsImagesAtEpoch(epoch, word));
+        if (kind == 5) assert(!app.allowedOsImagesAtEpoch(epoch, word));
     }
 
     // ---------------------------------------------------------------
-    // Revocation: removing a compose hash from every row, or a device from
-    // every row and clearing the any-device flag, 0 through the next epoch,
-    // leaves no selectable app epoch at which it is authorized.
+    // Revocation: removing a compose hash from every row, a device from
+    // every row and clearing the any-device flag, or an OS image from every
+    // row and restricting OS images, 0 through the next epoch, leaves no
+    // selectable app epoch at which it is authorized.
     // ---------------------------------------------------------------
 
     function check_FullRangeRemoval_RevokesAtEveryAppEpoch(
-        bool byDevice,
+        uint256 by,
         bytes32 composeHash,
         bytes32 deviceId,
         bool upToDate,
+        bytes32 osImageHash,
         uint256 epoch,
         bool getCert
     )
         external
     {
         uint256 next = app.currentAppEpoch() + 1;
+        if (by > 1) _restrictOsImages();
         vm.startPrank(OWNER);
-        if (byDevice) {
+        if (by == 0) {
+            app.removeComposeHashAtEpochs(0, next, composeHash);
+        } else if (by == 1) {
             app.removeDeviceAtEpochs(0, next, deviceId);
             app.setAllowAnyDevice(false);
         } else {
-            app.removeComposeHashAtEpochs(0, next, composeHash);
+            app.removeOsImageHashAtEpochs(0, next, osImageHash);
         }
         vm.stopPrank();
+        IAppAuth.AppInfo memory info = _info(composeHash, deviceId, upToDate);
+        info.osImageHash = osImageHash;
         bytes32 op = getCert ? AuthorizationOperation.APP_GET_CERT : AuthorizationOperation.APP_GET_KEY;
-        (bool allowed,) = _appAuth(app, _info(composeHash, deviceId, upToDate), epoch, op);
+        (bool allowed,) = _appAuth(app, info, epoch, op);
         assert(!allowed);
+    }
+
+    // ---------------------------------------------------------------
+    // An app OS image policy only ever narrows a decision: once
+    // restricted, a request passes exactly when it passes unrestricted
+    // and the selected epoch row lists its image. Unrestricted, the
+    // decision and its reason are unchanged.
+    // ---------------------------------------------------------------
+
+    function check_OsImagePolicy_NarrowsDecision(
+        bool restrict,
+        uint256 listEpoch,
+        bytes32 listed,
+        bytes32 composeHash,
+        bytes32 deviceId,
+        bool upToDate,
+        bytes32 osImageHash,
+        uint256 epoch
+    )
+        external
+    {
+        IAppAuth.AppInfo memory info = _info(composeHash, deviceId, upToDate);
+        info.osImageHash = osImageHash;
+        (bool unrestricted, bytes32 unrestrictedReason) = _decision(info, epoch);
+        vm.startPrank(OWNER);
+        (bool ok,) = address(app).call(abi.encodeCall(DstackApp.addOsImageHashAtEpoch, (listEpoch, listed)));
+        app.setAllowAnyOsImage(!restrict);
+        vm.stopPrank();
+        // setUp lists no OS image, so only this write can list one.
+        bool listedHere = ok && listEpoch == epoch && listed == osImageHash;
+        assert(app.allowedOsImagesAtEpoch(epoch, osImageHash) == listedHere);
+        (bool allowed, bytes32 reason) = _decision(info, epoch);
+        assert(allowed == (unrestricted && (!restrict || listedHere)));
+        if (!restrict) assert(reason == unrestrictedReason);
+    }
+
+    // ---------------------------------------------------------------
+    // Upgrading a v0.6.7 app proxy leaves it unrestricted, deciding
+    // every request exactly as v0.6.7 did, after any one owner write of
+    // a policy v0.6.7 has.
+    // ---------------------------------------------------------------
+
+    /// One owner write of a v0.6.7 policy: the epoch rows, then its flags,
+    /// TEE platforms and launch tickets.
+    function _v067PolicyWrite(uint256 which, uint256 epoch, bytes32 word, bool flag) internal {
+        if (which < POLICY_SETTERS) return _ownerPolicyWrite(which, epoch, word);
+        string[] memory variants = new string[](1);
+        variants[0] = flag ? "dstack-tdx" : "dstack-amd-sev-snp";
+        bytes memory data;
+        if (which == 8) data = abi.encodeCall(DstackApp.setRequireTcbUpToDate, (flag));
+        else if (which == 9) data = abi.encodeCall(DstackApp.setAllowAnyDevice, (flag));
+        else if (which == 10) data = abi.encodeCall(DstackApp.setAllowAnyTeeVariant, (flag));
+        else if (which == 11) data = abi.encodeCall(DstackApp.setAllowedTeeVariants, (variants));
+        else if (which == 12) data = abi.encodeCall(DstackApp.setRequireLaunchTicket, (flag));
+        else if (which == 13) data = abi.encodeCall(DstackApp.addLaunchTicket, (word, ""));
+        else return;
+        vm.prank(OWNER);
+        (bool ok,) = address(app).call(data);
+        ok;
+    }
+
+    function check_UpgradeFromV067_KeepsDecisions(
+        uint256 which,
+        uint256 writeEpoch,
+        bytes32 word,
+        bool flag,
+        bytes32 composeHash,
+        bytes32 deviceId,
+        bool upToDate,
+        bytes32 osImageHash,
+        uint256 epoch,
+        bool getCert
+    )
+        external
+    {
+        _deploy(address(new DstackAppV067()));
+        _v067PolicyWrite(which, writeEpoch, word, flag);
+        IAppAuth.AppInfo memory info = _info(composeHash, deviceId, upToDate);
+        info.osImageHash = osImageHash;
+        bytes32 op = getCert ? AuthorizationOperation.APP_GET_CERT : AuthorizationOperation.APP_GET_KEY;
+        (bool allowedBefore, string memory reasonBefore) = _appAuth(app, info, epoch, op);
+        (bool legacyBefore, string memory legacyReasonBefore) = app.isAppAllowed(info);
+
+        address current = address(new DstackApp());
+        vm.prank(OWNER);
+        app.upgradeToAndCall(current, "");
+
+        assert(app.allowAnyOsImage());
+        (bool allowed, string memory reason) = _appAuth(app, info, epoch, op);
+        assert(allowed == allowedBefore && keccak256(bytes(reason)) == keccak256(bytes(reasonBefore)));
+        (allowed, reason) = app.isAppAllowed(info);
+        assert(allowed == legacyBefore && keccak256(bytes(reason)) == keccak256(bytes(legacyReasonBefore)));
     }
 }
