@@ -68,6 +68,9 @@ Authorization checks only the selected row, with O(1) add, removal and lookup:
   leave an older epoch open to any host after the current one is restricted.
   `allowAnyOsImage` is likewise one switch, on by default; once off, the
   selected row must also allow the OS image, on top of the `DstackKms` row.
+  A restricted app must therefore list its OS images in the next row before
+  `advanceAppEpoch`, as it does its compose hashes: an empty row refuses
+  every image.
 
 There is no implicit access in either direction. Rotating keys starts an empty
 row; approving a new row neither copies old approvals nor grants historical keys.
