@@ -80,11 +80,14 @@ echo "Installing guest images for version: $DSTACK_VERSION"
 
 # Download the image archive
 cd /tmp
-IFS=. read -r DSTACK_MAJOR DSTACK_MINOR _ <<< "$DSTACK_VERSION"
+IFS=. read -r DSTACK_MAJOR DSTACK_MINOR DSTACK_PATCH <<< "$DSTACK_VERSION"
+DSTACK_PATCH=${DSTACK_PATCH%%[!0-9]*}
 if (( DSTACK_MAJOR == 0 && DSTACK_MINOR < 6 )); then
   IMAGE_URL="https://github.com/Dstack-TEE/meta-dstack/releases/download/v${DSTACK_VERSION}/dstack-${DSTACK_VERSION}.tar.gz"
+elif (( DSTACK_MAJOR == 0 && DSTACK_MINOR == 6 && DSTACK_PATCH <= 7 )); then
+  IMAGE_URL="https://github.com/Dstack-TEE/dstack/releases/download/mkosi-os-v${DSTACK_VERSION}/dstack-${DSTACK_VERSION}.tar.gz"
 else
-  IMAGE_URL="https://github.com/Dstack-TEE/dstack/releases/download/guest-os-v${DSTACK_VERSION}/dstack-${DSTACK_VERSION}.tar.gz"
+  IMAGE_URL="https://github.com/Dstack-TEE/dstack/releases/download/os-v${DSTACK_VERSION}/dstack-${DSTACK_VERSION}.tar.gz"
 fi
 wget "$IMAGE_URL"
 ```

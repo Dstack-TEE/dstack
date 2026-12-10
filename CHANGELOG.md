@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Guest-OS releases are tagged `os-v<version>`**, like the `kms-v` and
+  `gateway-v` components, instead of `mkosi-os-v<version>`. The 0.6.0 through
+  0.6.7 releases keep their `mkosi-os-v` tags. `dstackup` tries `os-v`, then
+  `mkosi-os-v` and `guest-os-v`; `dstack-cloud`, `tools/dev-stack.sh` and the
+  docs pick `mkosi-os-v` up to 0.6.7 and `os-v` after, instead of the
+  `guest-os-v` tag they asked for, which was never published. Phala Cloud
+  links releases as `mkosi-os-v<version>` and must handle `os-v` tags before
+  0.6.8 is published; this change must land before the 0.6.8 branch cut.
+
 ## [0.6.7] - 2026-12-01
 
 ### Upgrade notes

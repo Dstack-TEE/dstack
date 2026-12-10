@@ -208,5 +208,25 @@ class AwsEbsDirectTests(unittest.TestCase):
         sleep.assert_called_once_with(1)
 
 
+class GuestOsReleaseUrlTests(unittest.TestCase):
+    """Tests for the guest-OS release tag chosen per version."""
+
+    def test_tag_prefix_by_version(self) -> None:
+        """Route each version to the repository and tag it was released under."""
+        cases = [
+            ("0.5.11", "meta-dstack/releases/download/v0.5.11"),
+            ("0.6.0-rc0", "dstack/releases/download/mkosi-os-v0.6.0-rc0"),
+            ("0.6.7", "dstack/releases/download/mkosi-os-v0.6.7"),
+            ("0.6.8", "dstack/releases/download/os-v0.6.8"),
+            ("0.6.8-rc.1", "dstack/releases/download/os-v0.6.8-rc.1"),
+        ]
+        for version, path in cases:
+            with self.subTest(version=version):
+                self.assertEqual(
+                    DSTACK_CLOUD.guest_os_release_url(f"dstack-{version}", version),
+                    f"https://github.com/Dstack-TEE/{path}/dstack-{version}-uki.tar.gz",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

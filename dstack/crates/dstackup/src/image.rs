@@ -4,9 +4,10 @@
 
 //! `dstackup image` — fetch, list, and remove guest OS images.
 //!
-//! Images are published as `mkosi-os-v*` release tarballs in the dstack
-//! monorepo. Current releases use one hardware-adaptive `dstack-<ver>` image;
-//! legacy releases may also contain `dstack-nvidia-<ver>` variants.
+//! Images are published as `os-v*` release tarballs in the dstack monorepo
+//! (`mkosi-os-v*` up to 0.6.7). Current releases use one hardware-adaptive
+//! `dstack-<ver>` image; legacy releases may also contain `dstack-nvidia-<ver>`
+//! variants.
 //! `install` validates the selected image against `digest.txt`, the OS image
 //! hash used on all platforms. HTTP + checksum are native (reqwest is
 //! already linked via the prpc client; sha2 verifies inline); only `tar` is
@@ -25,10 +26,11 @@ use std::time::SystemTime;
 
 const REPO: &str = "Dstack-TEE/dstack";
 const LEGACY_REPO: &str = "Dstack-TEE/meta-dstack";
-/// Tag prefixes of monorepo guest-OS releases. The mkosi release workflow tags
-/// them `mkosi-os-v<version>`; `guest-os-v` is still accepted.
-const RELEASE_TAG_PREFIXES: [&str; 2] = ["mkosi-os-v", "guest-os-v"];
-pub(crate) const RELEASES_URL: &str = "https://github.com/Dstack-TEE/dstack/releases?q=mkosi-os-v";
+/// Tag prefixes of monorepo guest-OS releases, in lookup order. Releases are
+/// tagged `os-v<version>`; 0.6.0 through 0.6.7 were tagged `mkosi-os-v<version>`,
+/// and `guest-os-v` is still accepted.
+const RELEASE_TAG_PREFIXES: [&str; 3] = ["os-v", "mkosi-os-v", "guest-os-v"];
+pub(crate) const RELEASES_URL: &str = "https://github.com/Dstack-TEE/dstack/releases?q=os-v";
 const LEGACY_RELEASES_URL: &str = "https://github.com/Dstack-TEE/meta-dstack/releases";
 const MONOREPO_GUEST_OS_MIN_VERSION: (u64, u64, u64) = (0, 6, 0);
 
@@ -927,7 +929,13 @@ mod tests {
 
     #[test]
     fn routes_pinned_releases_at_the_monorepo_boundary() {
-        for version in ["0.5.11", "v0.5.11", "guest-os-v0.5.11", "mkosi-os-v0.5.11"] {
+        for version in [
+            "0.5.11",
+            "v0.5.11",
+            "os-v0.5.11",
+            "guest-os-v0.5.11",
+            "mkosi-os-v0.5.11",
+        ] {
             let (normalized, urls, releases_url) =
                 tagged_release_location(version, crate::cli::DEFAULT_RELEASE_API_BASE_URL).unwrap();
             assert_eq!(normalized, "0.5.11");
@@ -941,6 +949,7 @@ mod tests {
         for version in ["0.6.0", "0.6.0.a2", "1.0.0"] {
             for input in [
                 version.to_string(),
+                format!("os-v{version}"),
                 format!("mkosi-os-v{version}"),
                 format!("guest-os-v{version}"),
             ] {
@@ -951,6 +960,7 @@ mod tests {
                 assert_eq!(
                     urls,
                     [
+                        format!("https://api.github.com/repos/Dstack-TEE/dstack/releases/tags/os-v{version}"),
                         format!("https://api.github.com/repos/Dstack-TEE/dstack/releases/tags/mkosi-os-v{version}"),
                         format!("https://api.github.com/repos/Dstack-TEE/dstack/releases/tags/guest-os-v{version}"),
                     ]
@@ -976,7 +986,7 @@ mod tests {
             tagged_release_location("0.6.0", "  http://127.0.0.1:1234/api/  ").unwrap();
         assert_eq!(
             urls[0],
-            "http://127.0.0.1:1234/api/Dstack-TEE/dstack/releases/tags/mkosi-os-v0.6.0"
+            "http://127.0.0.1:1234/api/Dstack-TEE/dstack/releases/tags/os-v0.6.0"
         );
     }
 

@@ -125,9 +125,9 @@ push by hand — do not push those tags.
 - Pre-run the release job's own validation locally before tagging:
 
   ```bash
-  TAG=mkosi-os-v<version>
-  echo "$TAG" | grep -Eq '^mkosi-os-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'
-  source os/mkosi/versions.env && [ "${TAG#mkosi-os-v}" = "$DSTACK_VERSION" ]
+  TAG=os-v<version>
+  echo "$TAG" | grep -Eq '^os-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'
+  source os/mkosi/versions.env && [ "${TAG#os-v}" = "$DSTACK_VERSION" ]
   ```
 
   The release job also requires `metadata.json`'s `git_revision` to equal the
