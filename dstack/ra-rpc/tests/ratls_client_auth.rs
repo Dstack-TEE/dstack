@@ -338,12 +338,12 @@ async fn key_exchange_is_hybrid_post_quantum() {
     server_task.abort();
 }
 
-/// KMS installs aws-lc-rs as the process default, so its stock Rocket TLS
-/// listeners and any client built from the default (as the gateway's peer-sync
-/// client is) negotiate the hybrid group too.
+/// KMS and the gateway install the process default with `install_crypto_provider`,
+/// so stock Rocket TLS listeners and any client built from the default (as the
+/// gateway's peer-sync client is) negotiate the hybrid group too.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_process_default_provider_negotiates_hybrid_post_quantum() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    ra_rpc::install_crypto_provider();
     let (port, server_task) = launch_with(|rocket| rocket).await;
     let default = rustls::crypto::CryptoProvider::get_default()
         .unwrap()

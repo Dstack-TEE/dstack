@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
         fmt().with_env_filter(filter).with_ansi(false).init();
     }
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    ra_rpc::install_crypto_provider();
 
     let args = Args::parse();
     let figment = config::load_config_figment(args.config.as_deref());
