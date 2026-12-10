@@ -165,6 +165,9 @@ grep -q -- '--mode=g-s' "$D/scripts/make-release-artifacts.sh"
 grep -q 'mksquashfs -.*-tar' "$D/scripts/make-release-artifacts.sh"
 grep -q 'image/assemble.sh' "$D/mkosi.postoutput"
 grep -q 'ovmf-build.sh' "$D/components/ovmf/ovmf.sh"
+# The RTMR[0] layout dstack-mr computes depends on this exact edk2 revision
+# (see versions.env), so changing it must also be a deliberate edit here.
+grep -qx 'OVMF_REVISION=fbe0805b2091393406952e84724188f8c1941837' "$D/versions.env"
 # 0003 and 0005 are what make the prefix map reach the compiler and let
 # stable202502 assemble with NASM 3.x; both were previously dropped.
 # 0007 is half of the setup-header normalization; without it in the firmware
