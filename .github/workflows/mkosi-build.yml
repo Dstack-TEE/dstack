@@ -330,6 +330,8 @@ jobs:
     environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout
@@ -378,6 +380,15 @@ jobs:
           # The UKI package is the GCP/AWS delivery path; assert its payload.
           tar -tzf "$uki" | grep -Fx "dstack-$version/disk.raw"
           test "$(tar -xOf "$bare" "dstack-$version/digest.txt")" = "$OS_IMAGE_HASH"
+
+      # Attest only after the tag, version and revision are validated.
+      # os_image_hash is sha256(sha256sum.txt), so the attestation can be
+      # checked with `gh attestation verify sha256sum.txt`.
+      - name: Attest os_image_hash
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: dstack-os-${{ needs.build.outputs.version }}
+          subject-digest: sha256:${{ needs.build.outputs.os_image_hash }}
 
       - name: Create the release
         env:
