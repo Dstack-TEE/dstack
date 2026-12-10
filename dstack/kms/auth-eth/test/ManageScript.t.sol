@@ -81,7 +81,7 @@ contract ManageScriptTest is Test {
         vm.expectRevert(bytes("this app predates TEE variant policies"));
         teeScript.run();
 
-        appOsImageScripts(current);
+        appOsImageScripts(current, owner);
     }
 
     function setAllowAnyOsImage(address current) internal {
@@ -97,7 +97,7 @@ contract ManageScriptTest is Test {
     }
 
     // APP_CONTRACT_ADDR still names the legacy app.
-    function appOsImageScripts(address current) internal {
+    function appOsImageScripts(address current, address owner) internal {
         // App OS image rows take app epochs, and exist only in current apps; the
         // switch covers every epoch, so it refuses one.
         bytes32 imageHash = bytes32(uint256(0x1a));
@@ -109,6 +109,15 @@ contract ManageScriptTest is Test {
         AddAppOsImage imageScript = new AddAppOsImage();
         imageScript.setUp();
         bytes memory predates = bytes("this app predates OS image policies: upgrade the app implementation first");
+        vm.expectRevert(predates);
+        imageScript.run();
+        // An epoch-aware app from before the policy is refused the same way.
+        vm.setEnv("APP_CONTRACT_ADDR", vm.toString(deployApp("DstackAppV067.sol:DstackApp", owner)));
+        settings = new GetAppSettings();
+        settings.setUp();
+        settings.run();
+        imageScript = new AddAppOsImage();
+        imageScript.setUp();
         vm.expectRevert(predates);
         imageScript.run();
         SetAllowAnyAppOsImage anyImageScript = new SetAllowAnyAppOsImage();

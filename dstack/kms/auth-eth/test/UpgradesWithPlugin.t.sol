@@ -26,16 +26,88 @@ contract UpgradesWithPluginTest is Test {
 
     /// Deployed releases; their sources are kept verbatim in contracts/test-utils/reference.
     string[2] internal kmsReleases = ["DstackKmsV059.sol:DstackKms", "DstackKmsV060.sol:DstackKms"];
-    string[2] internal appReleases = ["DstackAppV059.sol:DstackApp", "DstackAppV060.sol:DstackApp"];
+    string[3] internal appReleases =
+        ["DstackAppV059.sol:DstackApp", "DstackAppV060.sol:DstackApp", "DstackAppV067.sol:DstackApp"];
 
     function test_ReleasedStorageLayoutsUpgradeToTheCurrentContracts() public {
+        Options memory opts;
         for (uint256 i = 0; i < kmsReleases.length; ++i) {
-            Options memory opts;
             opts.referenceContract = kmsReleases[i];
             Upgrades.validateUpgrade("DstackKms.sol", opts);
+        }
+        for (uint256 i = 0; i < appReleases.length; ++i) {
             opts.referenceContract = appReleases[i];
             Upgrades.validateUpgrade("DstackApp.sol", opts);
         }
+    }
+
+    bytes32 internal constant TICKET_HASH = bytes32(uint256(0x7c));
+
+    // A v0.6.7 app at app epoch 1, restricting devices, TEE variants and launch
+    // tickets, with a request it admits.
+    function deployV067App() internal returns (DstackApp app, AuthorizationRequest memory request) {
+        string[] memory variants = new string[](1);
+        variants[0] = "dstack-tdx";
+        app = DstackApp(
+            Upgrades.deployUUPSProxy(
+                appReleases[2],
+                abi.encodeWithSignature(
+                    "initialize(address,bool,bool,bool,bytes32,bytes32)",
+                    owner,
+                    false,
+                    true,
+                    false,
+                    bytes32(uint256(0xd0)),
+                    bytes32(uint256(0xc0))
+                )
+            )
+        );
+        app.advanceAppEpoch(0);
+        app.addComposeHashAtEpoch(1, bytes32(uint256(0xc1)));
+        app.addDeviceAtEpoch(1, bytes32(uint256(0xd1)));
+        app.setAllowedTeeVariants(variants);
+        app.setAllowAnyTeeVariant(false);
+        app.addLaunchTicket(TICKET_HASH, "ticket");
+        app.setRequireLaunchTicket(true);
+
+        request.appInfo.appId = address(app);
+        request.appInfo.composeHash = bytes32(uint256(0xc1));
+        request.appInfo.deviceId = bytes32(uint256(0xd1));
+        request.appInfo.osImageHash = bytes32(uint256(0x1a));
+        request.appInfo.tcbStatus = "UpToDate";
+        request.operation = AuthorizationOperation.APP_GET_KEY;
+        request.teeVariant = "dstack-tdx";
+        request.launchTicketHash = TICKET_HASH;
+    }
+
+    // A v0.6.7 app proxy keeps every policy across the upgrade, and admits any
+    // OS image the KMS admits until its owner restricts it.
+    function test_V067AppProxyKeepsItsPolicyAndAdmitsAnyOsImageAfterUpgrade() public {
+        vm.startPrank(owner);
+        (DstackApp app, AuthorizationRequest memory request) = deployV067App();
+        bytes memory before = abi.encode(app.authorizeApp(request));
+        assertTrue(app.authorizeApp(request).authorized);
+        Options memory opts;
+        opts.referenceContract = appReleases[2];
+        Upgrades.upgradeProxy(address(app), "DstackApp.sol", "", opts);
+        vm.stopPrank();
+
+        assertEq(app.owner(), owner);
+        assertTrue(app.requireTcbUpToDate());
+        assertFalse(app.allowAnyDevice());
+        assertEq(app.currentAppEpoch(), 1);
+        assertTrue(app.allowedComposeHashes(bytes32(uint256(0xc0))));
+        assertTrue(app.allowedDeviceIds(bytes32(uint256(0xd0))));
+        assertTrue(app.allowedComposeHashesAtEpoch(1, bytes32(uint256(0xc1))));
+        assertTrue(app.allowedDeviceIdsAtEpoch(1, bytes32(uint256(0xd1))));
+        assertFalse(app.allowAnyTeeVariant());
+        assertEq(app.allowedTeeVariants()[0], "dstack-tdx");
+        assertTrue(app.requireLaunchTicket());
+        assertEq(app.launchTickets()[0], TICKET_HASH);
+
+        assertTrue(app.allowAnyOsImage());
+        assertFalse(app.allowedOsImagesAtEpoch(1, request.appInfo.osImageHash));
+        assertEq(abi.encode(app.authorizeApp(request)), before);
     }
 
     function test_ReleasedAppProxyKeepsItsAllowlistAfterUpgrade() public {
