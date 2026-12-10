@@ -137,8 +137,8 @@ Apps (`/authorizeApp`, `/bootAuth/app`):
 3. `osImageHash` must be in `osImages`
 4. `appId` must exist in `apps`
 5. `composeHash` must be in the app's `composeHashes`
-6. `osImageHash` must be in the app's `osImages`, if set
-7. `deviceId` must be in the app's `devices` unless `allowAnyDevice` is true
+6. `deviceId` must be in the app's `devices` unless `allowAnyDevice` is true
+7. `osImageHash` must be in the app's `osImages`, if set
 
 KMS requests are not matched against `osImages`: `mrAggregated` already pins
 the OS image measurements. The `/authorize*` endpoints and legacy `/bootAuth/*`

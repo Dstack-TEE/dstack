@@ -224,9 +224,11 @@ An app admits any OS image `DstackKms` allows until `ALLOW_ANY_OS_IMAGE=false`;
 then the selected app epoch row must allow the image too. Add the images first:
 a restricted empty row refuses every image, so also add them to the next app
 epoch row before `AdvanceAppEpoch`. The switch covers every app epoch, and
-needs an app implementation that has it: upgrade older apps first.
+needs an app implementation that has it: upgrade older apps first. Fill the
+app's current app epoch row, which is `0` only until the first `AdvanceAppEpoch`.
 ```bash
-KMS_CONTRACT_ADDR=0x... APP_CONTRACT_ADDR=0x... APP_EPOCH=0 OS_IMAGE_HASH=0x1234... \
+APP_EPOCH=$(cast call $APP_CONTRACT_ADDR "currentAppEpoch()(uint256)" --rpc-url $RPC_URL)
+KMS_CONTRACT_ADDR=0x... APP_CONTRACT_ADDR=0x... APP_EPOCH=$APP_EPOCH OS_IMAGE_HASH=0x1234... \
 forge script script/Manage.s.sol:AddAppOsImage --broadcast --rpc-url $RPC_URL
 KMS_CONTRACT_ADDR=0x... APP_CONTRACT_ADDR=0x... ALLOW_ANY_OS_IMAGE=false \
 forge script script/Manage.s.sol:SetAllowAnyAppOsImage --broadcast --rpc-url $RPC_URL
