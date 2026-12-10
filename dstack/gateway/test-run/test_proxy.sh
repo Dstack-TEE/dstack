@@ -373,6 +373,12 @@ test_ktls_engages() {
     test "$after" -gt "$before"
   check "immediate / no TLS decrypt errors" \
     test "$err_after" -eq "$err_before"
+  before=$(tls_stat TlsTxSw)
+  check "immediate / TLS 1.2 transfer intact" \
+    probe12 fetch --port "$PROXY_PORT" --sni "$SNI_TERMINATE" --size 1048576
+  after=$(tls_stat TlsTxSw)
+  check "immediate / TLS 1.2 offloaded to the kernel" \
+    test "$after" -gt "$before"
 
   start_gateway "ktls-gate" splice=after:65536 ktls=after:65536 || { FAIL=$((FAIL+1)); return; }
   before=$(tls_stat TlsTxSw)
