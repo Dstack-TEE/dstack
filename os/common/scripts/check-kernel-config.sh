@@ -23,8 +23,7 @@ fi
 failed=0
 # A fragment that was truncated, moved or emptied would otherwise pass by
 # asserting nothing. The floor is per fragment rather than a total, so it stays
-# meaningful no matter how many fragments a backend passes: the smallest one
-# checked today (dstack-docker.cfg) carries 77 assertions.
+# meaningful no matter how many fragments a backend passes.
 MIN_ASSERTIONS_PER_FRAGMENT=10
 for fragment in "$@"; do
     [[ -r "$fragment" ]] || { printf 'unreadable kernel fragment: %s\n' "$fragment" >&2; exit 1; }
