@@ -309,7 +309,7 @@ jobs:
             "dist/dstack-$VERSION-kernel-devel.tar.gz" "ghcr.io/$owner/dstack-kernel-builder:$VERSION"
 
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/os-v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -317,7 +317,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the builder image
-        if: startsWith(github.ref, 'refs/tags/os-v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
         run: docker push "$IMAGE"
 
   release:
@@ -338,6 +338,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Every branch, for the reachability check below.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download guest images
@@ -381,6 +383,13 @@ jobs:
           # The UKI package is the GCP/AWS delivery path; assert its payload.
           tar -tzf "$uki" | grep -Fx "dstack-$version/disk.raw"
           test "$(tar -xOf "$bare" "dstack-$version/digest.txt")" = "$OS_IMAGE_HASH"
+          # The attestation names the tagged commit, so only attest a commit
+          # that has been merged into next or a release branch.
+          if ! git branch -r --contains "$GITHUB_SHA" --format='%(refname:short)' |
+              grep -Ex 'origin/(next|release/.+)'; then
+            echo "::error::$GITHUB_SHA is not on next or any release/* branch"
+            exit 1
+          fi
 
       # Attest only after the tag, version and revision are validated.
       # os_image_hash is sha256(sha256sum.txt), so the attestation can be
@@ -432,8 +441,6 @@ jobs:
             echo "  --source-ref refs/tags/$TAG --source-digest $GITHUB_SHA"
             echo 'sha256sum -c sha256sum.txt'
             echo '```'
-            echo
-            echo "Then check that the Git revision above is on \`next\` or a \`release/*\` branch."
             echo
             echo "To build out-of-tree kernel modules, use"
             echo "\`ghcr.io/dstack-tee/dstack-kernel-builder:$VERSION\`; see"
