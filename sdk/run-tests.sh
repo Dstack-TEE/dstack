@@ -51,4 +51,5 @@ popd
 pushd "$ROOT_DIR/js"
 npm install
 npm run test -- --run
+npm run build
 popd

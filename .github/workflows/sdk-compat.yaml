@@ -138,8 +138,8 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v5
         with:
-          # The released sdk/js/package.json asks for node >=18; 20 is what the
-          # JS SDK release workflow publishes from.
+          # The released sdk/js/package.json asks for node >=18; 20 is the
+          # floor of the current package's `engines` (>=20.19.0).
           node-version: '20'
 
       - name: Install Python

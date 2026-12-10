@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import { defineConfig } from "tsup"
+import { defineConfig } from "tsdown"
 
 export default defineConfig({
   entry: [
@@ -16,9 +16,7 @@ export default defineConfig({
   ],
   format: ["cjs", "esm"],
   dts: true,
-  clean: true,
-  sourcemap: false,
-  splitting: false,
-  treeshake: true,
+  fixedExtension: false,
+  deps: { neverBundle: true },
   target: "es2020",
 })
