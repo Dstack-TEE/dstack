@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `guest-os-v` tag they asked for, which was never published. Phala Cloud
   links releases as `mkosi-os-v<version>` and must handle `os-v` tags before
   0.6.8 is published; this change must land before the 0.6.8 branch cut.
+- **KMS and gateway RPC endpoints prefer post-quantum TLS key exchange.** They
+  use the `aws-lc-rs` rustls provider, so `X25519MLKEM768` is negotiated with
+  peers that support it and classical groups remain for older ones. The
+  gateway's own outbound RA-TLS calls switch too. The gateway's app-facing TLS
+  proxy is unchanged: the hybrid group needs TLS 1.3, which it gains with
+  #1712. KMS installs the provider process-wide, so its Rocket TLS listeners
+  now ignore `tls.ciphers` (no shipped config sets it).
 
 ## [0.6.7] - 2026-12-01
 
