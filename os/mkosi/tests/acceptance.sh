@@ -9,6 +9,16 @@ for component in dstack-rust image-tools container-stack sysbox nvattest kernel 
   test -f "$D/components/$component/$component.sh"
   test -x "$D/components/$component/$component-build.sh"
 done
+# Every literal os/common path the build names must exist, so a stale path
+# fails here instead of 40 minutes into an image build. Paths that contain a
+# shell expansion are skipped.
+# shellcheck disable=SC2016
+while read -r path; do
+  path=${path%.}; path=${path%/}
+  [[ -e "$D/../../$path" ]] || { echo "missing build input: $path" >&2; exit 1; }
+done < <(grep -d skip -hoE 'os/common/[A-Za-z0-9._/${}-]+' "$D"/build.sh \
+  "$D"/mkosi.{build,clean,conf,finalize,postinst,postoutput} \
+  "$D"/components/*/* "$D"/scripts/* | grep -v '\$' | sort -u)
 # shellcheck source=/dev/null
 source "$D/versions.env"
 [[ $KERNEL_VERSION != *-rc* ]]
