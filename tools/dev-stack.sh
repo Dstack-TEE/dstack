@@ -308,10 +308,15 @@ guest_os_release_url() {
 
     local MAJOR=$((10#${BASH_REMATCH[1]}))
     local MINOR=$((10#${BASH_REMATCH[2]}))
+    local PATCH=$((10#${BASH_REMATCH[3]}))
+    # 0.6.0 through 0.6.<this> were released under mkosi-os-v<version> tags.
+    local MKOSI_TAGGED_LAST_PATCH=7
     if (( MAJOR == 0 && MINOR < 6 )); then
         echo "https://github.com/Dstack-TEE/meta-dstack/releases/download/v$VERSION/$BASENAME.tar.gz"
+    elif (( MAJOR == 0 && MINOR == 6 && PATCH <= MKOSI_TAGGED_LAST_PATCH )); then
+        echo "https://github.com/Dstack-TEE/dstack/releases/download/mkosi-os-v$VERSION/$BASENAME.tar.gz"
     else
-        echo "https://github.com/Dstack-TEE/dstack/releases/download/guest-os-v$VERSION/$BASENAME.tar.gz"
+        echo "https://github.com/Dstack-TEE/dstack/releases/download/os-v$VERSION/$BASENAME.tar.gz"
     fi
 }
 

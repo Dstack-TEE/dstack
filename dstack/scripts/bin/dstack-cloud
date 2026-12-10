@@ -84,6 +84,8 @@ GLOBAL_CONFIG_PATH = os.path.expanduser(
 )
 DEFAULT_OS_IMAGE = "dstack-0.6.0"
 MONOREPO_GUEST_OS_MIN_VERSION = (0, 6, 0)
+# 0.6.0 through 0.6.7 were released under mkosi-os-v<version> tags.
+MKOSI_TAGGED_LAST_VERSION = (0, 6, 7)
 AWS_EBS_BLOCK_SIZE = 512 * 1024
 AWS_EBS_UPLOAD_WORKERS = 8
 AWS_EBS_UPLOAD_QUEUE_DEPTH = AWS_EBS_UPLOAD_WORKERS * 2
@@ -103,9 +105,10 @@ def guest_os_release_url(os_image: str, version: str) -> str:
             "https://github.com/Dstack-TEE/meta-dstack/releases/download/"
             f"v{version}/{os_image}-uki.tar.gz"
         )
+    prefix = "mkosi-os-v" if core <= MKOSI_TAGGED_LAST_VERSION else "os-v"
     return (
         "https://github.com/Dstack-TEE/dstack/releases/download/"
-        f"guest-os-v{version}/{os_image}-uki.tar.gz"
+        f"{prefix}{version}/{os_image}-uki.tar.gz"
     )
 
 
