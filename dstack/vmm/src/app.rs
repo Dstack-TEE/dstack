@@ -31,6 +31,7 @@ use nix::unistd::Uid;
 use or_panic::ResultOrPanic;
 use ra_rpc::client::RaClient;
 use rand::seq::SliceRandom;
+use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -65,28 +66,18 @@ mod qemu;
 mod vm_info;
 mod workdir;
 
-fn signal_pidfd(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: pidfd syscalls receive scalar arguments and a null siginfo pointer.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd,
-            signal,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    };
-    // SAFETY: fd was returned by pidfd_open and is owned by this function.
-    unsafe { libc::close(fd as libc::c_int) };
-    if result < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+fn signal_pidfd(pid: u32, signal: Signal) -> std::io::Result<()> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid pid {pid}"),
+            )
+        })?;
+    pidfd_send_signal(pidfd_open(pid, PidfdFlags::empty())?, signal)?;
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -1037,7 +1028,7 @@ impl App {
         }
         if info.state.status.is_running() {
             let pid = info.state.pid.context("running VM launcher has no PID")?;
-            if let Err(error) = signal_pidfd(pid, libc::SIGTERM) {
+            if let Err(error) = signal_pidfd(pid, Signal::Term) {
                 warn!(id, %pid, %error, "failed to signal VM launcher gracefully; forcing shutdown");
                 return self.supervisor.stop(id).await;
             }
@@ -2493,6 +2484,27 @@ pub(crate) fn needs_swtpm(
 mod tests {
     use super::mr_config::{mr_config_version, MrConfigVersion, MR_CONFIG_V3_REQUIRED};
     use super::*;
+
+    #[test]
+    fn signal_pidfd_rejects_unrepresentable_pid() {
+        for pid in [0, u32::MAX] {
+            let err = signal_pidfd(pid, Signal::Term).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), format!("invalid pid {pid}"));
+        }
+    }
+
+    #[test]
+    fn signal_pidfd_terminates_child() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        signal_pidfd(child.id(), Signal::Term).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
 
     fn test_app() -> App {
         use rocket::figment::providers::Format as _;

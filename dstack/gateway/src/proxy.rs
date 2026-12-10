@@ -533,11 +533,8 @@ pub fn disable_ktls_if_unsupported(config: &mut ProxyConfig) {
 /// fail with `ENOTCONN` whether or not the ULP exists.
 #[cfg(target_os = "linux")]
 fn probe_ktls() -> Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt::TcpUlp};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
-    use std::os::fd::AsRawFd;
-
-    /// `include/uapi/linux/tcp.h`; not exposed by the `libc` crate.
-    const TCP_ULP: libc::c_int = 31;
 
     let listener =
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("failed to bind the probe listener")?;
@@ -549,22 +546,8 @@ fn probe_ktls() -> Result<()> {
         .accept()
         .context("failed to accept the probe socket")?;
 
-    let name = c"tls";
-    // SAFETY: `name` outlives the call and `len` matches it, NUL included.
-    let rc = unsafe {
-        libc::setsockopt(
-            client.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            TCP_ULP,
-            name.as_ptr().cast(),
-            name.to_bytes_with_nul().len() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("kernel rejected the TLS ULP (is CONFIG_TLS enabled?)");
-    }
-    Ok(())
+    setsockopt(&client, TcpUlp::default(), b"tls")
+        .context("kernel rejected the TLS ULP (is CONFIG_TLS enabled?)")
 }
 
 #[cfg(not(target_os = "linux"))]

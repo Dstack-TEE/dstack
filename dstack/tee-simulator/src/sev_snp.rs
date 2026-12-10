@@ -47,8 +47,8 @@ impl SevSnpFs {
             generator,
             report: evidence.report,
             certs: encode_cert_table(&evidence.cert_chain)?,
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
             host_data,
         })
     }

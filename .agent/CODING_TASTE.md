@@ -290,7 +290,7 @@ not just the symptom:
   Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize`. `pub(crate)` for
   intra-crate visibility (258 uses; `pub(super)` nearly never). Pragmatic `.clone()` of
   `Arc`s/`String`s is normal — don't contort code to avoid a clone off the hot path.
-- **`unsafe` is FFI-only** (~15 sites: ioctl/flock/daemon/fd-borrowing). Business logic
+- **`unsafe` is FFI-only** (ioctl, `pre_exec`, raw `getsockopt`, C FFI). Business logic
   never needs it; if you think it does, redesign (see #360: "avoid unnecessary unsafe").
 - **Docs discipline scales with audience**: `ra-tls` enforces `#![deny(missing_docs)]`;
   published crates get READMEs and doctests; internal crates get module-level `//!` docs

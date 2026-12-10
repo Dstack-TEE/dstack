@@ -21,6 +21,7 @@ use aws_nitro_enclaves_nsm_api::api::{Digest, ErrorCode, Request, Response};
 use dstack_types::TeeSimulatorConfig;
 use libc::{iovec, size_t};
 use mock_attestation::{nsm::NsmGenerator, parse_seed};
+use nix::sys::stat::{makedev, mknod, Mode, SFlag};
 use sha2::{Digest as _, Sha384};
 
 static GENERATOR: OnceLock<Arc<NsmGenerator>> = OnceLock::new();
@@ -269,19 +270,17 @@ fn ensure_nsm_device() -> Result<()> {
                 .context("invalid NSM device number")?;
             let major = major.parse::<u32>().context("invalid NSM major number")?;
             let minor = minor.parse::<u32>().context("invalid NSM minor number")?;
-            let path = CString::new("/dev/nsm")?;
-            let result = unsafe {
-                libc::mknod(
-                    path.as_ptr(),
-                    libc::S_IFCHR | 0o660,
-                    libc::makedev(major, minor),
-                )
-            };
-            if result == 0 || device_path.exists() {
+            let result = mknod(
+                device_path,
+                SFlag::S_IFCHR,
+                Mode::from_bits_truncate(0o660),
+                makedev(major.into(), minor.into()),
+            );
+            if result.is_ok() || device_path.exists() {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            return Err(std::io::Error::last_os_error()).context("failed to create /dev/nsm");
+            return result.context("failed to create /dev/nsm");
         }
         thread::sleep(Duration::from_millis(20));
     }

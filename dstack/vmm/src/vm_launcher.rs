@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use nix::{
     },
     unistd::{dup2, getpid, getppid, setpgid, Pid},
 };
+use rustix::io::fcntl_dupfd_cloexec;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{signal, SignalKind};
@@ -114,10 +115,8 @@ fn inherit_fds(fds: &[(i32, OwnedFd)]) -> Result<InheritedFds> {
     let sources = fds
         .iter()
         .map(|(_, fd)| {
-            let fd = fcntl(fd.as_raw_fd(), FcntlArg::F_DUPFD_CLOEXEC(max_target + 1))
-                .context("failed to reserve inherited file descriptor")?;
-            // SAFETY: F_DUPFD_CLOEXEC returned a new descriptor owned by this process.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            fcntl_dupfd_cloexec(fd, max_target + 1)
+                .context("failed to reserve inherited file descriptor")
         })
         .collect::<Result<Vec<_>>>()?;
     let mappings = fds

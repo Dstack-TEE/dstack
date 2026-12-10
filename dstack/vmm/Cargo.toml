@@ -27,6 +27,7 @@ fs-err.workspace = true
 futures.workspace = true
 getrandom = { workspace = true, features = ["std"] }
 nix = { workspace = true, features = ["fs", "process", "signal", "user"] }
+rustix = { workspace = true, features = ["process"] }
 dirs.workspace = true
 which.workspace = true
 clap = { workspace = true, features = ["derive", "string"] }

@@ -593,8 +593,11 @@ mod tests {
     async fn a_fifo_health_file_does_not_park_a_thread() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fifo = dir.path().join("health");
-        let path = std::ffi::CString::new(fifo.to_str().expect("utf8")).expect("cstring");
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("mkfifo");
 
         let verdict = tokio::time::timeout(
             Duration::from_secs(5),

@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    ffi::CString,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt as _},
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -269,22 +268,14 @@ fn simulate_dmi(
         let source = dmi_dir.join(name);
         let target = dmi_root.join(name);
         fs_err::write(&source, format!("{value}\n"))?;
-        let source = CString::new(source.as_os_str().as_bytes())?;
-        let target_c = CString::new(target.as_os_str().as_bytes())?;
-        let result = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target_c.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!("failed to simulate SeaBIOS DMI file {}", target.display())
-            });
-        }
+        nix::mount::mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .with_context(|| format!("failed to simulate SeaBIOS DMI file {}", target.display()))?;
     }
     Ok(())
 }
