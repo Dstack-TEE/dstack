@@ -252,7 +252,12 @@ contract GetAppSettings is BaseQueryScript {
         console.log("Contract Address:", address(app));
         console.log("Owner:", app.owner());
         console.log("Allow Any Device:", app.allowAnyDevice());
-        logTeeVariants(app.allowAnyTeeVariant(), app.allowedTeeVariants());
+        // Older app implementations lack these policies, so a missing getter must not end the query.
+        try app.allowAnyTeeVariant() returns (bool anyTee) {
+            logTeeVariants(anyTee, app.allowedTeeVariants());
+        } catch {
+            console.log("Allow Any TEE Variant: n/a (implementation predates it)");
+        }
 
         // Check implementation via storage
         bytes32 implSlot = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
