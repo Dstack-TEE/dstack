@@ -61,11 +61,13 @@ Authorization checks only the selected row, with O(1) add, removal and lookup:
 
 - `DstackKms`: OS images, KMS aggregated measurements and KMS device IDs are
   indexed by **root epoch**. OS image limits also apply to app key requests.
-- `DstackApp`: compose hashes and device IDs are indexed by **app epoch**. Each
-  required material must be allowed in the selected row. `allowAnyDevice` is a
-  single switch over every app epoch: which hosts may run the app is not a
-  property of a key generation, and a per-epoch switch could leave an older
-  epoch open to any host after the current one is restricted.
+- `DstackApp`: compose hashes, device IDs and OS images are indexed by **app
+  epoch**. Each required material must be allowed in the selected row.
+  `allowAnyDevice` is a single switch over every app epoch: which hosts may run
+  the app is not a property of a key generation, and a per-epoch switch could
+  leave an older epoch open to any host after the current one is restricted.
+  `allowAnyOsImage` is likewise one switch, on by default; once off, the
+  selected row must also allow the OS image, on top of the `DstackKms` row.
 
 There is no implicit access in either direction. Rotating keys starts an empty
 row; approving a new row neither copies old approvals nor grants historical keys.

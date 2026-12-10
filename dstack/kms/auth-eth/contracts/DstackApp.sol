@@ -61,6 +61,12 @@ contract DstackApp is
     // Allowed launch tickets, by sha256("dstack-launch-ticket/v1:" || ticket), at every app epoch.
     EnumerableSet.Bytes32Set private _launchTickets;
 
+    // Zero-initialized as unrestricted, so proxies upgraded from before this
+    // policy keep admitting every OS image the KMS admits.
+    bool private _osImagesRestricted;
+    // Allowed OS images by app epoch, epoch 0 included; checked only while restricted.
+    mapping(uint256 => mapping(bytes32 => bool)) private _osImagesByEpoch;
+
     event EpochPolicyChanged(bytes32 indexed policy, bytes32 indexed value, uint256 indexed epoch, bool enabled);
 
     /// @notice Legacy material events. Epoch 0 only; for other epochs use the *AtEpoch getters and EpochPolicyChanged.
@@ -73,6 +79,7 @@ contract DstackApp is
     event AllowAnyDeviceSet(bool allowAny);
     event AllowAnyTeeVariantSet(bool allowAny);
     event AllowedTeeVariantsSet(string[] teeVariants);
+    event AllowAnyOsImageSet(bool allowAny);
     event RequireTcbUpToDateSet(bool requireUpToDate);
     event RequireLaunchTicketSet(bool required);
     event LaunchTicketAdded(bytes32 indexed ticketHash, string label);
@@ -188,6 +195,10 @@ contract DstackApp is
         return epoch == 0 ? allowedDeviceIds[deviceId] : _deviceIdsByEpoch[epoch][deviceId];
     }
 
+    function allowedOsImagesAtEpoch(uint256 epoch, bytes32 osImageHash) public view returns (bool) {
+        return _osImagesByEpoch[epoch][osImageHash];
+    }
+
     // A request may select any app epoch up to the current one and is decided
     // on that epoch's row, so revoking a value takes every row that allows it:
     // 0 through currentAppEpoch.
@@ -271,6 +282,43 @@ contract DstackApp is
         uint64 mask = TeeVariantPolicy.setAllowed(_teeVariants, teeVariants);
         emit AllowedTeeVariantsSet(teeVariants);
         _emitPolicy("allowed-tee-variants", bytes32(uint256(mask)), true);
+    }
+
+    /// @notice Whether this app may boot any OS image the KMS allows, rather than only those in
+    /// {allowedOsImagesAtEpoch}. Covers every app epoch; the KMS allowlist applies either way.
+    function allowAnyOsImage() public view returns (bool) {
+        return !_osImagesRestricted;
+    }
+
+    function setAllowAnyOsImage(bool allowed) external onlyOwner {
+        _osImagesRestricted = !allowed;
+        emit AllowAnyOsImageSet(allowed);
+        _emitPolicy("allow-any-os-image", bytes32(0), allowed);
+    }
+
+    function addOsImageHashAtEpoch(uint256 epoch, bytes32 osImageHash) external onlyOwner {
+        require(osImageHash != bytes32(0), "invalid OS image hash");
+        _setOsImageHash(epoch, osImageHash, true);
+    }
+
+    function addOsImageHashAtEpochs(uint256 fromEpoch, uint256 toEpoch, bytes32 osImageHash) external onlyOwner {
+        require(osImageHash != bytes32(0), "invalid OS image hash");
+        _setAtEpochs(_setOsImageHash, fromEpoch, toEpoch, osImageHash, true);
+    }
+
+    function removeOsImageHashAtEpoch(uint256 epoch, bytes32 osImageHash) external onlyOwner {
+        _setOsImageHash(epoch, osImageHash, false);
+    }
+
+    function removeOsImageHashAtEpochs(uint256 fromEpoch, uint256 toEpoch, bytes32 osImageHash) external onlyOwner {
+        _setAtEpochs(_setOsImageHash, fromEpoch, toEpoch, osImageHash, false);
+    }
+
+    function _setOsImageHash(uint256 epoch, bytes32 osImageHash, bool allowed) private {
+        _requireWritableEpoch(epoch);
+        _osImagesByEpoch[epoch][osImageHash] = allowed;
+        if (epoch == 0) _emitPolicy("os-image", osImageHash, allowed);
+        emit EpochPolicyChanged(keccak256("os-image"), osImageHash, epoch, allowed);
     }
 
     // Set whether TCB status must be UpToDate to boot this app
@@ -403,6 +451,11 @@ contract DstackApp is
             return (false, "Device not allowed");
         }
 
+        // Narrows the KMS OS image allowlist, which the KMS checks itself.
+        if (_osImagesRestricted && !allowedOsImagesAtEpoch(appEpoch, bootInfo.osImageHash)) {
+            return (false, "OS image not allowed by app");
+        }
+
         if (!teeVariantAllowed) {
             return (false, "TEE variant not allowed");
         }
@@ -434,5 +487,5 @@ contract DstackApp is
     }
 
     // Add storage gap for upgradeable contracts
-    uint256[42] private __gap;
+    uint256[40] private __gap;
 }

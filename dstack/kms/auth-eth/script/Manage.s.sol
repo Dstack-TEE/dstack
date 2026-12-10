@@ -85,6 +85,16 @@ abstract contract BaseScript is Script {
         );
         return ILegacyAppManagement(address(app));
     }
+
+    // App implementations before the OS image policy, including epoch-aware
+    // ones, lack its getter; probe it so the setter does not revert unexplained.
+    function requireAppOsImagePolicy() internal view {
+        require(address(app) != address(0), "APP_CONTRACT_ADDR not set");
+        try app.allowAnyOsImage() returns (bool) { }
+        catch {
+            revert("this app predates OS image policies: upgrade the app implementation first");
+        }
+    }
 }
 
 // KMS Management Scripts
@@ -326,6 +336,42 @@ contract SetTeeVariants is BaseScript {
         vm.stopBroadcast();
 
         console.log("Set TEE variants to:", vm.envString("TEE_VARIANTS"));
+    }
+}
+
+contract SetAllowAnyAppOsImage is BaseScript {
+    function run() external {
+        bool allow = vm.envBool("ALLOW_ANY_OS_IMAGE");
+        requireAppOsImagePolicy();
+        require(
+            !vm.envExists("APP_EPOCH") && !vm.envExists("FROM_APP_EPOCH") && !vm.envExists("TO_APP_EPOCH"),
+            "allowAnyOsImage covers every app epoch: unset APP_EPOCH, FROM_APP_EPOCH and TO_APP_EPOCH"
+        );
+        vm.broadcast(vm.envUint("PRIVATE_KEY"));
+        app.setAllowAnyOsImage(allow);
+        console.log("Set allowAnyOsImage to:", allow);
+    }
+}
+
+contract AddAppOsImage is BaseScript {
+    function run() external {
+        bytes32 imageHash = vm.envBytes32("OS_IMAGE_HASH");
+        requireAppOsImagePolicy();
+        (uint256 from, uint256 to) = appEpochs();
+        vm.broadcast(vm.envUint("PRIVATE_KEY"));
+        app.addOsImageHashAtEpochs(from, to, imageHash);
+        console.log("Added app OS image hash:", vm.toString(imageHash));
+    }
+}
+
+contract RemoveAppOsImage is BaseScript {
+    function run() external {
+        bytes32 imageHash = vm.envBytes32("OS_IMAGE_HASH");
+        requireAppOsImagePolicy();
+        (uint256 from, uint256 to) = appEpochs();
+        vm.broadcast(vm.envUint("PRIVATE_KEY"));
+        app.removeOsImageHashAtEpochs(from, to, imageHash);
+        console.log("Removed app OS image hash:", vm.toString(imageHash));
     }
 }
 

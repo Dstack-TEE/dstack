@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   much ingress traffic still uses a classical-only key exchange.
 - Guest OS releases publish a GitHub build provenance attestation for
   `os_image_hash`; see `docs/building-guest-os.md` to verify it.
+- **Apps can restrict the OS images they boot on.** `DstackApp` keeps a
+  per-app-epoch OS image list (`addOsImageHashAtEpoch(s)`,
+  `removeOsImageHashAtEpoch(s)`, `allowedOsImagesAtEpoch`) that applies once
+  the owner calls `setAllowAnyOsImage(false)`, so an app can refuse images the
+  `DstackKms` allowlist still admits, such as development or vulnerable
+  releases. `allowAnyOsImage` is on by default and after upgrading a proxy, so
+  existing apps keep their decisions; the KMS allowlist applies either way.
 
 ### Changed
 

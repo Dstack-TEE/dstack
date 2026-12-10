@@ -219,6 +219,21 @@ KMS_CONTRACT_ADDR=0x... APP_CONTRACT_ADDR=0x... TEE_VARIANTS=dstack-tdx,dstack-g
 forge script script/Manage.s.sol:SetTeeVariants --broadcast --rpc-url $RPC_URL
 ```
 
+#### Restrict OS Images
+An app admits any OS image `DstackKms` allows until `ALLOW_ANY_OS_IMAGE=false`;
+then the selected app epoch row must allow the image too. Add the images first:
+a restricted empty row refuses every image, so also add them to the next app
+epoch row before `AdvanceAppEpoch`. The switch covers every app epoch, and
+needs an app implementation that has it: upgrade older apps first.
+```bash
+KMS_CONTRACT_ADDR=0x... APP_CONTRACT_ADDR=0x... APP_EPOCH=0 OS_IMAGE_HASH=0x1234... \
+forge script script/Manage.s.sol:AddAppOsImage --broadcast --rpc-url $RPC_URL
+KMS_CONTRACT_ADDR=0x... APP_CONTRACT_ADDR=0x... ALLOW_ANY_OS_IMAGE=false \
+forge script script/Manage.s.sol:SetAllowAnyAppOsImage --broadcast --rpc-url $RPC_URL
+KMS_CONTRACT_ADDR=0x... APP_CONTRACT_ADDR=0x... FROM_APP_EPOCH=0 TO_APP_EPOCH=0 OS_IMAGE_HASH=0x1234... \
+forge script script/Manage.s.sol:RemoveAppOsImage --broadcast --rpc-url $RPC_URL
+```
+
 #### Require Launch Tickets
 The app must then present an allowed launch ticket, at every app epoch. For a new
 app, deploy it without `INITIAL_COMPOSE_HASH`, require the ticket and add it, then
