@@ -917,18 +917,23 @@ mod tests {
         };
 
         let before = stats::key_exchanges();
+        let counted = || {
+            let now = stats::key_exchanges();
+            (now.0 - before.0, now.1 - before.1)
+        };
         assert_eq!(
             proxied_handshake(&state, app(), &backend, client(false)).await,
             Some(NamedGroup::X25519MLKEM768)
         );
+        assert_eq!(counted(), (1, 0));
         assert_eq!(
             proxied_handshake(&state, app(), &backend, client(true)).await,
             Some(NamedGroup::X25519)
         );
+        assert_eq!(counted(), (1, 1));
         assert!(proxied_handshake(&state, health, &backend, client(false))
             .await
             .is_some());
-        let after = stats::key_exchanges();
-        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+        assert_eq!(counted(), (1, 1));
     }
 }
