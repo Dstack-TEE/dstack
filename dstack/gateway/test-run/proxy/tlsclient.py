@@ -19,8 +19,23 @@ declining to finish the handshake is exactly a half-close -- the peer sees an
 orderly end of our stream and can keep writing to us.
 """
 
+import os
 import socket
 import ssl
+
+
+def pin_tls_version(ctx: ssl.SSLContext) -> None:
+    """Pin the version under test, `PROBE_TLS_VERSION` (default 1.3).
+
+    The gateway offers 1.2 and 1.3, and the kTLS handover differs between them
+    (a 1.3 client can finish the handshake and half-close before it), so each
+    run pins one instead of taking whatever is negotiated.
+    """
+    version = {"1.2": ssl.TLSVersion.TLSv1_2, "1.3": ssl.TLSVersion.TLSv1_3}[
+        os.environ.get("PROBE_TLS_VERSION", "1.3")
+    ]
+    ctx.minimum_version = version
+    ctx.maximum_version = version
 
 
 class HalfCloseTlsClient:
@@ -35,7 +50,7 @@ class HalfCloseTlsClient:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        pin_tls_version(ctx)
         self._tls = ctx.wrap_bio(self._incoming, self._outgoing, server_hostname=sni)
         self._eof = False
         self._run(self._tls.do_handshake)
