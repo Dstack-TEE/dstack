@@ -82,6 +82,7 @@ pub(crate) fn guest_agent_client(
 pub(crate) mod health_check;
 mod idle;
 mod io_bridge;
+mod kernel_tls;
 pub(crate) mod port_policy;
 mod reuseport;
 mod sni;
@@ -511,7 +512,9 @@ fn probe_reuse_port(config: &ProxyConfig) -> Result<()> {
 /// (that is also what decides whether rustls extracts session secrets at all).
 ///
 /// This only establishes that the ULP exists. A cipher suite the kernel does
-/// not implement still fails per connection, at offload time.
+/// not implement still fails per connection, at offload time. A kernel that
+/// cannot replace a TLS 1.3 key (before Linux 6.14) cannot follow a client's
+/// key update, so TLS 1.3 connections are then kept in userspace.
 pub fn disable_ktls_if_unsupported(config: &mut ProxyConfig) {
     if config.ktls.is_none() {
         return;
@@ -523,6 +526,14 @@ pub fn disable_ktls_if_unsupported(config: &mut ProxyConfig) {
         );
         config.ktls = None;
         stats::mark_ktls_unsupported();
+        return;
+    }
+    match kernel_tls::probe_tls13_rekey() {
+        Ok(()) => kernel_tls::set_tls13_offload_supported(true),
+        Err(err) => warn!(
+            "kTLS cannot follow TLS 1.3 key updates ({err:#}); \
+             TLS 1.3 connections stay in userspace, TLS 1.2 is still offloaded"
+        ),
     }
 }
 

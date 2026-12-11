@@ -29,6 +29,7 @@ use tokio_rustls::server::TlsStream;
 use tracing::debug;
 
 use super::idle::IdleWatchdog;
+use super::kernel_tls::TrafficSecrets;
 use super::splice::{splice_bidirectional, CloseKind};
 use super::tls_terminate::{offload_to_kernel, Offload, SocketParts};
 use crate::config::{EngageAfter, SpliceConfig};
@@ -164,6 +165,7 @@ where
 /// the kTLS gate fires. `splice` supplies the relay settings used afterwards.
 pub(crate) async fn relay_with_adaptive_offload<IO>(
     mut tls: TlsStream<CorkStream<IO>>,
+    secrets: TrafficSecrets,
     mut upstream: TcpStream,
     ktls: &EngageAfter,
     splice: &SpliceConfig,
@@ -179,44 +181,27 @@ where
     }
     debug!("offloading connection to kTLS after {ktls:?}");
 
-    // config_ktls_server corks the stream, drains rustls to a record boundary
-    // and installs the current traffic secrets into the kernel.
-    let ktls_stream = match offload_to_kernel(tls).await? {
-        Offload::Kernel(stream) => stream,
+    // Drains rustls to a record boundary and installs the current traffic
+    // secrets into the kernel.
+    let offloaded = match offload_to_kernel(tls, secrets).await? {
+        Offload::Kernel(offloaded) => offloaded,
         Offload::Declined(mut tls) => {
             // A fresh relay, so the idle window restarts here.
             relay_until(&mut tls, &mut upstream, None, idle).await?;
             return Ok(());
         }
     };
-    let (drained, io) = ktls_stream.into_raw();
-    if let Some(drained) = drained {
-        if !drained.is_empty() {
-            upstream
-                .write_all(&drained)
-                .await
-                .context("failed to flush drained data to app")?;
-        }
-    }
-    // Same rule as the immediate offload path: the sniff remainder is raw
-    // ciphertext, so it can neither be forwarded to the app nor pushed back
-    // into a socket the kernel now owns. A completed handshake always consumes
-    // it, so this is unreachable -- refuse rather than corrupt a stream if it
-    // ever is not.
-    let (buffered, tcp) = io.into_socket_parts();
-    if !buffered.is_empty() {
-        bail!(
-            "{} bytes of unconsumed ciphertext at kTLS handover",
-            buffered.len()
-        );
-    }
+    upstream
+        .write_all(&offloaded.drained)
+        .await
+        .context("failed to flush drained data to app")?;
     // The client side is now a kTLS socket, so its close needs a close_notify.
     splice_bidirectional(
-        tcp,
+        offloaded.tcp,
         upstream,
         splice.release_idle_pipes,
         idle,
-        CloseKind::KernelTls,
+        CloseKind::KernelTls(offloaded.session),
     )
     .await
     .context("splice after kTLS offload failed")
@@ -326,7 +311,9 @@ mod tests {
     type ClientTls = tokio_rustls::client::TlsStream<TcpStream>;
 
     /// A completed handshake, with the gateway side wrapped as the proxy wraps it.
-    /// Secret extraction stays off, so an unexpected offload fails loudly.
+    /// Secret extraction stays off, so an unexpected offload fails loudly. TLS
+    /// 1.2, so whether the kernel can follow TLS 1.3 key updates does not
+    /// decide the outcome before the ULP is even tried.
     async fn tls_pair() -> (ClientTls, TlsStream<CorkStream<TcpStream>>) {
         use ra_tls::rcgen::{CertificateParams, KeyPair};
         use std::sync::Arc;
@@ -339,7 +326,7 @@ mod tests {
             .unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS12])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
@@ -405,7 +392,15 @@ mod tests {
             after_duration: None,
         };
         let relay = tokio::spawn(async move {
-            relay_with_adaptive_offload(tls, upstream, &gate, &SpliceConfig::default(), None).await
+            relay_with_adaptive_offload(
+                tls,
+                TrafficSecrets::default(),
+                upstream,
+                &gate,
+                &SpliceConfig::default(),
+                None,
+            )
+            .await
         });
 
         let mut req = Vec::new();
@@ -426,7 +421,9 @@ mod tests {
         client.shutdown().await.unwrap();
         until_close_wait(&tls).await;
         assert!(matches!(
-            offload_to_kernel(tls).await.unwrap(),
+            offload_to_kernel(tls, TrafficSecrets::default())
+                .await
+                .unwrap(),
             Offload::Declined(_)
         ));
     }
@@ -438,8 +435,11 @@ mod tests {
     async fn any_other_refusal_keeps_the_connection_in_userspace() {
         use std::os::fd::AsRawFd as _;
         let (mut client, tls) = tls_pair().await;
-        let _ = ktls::setup_ulp(tls.get_ref().0.io.as_raw_fd());
-        let Offload::Declined(mut tls) = offload_to_kernel(tls).await.unwrap() else {
+        let _ = crate::proxy::kernel_tls::attach_ulp(tls.get_ref().0.io.as_raw_fd());
+        let Offload::Declined(mut tls) = offload_to_kernel(tls, TrafficSecrets::default())
+            .await
+            .unwrap()
+        else {
             panic!("the kernel accepted an already-attached ULP");
         };
 

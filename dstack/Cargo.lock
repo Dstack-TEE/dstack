@@ -2095,6 +2095,7 @@ dependencies = [
  "wavekv 1.0.0",
  "wavekv 2.2.0",
  "x509-parser 0.16.0",
+ "zeroize",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@
 // beat command-line ones, which a `[lints]` table in Cargo.toml does not.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use ffi::{setup_tls_info, KtlsCompatibilityError};
+use ffi::{setup_tls_info, setup_ulp, KtlsCompatibilityError};
 use futures_util::future::try_join_all;
 use ktls_sys::bindings as sys;
 use rustls::{Connection, SupportedCipherSuite, SupportedProtocolVersion};
@@ -34,14 +34,6 @@ use tokio::{
 
 mod ffi;
 pub use crate::ffi::CryptoInfo;
-// dstack patch: the offload path splices the bare descriptor rather than going
-// through `KtlsStream`, so it has to send the TLS close itself; upstream only
-// calls this from `KtlsStream::poll_shutdown` and keeps it private.
-pub use crate::ffi::send_close_notify;
-// dstack patch: the kernel attaches the ULP only to an established socket, so
-// callers attach it while they can still fall back to userspace rustls.
-// `setup_inner` accepts a ULP that is already attached.
-pub use crate::ffi::setup_ulp;
 
 mod async_read_ready;
 pub use async_read_ready::AsyncReadReady;
@@ -349,10 +341,7 @@ fn setup_inner(fd: RawFd, conn: Connection) -> Result<(), Error> {
         Err(err) => return Err(Error::ExportSecrets(err)),
     };
 
-    match ffi::setup_ulp(fd) {
-        Err(err) if err.raw_os_error() != Some(libc::EEXIST) => return Err(Error::UlpError(err)),
-        _ => {}
-    }
+    ffi::setup_ulp(fd).map_err(Error::UlpError)?;
 
     let tx = CryptoInfo::from_rustls(cipher_suite, secrets.tx)?;
     setup_tls_info(fd, ffi::Direction::Tx, tx)?;

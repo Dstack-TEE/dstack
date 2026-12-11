@@ -131,7 +131,9 @@ inbound_pp_enabled = false
 # release_idle_pipes = true
 #
 # kTLS hands session keys to the kernel; see config.rs for the security note.
-# Gated offload also requires [core.proxy.tcp_splice].
+# Gated offload also requires [core.proxy.tcp_splice]. TLS 1.3 connections are
+# offloaded only on Linux 6.14+, which can follow a client's key update; older
+# kernels serve them in userspace and offload TLS 1.2 only.
 #
 # [core.proxy.ktls]
 # after_bytes = 65536

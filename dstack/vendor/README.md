@@ -37,15 +37,6 @@ dropped (upstream's test suite is not run here and would otherwise pull `rcgen`,
 is set. `LICENSE-MIT` and `LICENSE-APACHE` are copied from the upstream
 repository, which the crates.io package does not ship.
 
-**Local patches:** two `dstack patch`-marked changes that are not upstream.
-`send_close_notify` is exported because the gateway splices the bare
-descriptor after offload and sends the TLS close itself. `setup_ulp` is
-exported, and `setup_inner` accepts an already-attached ULP, because the kernel
-attaches the TLS ULP only to an established socket: the gateway attaches it
-while the rustls stream is still intact, so a peer that half-closed early is
-served in userspace instead of being dropped.
-
-**Remove this when:** upstream merges #70 and publishes a release containing it,
-and the local patches are upstreamed or replaced. At that point delete
-`vendor/ktls`, drop the workspace member, and point `ktls` in the root
-`Cargo.toml` back at the crates.io version.
+**Remove this when:** upstream merges #70 and publishes a release containing it.
+At that point delete `vendor/ktls`, drop the workspace member, and point
+`ktls` in the root `Cargo.toml` back at the crates.io version.

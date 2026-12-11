@@ -369,8 +369,15 @@ test_ktls_engages() {
   check "immediate / 1 MiB transfer intact" \
     probe fetch --port "$PROXY_PORT" --sni "$SNI_TERMINATE" --size 1048576
   after=$(tls_stat TlsTxSw); err_after=$(tls_stat TlsDecryptError)
-  check "immediate / offloaded to the kernel" \
-    test "$after" -gt "$before"
+  # Following a TLS 1.3 key update takes Linux 6.14+; before that the gateway
+  # keeps TLS 1.3 in userspace on purpose.
+  if log_contains "kTLS cannot follow TLS 1.3 key updates"; then
+    check "immediate / TLS 1.3 stays in userspace on this kernel" \
+      test "$after" -eq "$before"
+  else
+    check "immediate / offloaded to the kernel" \
+      test "$after" -gt "$before"
+  fi
   check "immediate / no TLS decrypt errors" \
     test "$err_after" -eq "$err_before"
   before=$(tls_stat TlsTxSw)
@@ -382,10 +389,11 @@ test_ktls_engages() {
 
   start_gateway "ktls-gate" splice=after:65536 ktls=after:65536 || { FAIL=$((FAIL+1)); return; }
   before=$(tls_stat TlsTxSw)
-  probe fetch --port "$PROXY_PORT" --sni "$SNI_TERMINATE" --size 1024 >/dev/null
+  # TLS 1.2, which offloads on every kernel, so only the gate decides.
+  probe12 fetch --port "$PROXY_PORT" --sni "$SNI_TERMINATE" --size 1024 >/dev/null
   after=$(tls_stat TlsTxSw)
   check "gated / a small request does not offload" test "$after" -eq "$before"
-  probe fetch --port "$PROXY_PORT" --sni "$SNI_TERMINATE" --size 1048576 >/dev/null
+  probe12 fetch --port "$PROXY_PORT" --sni "$SNI_TERMINATE" --size 1048576 >/dev/null
   after=$(tls_stat TlsTxSw)
   check "gated / a large transfer does offload" test "$after" -gt "$before"
 }

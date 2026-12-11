@@ -279,6 +279,8 @@ pub struct ProxyConfig {
     /// A kernel built without `CONFIG_TLS` cannot honour this, so startup
     /// probes for the TLS ULP and clears this section with a warning if it is
     /// missing, rather than letting every connection discover it at the gate.
+    /// A kernel that cannot replace a kTLS key (before Linux 6.14) cannot
+    /// follow a TLS 1.3 key update, so there only TLS 1.2 is offloaded.
     ///
     /// kTLS costs ~30% of connection setup rate but wins ~25% on bulk
     /// throughput, so paying the setup cost up front is wrong for short
