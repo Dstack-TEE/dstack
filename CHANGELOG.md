@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-10
+
 ### Upgrade notes
 
 - **Gateway kTLS offloads TLS 1.3 only on Linux 6.14+.** The gateway now
@@ -14,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the client's key updates, which takes a kernel that can replace kTLS keys.
   With `[core.proxy.ktls]` on an older kernel, TLS 1.3 connections are served
   by rustls and startup logs a warning; TLS 1.2 is still offloaded.
+- **`dstackup` deploys KMS 0.6.6 or later.** `dstackup install` renders the
+  0.6 listener layout in `kms.toml`, defaults to the digest-pinned
+  `dstack-kms:0.6.7` image and rejects older `--kms-image` tags. After the KMS
+  CVM bootstraps it verifies the KMS attestation and records
+  `kmsContractAddr` and root epoch 0 in `auth-allowlist.json`. An existing
+  pre-0.6.6 KMS VM is kept with its keys and needs its root epoch registered
+  by hand; see
+  [Upgrading the local KMS to root epochs](docs/onboarding.md#upgrading-the-local-kms-to-root-epochs). `--allow-unpinned-image` no longer has
+  an effect with a KMS.
 
 ### Added
 
@@ -35,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   releases. `allowAnyOsImage` is on by default and after upgrading a proxy, so
   existing apps keep their decisions; the KMS allowlist applies either way.
   `dstack-auth` takes the same narrowing as an optional `apps.<appId>.osImages`.
+- **GPUs report their PCIe Device Serial Number.** `GpuInfo` carries
+  `pci_dsn`, and the guest `/metrics` exports
+  `dstack_gpu_info{index, uuid, pci_bus_id, pci_dsn}`, so guest GPU telemetry
+  can be joined with host-side telemetry of the same card.
 
 ### Changed
 
@@ -43,9 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.6.7 releases keep their `mkosi-os-v` tags. `dstackup` tries `os-v`, then
   `mkosi-os-v` and `guest-os-v`; `dstack-cloud`, `tools/dev-stack.sh` and the
   docs pick `mkosi-os-v` up to 0.6.7 and `os-v` after, instead of the
-  `guest-os-v` tag they asked for, which was never published. Phala Cloud
-  links releases as `mkosi-os-v<version>` and must handle `os-v` tags before
-  0.6.8 is published; this change must land before the 0.6.8 branch cut.
+  `guest-os-v` tag they asked for, which was never published.
 - **KMS and gateway RPC endpoints prefer post-quantum TLS key exchange.** They
   use the `aws-lc-rs` rustls provider, so `X25519MLKEM768` is negotiated with
   peers that support it and classical groups remain for older ones. The
@@ -60,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what they set. With `[core.proxy.ktls]`, an offloaded TLS 1.3 connection
   follows client key updates, answers one that requests an update, and
   refreshes its send key before AES-GCM's record limit, as rustls does.
+- Packing a dm-verity volume shares extents with `FICLONERANGE` on
+  copy-on-write filesystems such as XFS and Btrfs, instead of copying the
+  filesystem image twice.
 
 ### Fixed
 
@@ -70,6 +86,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the connection. A TLS 1.2 connection handed to the kernel is also closed
   before AES-GCM's record limit, as rustls closes it, instead of encrypting
   past it.
+- **SEV-SNP hosts with firmware 1.58 or later.** Their version 5 attestation
+  reports failed to parse, so guests did not boot and the KMS could not verify
+  them. Report versions 3 to 5 are accepted now.
+- **SEV-SNP guests can map large GPU BARs**, such as the 256 GiB BAR1 of an
+  NVIDIA B200. The VMM gives them the host's physical address width, and the
+  SEV-SNP OVMF is built with 1 GiB page tables, which changes `ovmf-sev.fd`
+  and the SEV-SNP launch measurement. TDX firmware is unchanged.
+- **Guest `Info` reports the real `device_id`** on TDX, GCP TDX, Nitro Enclave
+  and AWS NitroTPM, the one dstack-verifier and the KMS derive, instead of
+  `sha256("")`.
+- On single-node hosts the VMM asks the host `kms_url` for the current SEV-SNP
+  app epoch before the guest-only `cvm.kms_urls`, and `dstackup` sets it.
+  `vmm-cli deploy` accepts `--env-file` with only `--kms-encrypt-url`.
+- `dstackup` fixes: `WorkingDirectory=` in its units is accepted by systemd
+  259, the VMM unit loads `vhost_vsock`, `image pull` ignores
+  `*-kernel-devel.tar.gz`, and `dstack deploy` picks host ports inside the
+  VMM port-mapping range.
+
 
 ## [0.6.7] - 2026-12-01
 
