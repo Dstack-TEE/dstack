@@ -26,16 +26,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::TcpStream;
 
 use super::idle::IdleWatchdog;
+use super::kernel_tls::{Control, Session};
 use crate::config::{EngageAfter, SpliceConfig};
 
-/// How a relay endpoint's write side has to be closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What kind of socket a relay endpoint is.
+#[derive(Clone)]
 pub(crate) enum CloseKind {
     /// Plain socket: a FIN says everything there is to say.
     Tcp,
-    /// Kernel TLS: the peer also needs a `close_notify` alert, or it cannot
-    /// tell an orderly close from a truncated stream.
-    KernelTls,
+    /// Kernel TLS: non-data records need handling on read, key updates and
+    /// record limits on write, and the peer needs a `close_notify` alert, or
+    /// it cannot tell an orderly close from a truncated stream.
+    KernelTls(Arc<Session>),
 }
 
 /// Bytes moved per `splice` syscall. Also the target pipe capacity so a full
@@ -168,6 +170,10 @@ async fn splice_one(
     dst_close: CloseKind,
 ) -> Result<()> {
     let mut pipe = PooledPipe::get()?;
+    let kernel_tls = match &src_kind {
+        CloseKind::KernelTls(session) => Some(session),
+        CloseKind::Tcp => None,
+    };
 
     loop {
         // Move a chunk from the source socket into the pipe.
@@ -203,17 +209,22 @@ async fn splice_one(
                     }
                 }
                 // A kTLS socket refuses to splice a record that is not
-                // application data, and reports it as EINVAL. For a byte relay
-                // that is the end of the data stream, not a failure: it is how
-                // the client's close_notify arrives once the socket belongs to
-                // the kernel. Treating it as fatal took down the *other*
-                // direction too, so a client closing its request discarded the
-                // response the app had already written.
-                Err(ref e)
-                    if matches!(src_kind, CloseKind::KernelTls)
-                        && e.raw_os_error() == Some(libc::EINVAL) =>
-                {
-                    break 0;
+                // application data, and reports it as EINVAL. A close_notify
+                // ends this direction; treating it as fatal took down the
+                // *other* direction too, so a client closing its request
+                // discarded the response the app had already written. A key
+                // update is followed and the relay goes on; anything else
+                // fails the connection instead of reading as an orderly end.
+                Err(ref e) if kernel_tls.is_some() && e.raw_os_error() == Some(libc::EINVAL) => {
+                    if let Some(session) = kernel_tls {
+                        match session
+                            .read_control(src.as_raw_fd())
+                            .context("failed to handle a kTLS control record")?
+                        {
+                            Control::Closed => break 0,
+                            Control::Continue => {}
+                        }
+                    }
                 }
                 Err(e) => return Err(e).context("splice src->pipe failed"),
             }
@@ -231,6 +242,16 @@ async fn splice_one(
         // Drain the pipe fully into the destination socket.
         let mut left = n;
         while left > 0 {
+            if let CloseKind::KernelTls(session) = &dst_close {
+                match session.before_write(dst.as_raw_fd(), left) {
+                    Ok(()) => {}
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        dst.writable().await.context("writable error")?;
+                        continue;
+                    }
+                    Err(e) => return Err(e).context("kTLS key update failed"),
+                }
+            }
             match dst.try_io(Interest::WRITABLE, || {
                 splice(
                     pipe.rd(),
@@ -260,13 +281,22 @@ async fn splice_one(
 
     // Propagate EOF: half-close the write side so the peer sees the close.
     //
-    // A kTLS socket needs the TLS-level close first. `KtlsStream::poll_shutdown`
-    // would have sent it, but the offload path hands the bare descriptor to
-    // splice and never goes through that type again, so a plain shutdown here
-    // reaches the client as a FIN with no close_notify -- indistinguishable from
-    // a truncation attack to a client that checks.
-    if matches!(dst_close, CloseKind::KernelTls) {
-        let _ = ktls::send_close_notify(dst.as_raw_fd());
+    // A kTLS socket needs the TLS-level close first: a plain shutdown reaches
+    // the client as a FIN with no close_notify -- indistinguishable from a
+    // truncation attack to a client that checks.
+    // The drain above can leave the send buffer full, so wait for room rather
+    // than drop the alert.
+    if let CloseKind::KernelTls(session) = &dst_close {
+        loop {
+            match session.close_notify(dst.as_raw_fd()) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if dst.writable().await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
     }
     let _ = shutdown(dst.as_raw_fd(), Shutdown::Write);
     Ok(())
@@ -299,7 +329,7 @@ pub(crate) async fn splice_bidirectional(
             b.clone(),
             release_idle_pipes,
             &progress,
-            a_close,
+            a_close.clone(),
             CloseKind::Tcp,
         );
         let b2a = splice_one(b, a, release_idle_pipes, &progress, CloseKind::Tcp, a_close);

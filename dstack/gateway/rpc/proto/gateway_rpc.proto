@@ -181,10 +181,15 @@ message ProxyAccelStatus {
   string splice_mode = 2;
   // Connections handed to the kernel's TLS ULP since start.
   uint64 ktls_offloaded = 3;
-  // Connections whose handover to the kernel failed.
+  // Connections whose handover to the kernel failed: the kernel refused the TLS
+  // ULP for an established socket (served in userspace) or installing the keys
+  // failed (dropped).
   uint64 ktls_offload_failed = 4;
   // Connections that entered a zero-copy splice relay, on either path.
   uint64 splice_engaged = 5;
+  // Connections served in userspace because the client left ESTABLISHED (e.g.
+  // half-closed) before the handover, so the kernel refused the TLS ULP.
+  uint64 ktls_offload_declined = 6;
 }
 
 // HostInfo is the information of a host.

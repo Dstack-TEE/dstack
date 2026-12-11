@@ -453,6 +453,43 @@ contract DstackKmsEpochSymbolicTest is Test {
     }
 
     // ---------------------------------------------------------------
+    // An app OS image policy never widens the KMS OS image allowlist:
+    // whatever image the app lists, a request is admitted only when
+    // the KMS and the unrestricted app admit it, and, once restricted,
+    // the selected app epoch row lists its image.
+    // ---------------------------------------------------------------
+
+    function check_AuthorizeApp_AppOsImagesOnlyNarrowKms(
+        bool restrict,
+        uint256 listEpoch,
+        bytes32 listed,
+        bool getCert,
+        bool rootSet,
+        uint256 root,
+        bool appSet,
+        uint256 appEpoch,
+        Identity calldata id
+    )
+        external
+    {
+        bytes32 operation = getCert ? AuthorizationOperation.APP_GET_CERT : AuthorizationOperation.APP_GET_KEY;
+        AuthorizationRequest memory request = _request(_info(id), operation, rootSet, root, appSet, appEpoch);
+        bool unrestricted = kms.authorizeApp(request).authorized;
+        vm.startPrank(OWNER);
+        (bool ok,) = address(app).call(abi.encodeCall(DstackApp.addOsImageHashAtEpoch, (listEpoch, listed)));
+        app.setAllowAnyOsImage(!restrict);
+        vm.stopPrank();
+        bool allowed = kms.authorizeApp(request).authorized;
+
+        if (allowed) assert(kms.allowedOsImagesAtEpoch(rootSet ? root : _current(), id.osImageHash));
+        if (!appSet) appEpoch = app.currentAppEpoch();
+        // setUp lists no app OS image, so only this write can list one.
+        bool appLists = ok && listEpoch == appEpoch && listed == id.osImageHash;
+        assert(app.allowedOsImagesAtEpoch(appEpoch, id.osImageHash) == appLists);
+        assert(allowed == (unrestricted && (!restrict || appLists)));
+    }
+
+    // ---------------------------------------------------------------
     // Epoch isolation: a KMS policy write never changes a KMS
     // authorization decision at a root epoch outside the rows it names.
     // ---------------------------------------------------------------

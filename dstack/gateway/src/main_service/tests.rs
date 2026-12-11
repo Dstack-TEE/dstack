@@ -12,7 +12,7 @@ use base64::Engine as _;
 use std::sync::atomic::Ordering;
 use tempfile::TempDir;
 
-struct TestState {
+pub(crate) struct TestState {
     proxy: Proxy,
     _temp_dir: TempDir,
 }
@@ -28,7 +28,7 @@ async fn create_test_state() -> TestState {
     create_test_state_with(|_| {}).await
 }
 
-async fn create_test_state_with(tweak: impl FnOnce(&mut Config)) -> TestState {
+pub(crate) async fn create_test_state_with(tweak: impl FnOnce(&mut Config)) -> TestState {
     let figment = load_config_figment(None);
     let mut config = figment.focus("core").extract::<Config>().unwrap();
     let temp_dir = TempDir::new().expect("failed to create temp dir");

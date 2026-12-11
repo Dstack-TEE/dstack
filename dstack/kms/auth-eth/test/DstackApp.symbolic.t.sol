@@ -139,6 +139,12 @@ contract DstackAppSymbolicTest is Test {
             data = abi.encodeWithSelector(DstackApp.addLaunchTicket.selector, word, "");
         } else if (which == 13) {
             data = abi.encodeWithSelector(DstackApp.removeLaunchTicket.selector, word);
+        } else if (which == 14) {
+            data = abi.encodeWithSelector(DstackApp.setAllowAnyOsImage.selector, flag);
+        } else if (which == 15) {
+            data = abi.encodeWithSelector(DstackApp.addOsImageHashAtEpoch.selector, uint256(0), word);
+        } else if (which == 16) {
+            data = abi.encodeWithSelector(DstackApp.removeOsImageHashAtEpoch.selector, uint256(0), word);
         } else {
             return; // outside the enumerated mutating surface
         }

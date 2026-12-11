@@ -225,6 +225,10 @@ struct AppRules {
     /// when set, the app must present one of these launch ticket hashes; an
     /// empty list denies everything. Absent: no ticket is needed.
     launch_tickets: Option<Vec<String>>,
+    /// when set, the OS image must also be listed here, narrowing the global
+    /// `osImages`; an empty list denies everything. Absent: any image `osImages`
+    /// allows.
+    os_images: Option<Vec<String>>,
 }
 
 /// normalize a hex string for comparison: trim, drop a `0x`/`0X` prefix,
@@ -340,6 +344,13 @@ fn app_policy(info: &BootInfo, al: &Allowlist) -> BootResponse {
     }
     if !device_ok(app.allow_any_device, &app.devices, &info.device_id) {
         return deny(al, "device not allowed");
+    }
+    if app
+        .os_images
+        .as_ref()
+        .is_some_and(|images| !contains(images, &info.os_image_hash))
+    {
+        return deny(al, "os image not allowed by app");
     }
     BootResponse {
         is_allowed: true,
@@ -1256,6 +1267,39 @@ mod tests {
         let serve = ask("kms_serve", 1);
         assert!(!serve.authorized);
         assert_eq!(serve.rejection_reason, "requested root epoch is not active");
+    }
+
+    #[test]
+    fn app_os_images_narrow_the_global_allowlist() {
+        let mut al: Allowlist = serde_json::from_value(json!({
+            "osImages": ["0xIMG", "0xOLD"],
+            "apps": {"0xApp1": {"composeHashes": ["0xHASH"], "allowAnyDevice": true, "osImages": ["0ximg", "0xOTHER"]}}
+        }))
+        .unwrap();
+        assert!(check_app(&boot("0xApp1", "0xHASH", "img"), &al).is_allowed);
+        assert_eq!(
+            check_app(&boot("0xApp1", "0xHASH", "0xOLD"), &al).reason,
+            "os image not allowed by app"
+        );
+        // The app list cannot admit an image the global list does not.
+        assert_eq!(
+            check_app(&boot("0xApp1", "0xHASH", "0xOTHER"), &al).reason,
+            "os image not allowed"
+        );
+        let app = al.apps.values_mut().next().unwrap();
+        app.os_images = Some(vec![]);
+        assert!(!check_app(&boot("0xApp1", "0xHASH", "0xIMG"), &al).is_allowed);
+        // As on chain, the device is checked before the app's OS images.
+        let app = al.apps.values_mut().next().unwrap();
+        app.allow_any_device = false;
+        assert_eq!(
+            check_app(&boot("0xApp1", "0xHASH", "0xIMG"), &al).reason,
+            "device not allowed"
+        );
+        let app = al.apps.values_mut().next().unwrap();
+        app.allow_any_device = true;
+        app.os_images = None;
+        assert!(check_app(&boot("0xApp1", "0xHASH", "0xOLD"), &al).is_allowed);
     }
 
     #[test]

@@ -198,7 +198,7 @@ fn build_server_config(tls: &TlsConfig) -> anyhow::Result<ServerConfig> {
 
     let provider = CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
 
     // Read through rocket's own readers so a path and inline PEM bytes are both
     // accepted, exactly as the stock listener accepts them.
@@ -227,7 +227,8 @@ fn build_server_config(tls: &TlsConfig) -> anyhow::Result<ServerConfig> {
     // would quietly change resumption behaviour for every existing deployment.
     config.ignore_client_order = tls.prefer_server_cipher_order();
     config.session_storage = ServerSessionMemoryCache::new(1024);
-    config.ticketer = rustls::crypto::ring::Ticketer::new().context("failed to build ticketer")?;
+    config.ticketer =
+        rustls::crypto::aws_lc_rs::Ticketer::new().context("failed to build ticketer")?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     debug!("built RA-TLS server config");
     Ok(config)
@@ -242,7 +243,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     fn verifier() -> RaTlsClientVerifier {
-        RaTlsClientVerifier::new(Arc::new(rustls::crypto::ring::default_provider()))
+        RaTlsClientVerifier::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
     }
 
     fn now() -> UnixTime {
@@ -368,6 +369,15 @@ mod tests {
 
         let config = build_server_config(&server_tls_config(false)).unwrap();
         assert!(!config.ignore_client_order);
+    }
+
+    #[test]
+    fn prefers_hybrid_post_quantum_key_exchange() {
+        let config = build_server_config(&server_tls_config(true)).unwrap();
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 
     #[test]

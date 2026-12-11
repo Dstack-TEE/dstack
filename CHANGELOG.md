@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Gateway kTLS offloads TLS 1.3 only on Linux 6.14+.** The gateway now
+  offers TLS 1.3 by default, and an offloaded TLS 1.3 connection has to follow
+  the client's key updates, which takes a kernel that can replace kTLS keys.
+  With `[core.proxy.ktls]` on an older kernel, TLS 1.3 connections are served
+  by rustls and startup logs a warning; TLS 1.2 is still offloaded.
+
+### Added
+
+- **Gateway counts declined kTLS offloads.** A client that half-closes or
+  resets before the handover is served in userspace and counted in the new
+  `ktls_offload_declined` field of the `Status` RPC and
+  `dstack_gateway_ktls_offload_declined_total`, not in `ktls_offload_failed`.
+- **Gateway counts post-quantum TLS handshakes.** `/metrics` exports
+  `dstack_gateway_tls_handshakes_total{kx="post_quantum"|"classical"}` for
+  TLS handshakes the gateway terminates for apps, so operators can see how
+  much ingress traffic still uses a classical-only key exchange.
+- Guest OS releases publish a GitHub build provenance attestation for
+  `os_image_hash`; see `docs/building-guest-os.md` to verify it.
+- **Apps can restrict the OS images they boot on.** `DstackApp` keeps a
+  per-app-epoch OS image list (`addOsImageHashAtEpoch(s)`,
+  `removeOsImageHashAtEpoch(s)`, `allowedOsImagesAtEpoch`) that applies once
+  the owner calls `setAllowAnyOsImage(false)`, so an app can refuse images the
+  `DstackKms` allowlist still admits, such as development or vulnerable
+  releases. `allowAnyOsImage` is on by default and after upgrading a proxy, so
+  existing apps keep their decisions; the KMS allowlist applies either way.
+  `dstack-auth` takes the same narrowing as an optional `apps.<appId>.osImages`.
+
 ### Changed
 
 - **Guest-OS releases are tagged `os-v<version>`**, like the `kms-v` and
@@ -17,6 +46,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `guest-os-v` tag they asked for, which was never published. Phala Cloud
   links releases as `mkosi-os-v<version>` and must handle `os-v` tags before
   0.6.8 is published; this change must land before the 0.6.8 branch cut.
+- **KMS and gateway RPC endpoints prefer post-quantum TLS key exchange.** They
+  use the `aws-lc-rs` rustls provider, so `X25519MLKEM768` is negotiated with
+  peers that support it and classical groups remain for older ones. The
+  gateway's own outbound RA-TLS calls switch too. The gateway's app-facing TLS
+  proxy is unchanged: the hybrid group needs TLS 1.3, which it gains with
+  #1712. KMS installs the provider process-wide, so its Rocket TLS listeners
+  now ignore `tls.ciphers` (no shipped config sets it).
+- **Gateway offers TLS 1.3 on the TLS proxy.** The built-in default and the
+  dstack-app entrypoint set `tls_versions = ["1.2", "1.3"]`, so clients that
+  support it negotiate TLS 1.3 and, with the default `aws-lc-rs` provider,
+  the hybrid `X25519MLKEM768` group. Configs that set `tls_versions` keep
+  what they set. With `[core.proxy.ktls]`, an offloaded TLS 1.3 connection
+  follows client key updates, answers one that requests an update, and
+  refreshes its send key before AES-GCM's record limit, as rustls does.
+
+### Fixed
+
+- **Gateway kTLS no longer reads a client alert as the end of the request.**
+  On a spliced kTLS connection, any non-data record from the client was taken
+  as an orderly end of its stream, so a fatal alert reached the app as a
+  complete request. Only `close_notify` ends the stream now; other alerts fail
+  the connection. A TLS 1.2 connection handed to the kernel is also closed
+  before AES-GCM's record limit, as rustls closes it, instead of encrypting
+  past it.
 
 ## [0.6.7] - 2026-12-01
 

@@ -309,7 +309,7 @@ jobs:
             "dist/dstack-$VERSION-kernel-devel.tar.gz" "ghcr.io/$owner/dstack-kernel-builder:$VERSION"
 
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/os-v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -317,24 +317,29 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the builder image
-        if: startsWith(github.ref, 'refs/tags/os-v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
         run: docker push "$IMAGE"
 
   release:
     name: Publish release
-    # The tag is the publish decision. Nothing else reaches this job.
-    if: startsWith(github.ref, 'refs/tags/os-v')
+    # The tag push is the publish decision. Nothing else reaches this job, not
+    # even a manual dispatch on a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
     needs: [build, kernel-builder]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Every branch, for the reachability check below.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download guest images
@@ -378,6 +383,22 @@ jobs:
           # The UKI package is the GCP/AWS delivery path; assert its payload.
           tar -tzf "$uki" | grep -Fx "dstack-$version/disk.raw"
           test "$(tar -xOf "$bare" "dstack-$version/digest.txt")" = "$OS_IMAGE_HASH"
+          # The attestation names the tagged commit, so only attest a commit
+          # that has been merged into next or a release branch.
+          if ! git branch -r --contains "$GITHUB_SHA" --format='%(refname:short)' |
+              grep -Ex 'origin/(next|release/.+)'; then
+            echo "::error::$GITHUB_SHA is not on next or any release/* branch"
+            exit 1
+          fi
+
+      # Attest only after the tag, version and revision are validated.
+      # os_image_hash is sha256(sha256sum.txt), so the attestation can be
+      # checked with `gh attestation verify sha256sum.txt`.
+      - name: Attest os_image_hash
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: dstack-os-${{ needs.build.outputs.version }}
+          subject-digest: sha256:${{ needs.build.outputs.os_image_hash }}
 
       - name: Create the release
         env:
@@ -409,6 +430,17 @@ jobs:
             echo "| \`dstack-$VERSION.tar.gz\` | \`$BARE_SHA256\` |"
             echo "| \`dstack-$VERSION-uki.tar.gz\` | \`$UKI_SHA256\` |"
             echo "| \`dstack-$VERSION-kernel-devel.tar.gz\` | \`$KERNEL_DEVEL_SHA256\` |"
+            echo
+            echo "\`os_image_hash\` is the SHA-256 of \`sha256sum.txt\` and carries a build"
+            echo "provenance attestation. To verify, extract \`dstack-$VERSION.tar.gz\` and, in"
+            echo "\`dstack-$VERSION/\`, run (after \`gh auth login\`):"
+            echo
+            echo '```bash'
+            echo "gh attestation verify sha256sum.txt -R ${GITHUB_REPOSITORY} \\"
+            echo "  --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/mkosi-build.yml \\"
+            echo "  --source-ref refs/tags/$TAG --source-digest $GITHUB_SHA"
+            echo 'sha256sum -c sha256sum.txt'
+            echo '```'
             echo
             echo "To build out-of-tree kernel modules, use"
             echo "\`ghcr.io/dstack-tee/dstack-kernel-builder:$VERSION\`; see"

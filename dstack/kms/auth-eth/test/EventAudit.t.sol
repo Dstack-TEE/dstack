@@ -80,12 +80,15 @@ contract EventAuditTest is Test {
     function test_AppPolicyEventsReconstructQueriedState() public {
         bytes32 composeHash = keccak256("audit-compose");
         bytes32 device = keccak256("audit-app-device");
+        bytes32 image = keccak256("audit-app-image");
 
         vm.recordLogs();
         vm.startPrank(owner);
         app.addComposeHashAtEpoch(0, composeHash);
         app.addDeviceAtEpoch(0, device);
         app.setAllowAnyDevice(true);
+        app.addOsImageHashAtEpoch(0, image);
+        app.setAllowAnyOsImage(false);
         app.setRequireTcbUpToDate(true);
         app.removeDeviceAtEpoch(0, device);
         app.disableUpgrades();
@@ -95,6 +98,8 @@ contract EventAuditTest is Test {
         _assertAudit(logs, owner, "compose-hash", composeHash, true);
         _assertAudit(logs, owner, "device", device, true);
         _assertAudit(logs, owner, "allow-any-device", bytes32(0), true);
+        _assertAudit(logs, owner, "os-image", image, true);
+        _assertAudit(logs, owner, "allow-any-os-image", bytes32(0), false);
         _assertAudit(logs, owner, "require-tcb-up-to-date", bytes32(0), true);
         _assertAudit(logs, owner, "device", device, false);
         _assertAudit(logs, owner, "upgrades-disabled", bytes32(0), true);
@@ -102,7 +107,35 @@ contract EventAuditTest is Test {
         assertTrue(app.allowedComposeHashes(composeHash));
         assertFalse(app.allowedDeviceIds(device));
         assertTrue(app.allowAnyDevice());
+        assertTrue(app.allowedOsImagesAtEpoch(0, image));
+        assertFalse(app.allowAnyOsImage());
         assertTrue(app.requireTcbUpToDate());
+    }
+
+    function test_AppOsImageEventsCoverEveryEpochRow() public {
+        bytes32 image = keccak256("audit-app-image");
+        vm.startPrank(owner);
+        vm.expectEmit(address(app));
+        emit DstackApp.AllowAnyOsImageSet(false);
+        app.setAllowAnyOsImage(false);
+
+        // A row past epoch 0 is announced by EpochPolicyChanged only.
+        vm.recordLogs();
+        vm.expectEmit(address(app));
+        emit DstackApp.EpochPolicyChanged(keccak256("os-image"), image, 1, true);
+        app.addOsImageHashAtEpoch(1, image);
+        app.advanceAppEpoch(0);
+        vm.expectEmit(address(app));
+        emit DstackApp.EpochPolicyChanged(keccak256("os-image"), image, 1, false);
+        app.removeOsImageHashAtEpochs(1, 1, image);
+        vm.stopPrank();
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; ++i) {
+            if (logs[i].topics[0] == AUDIT_TOPIC) {
+                assertTrue(logs[i].topics[2] != keccak256("os-image"));
+            }
+        }
+        assertFalse(app.allowedOsImagesAtEpoch(1, image));
     }
 
     function test_InvalidMutationEmitsNoAuditAndLeavesNoPartialState() public {

@@ -73,7 +73,15 @@ Plus inherited storage in ERC-7201 namespaces: `OwnableUpgradeable`,
 | 1 | `_upgradesDisabled` + `allowAnyDevice` (packed) | `bool` + `bool` | `disableUpgrades` (owner, monotonic); `setAllowAnyDevice` (owner, every app epoch); initializer |
 | 2 | `allowedDeviceIds` | `mapping(bytes32 => bool)` | `addDeviceAtEpoch(s)`, `removeDeviceAtEpoch(s)` at epoch 0 (owner); initializer |
 | 3 | `requireTcbUpToDate` | `bool` | `setRequireTcbUpToDate` (owner); 6-arg initializer only |
-| 4 | `__gap[49]` | `uint256[49]` | (none) |
+| 4 | `currentAppEpoch` | `uint256` | `advanceAppEpoch` (owner, by one) |
+| 5 | `_composeHashesByEpoch` | `mapping(uint256 => mapping(bytes32 => bool))` | compose hash setters at epochs ≥ 1 (owner) |
+| 6 | `_deviceIdsByEpoch` | `mapping(uint256 => mapping(bytes32 => bool))` | device setters at epochs ≥ 1 (owner) |
+| 7 | `_teeVariants` | `TeeVariantPolicy.Policy` | `setAllowAnyTeeVariant`, `setAllowedTeeVariants` (owner, every app epoch) |
+| 8 | `requireLaunchTicket` | `bool` | `setRequireLaunchTicket` (owner, every app epoch) |
+| 9–10 | `_launchTickets` | `EnumerableSet.Bytes32Set` | `addLaunchTicket`, `removeLaunchTicket` (owner) |
+| 11 | `_osImagesRestricted` | `bool` | `setAllowAnyOsImage` (owner, every app epoch); zero, so unrestricted, on fresh and upgraded proxies |
+| 12 | `_osImagesByEpoch` | `mapping(uint256 => mapping(bytes32 => bool))` | `addOsImageHashAtEpoch(s)`, `removeOsImageHashAtEpoch(s)` at any epoch, 0 included (owner) |
+| 13 | `__gap[40]` | `uint256[40]` | (none) |
 
 ## 3. Public surface — pre/post/frame
 
@@ -202,15 +210,37 @@ For each of `setGatewayAppId`,
 - (verified: `DstackAppSymbolicTest.check_Initialize5Arg_DefaultsTcbToFalse`,
   `check_Initialize6Arg_HonorsTcbFlag`)
 
-### 3.9 `DstackApp.isAppAllowed(AppInfo b) external view returns (bool, string)`
+### 3.9 `DstackApp.isAppAllowed(AppInfo b)` and `DstackApp.authorizeApp(AuthorizationRequest r)`
 
-Decision (in order, all evaluated under `b.appId == address(this)` by convention):
+`isAppAllowed` returns `(false, "App epoch requires epoch-aware authorization")`
+once `currentAppEpoch != 0`; otherwise it decides at app epoch 0, with no launch
+ticket, admitting the TEE variant only if `allowAnyTeeVariant()`.
+`authorizeApp` returns `"Invalid authorization operation"` for a non-app
+operation; otherwise it decides at the requested app epoch, or the current one,
+admitting the TEE variant by the app's platform policy.
 
-1. If `requireTcbUpToDate && keccak256(bytes(b.tcbStatus)) != keccak256(bytes("UpToDate"))` →
+Decision at app epoch `e` (in order, all evaluated under `b.appId == address(this)` by convention):
+
+1. If `requireLaunchTicket` and the launch ticket hash is not listed →
+   `(false, "Invalid launch ticket")`.
+2. If `e > currentAppEpoch` → `(false, "Requested app epoch is not active")`.
+3. If `requireTcbUpToDate && keccak256(bytes(b.tcbStatus)) != keccak256(bytes("UpToDate"))` →
    `(false, "TCB status is not up to date")`.
-2. If `!allowedComposeHashes[b.composeHash]` → `(false, "Compose hash not allowed")`.
-3. If `!allowAnyDevice && !allowedDeviceIds[b.deviceId]` → `(false, "Device not allowed")`.
-4. Otherwise `(true, "")`.
+4. If `!allowedComposeHashesAtEpoch(e, b.composeHash)` → `(false, "Compose hash not allowed")`.
+5. If `!allowAnyDevice && !allowedDeviceIdsAtEpoch(e, b.deviceId)` → `(false, "Device not allowed")`.
+6. If `!allowAnyOsImage() && !allowedOsImagesAtEpoch(e, b.osImageHash)` →
+   `(false, "OS image not allowed by app")`.
+7. If the TEE variant is not admitted → `(false, "TEE variant not allowed")`.
+8. Otherwise `(true, "")`.
+
+Step 6 only narrows the KMS OS image allowlist: `DstackKms` checks its own
+allowlist before it consults the app (§3.5), so an image the app lists but the
+KMS does not is still refused. While `allowAnyOsImage()` holds, which is the
+default for fresh proxies and for proxies upgraded from earlier releases, step 6
+never fires and the decision is that of the release before it.
+(verified: `DstackAppEpochSymbolicTest.check_OsImagePolicy_NarrowsDecision`,
+`check_UpgradeFromV067_KeepsDecisions`,
+`DstackKmsEpochSymbolicTest.check_AuthorizeApp_AppOsImagesOnlyNarrowKms`)
 
 The TCB compare uses `keccak256` for byte-exact string equality. Under the
 keccak collision-resistance assumption, the accept set is exactly `{"UpToDate"}`
@@ -239,7 +269,8 @@ byte sequence — no case variations, no trailing nulls, no whitespace.
 ### 3.11 Owner-only App mutations
 
 For each of the `*AtEpoch` and `*AtEpochs` forms of `addComposeHash`,
-`removeComposeHash`, `addDevice` and `removeDevice`, and for `setAllowAnyDevice`,
+`removeComposeHash`, `addDevice`, `removeDevice`, `addOsImageHash` and
+`removeOsImageHash`, and for `setAllowAnyDevice`, `setAllowAnyOsImage`,
 `setRequireTcbUpToDate` and `disableUpgrades`:
 
 - **pre**: `msg.sender == owner()`.

@@ -548,6 +548,122 @@ contract DstackAppTest is Test {
         vm.stopPrank();
     }
 
+    function test_OsImagesAreUnrestrictedUntilRestrictedAndCoverEveryEpoch() public {
+        IAppAuth.AppInfo memory info = epochInfo();
+        info.osImageHash = bytes32(uint256(0x1a));
+        bytes32 otherImage = bytes32(uint256(0x1b));
+        vm.startPrank(owner);
+        app.addComposeHashAtEpochs(0, 1, info.composeHash);
+        app.addDeviceAtEpochs(0, 1, info.deviceId);
+        vm.stopPrank();
+        AuthorizationRequest memory request = appRequest(info, OptionalUint256(true, 0), keccak256("app_get_key"));
+        // By default any image the KMS admits passes.
+        assertTrue(app.allowAnyOsImage());
+        assertTrue(app.authorizeApp(request).authorized);
+
+        vm.startPrank(owner);
+        vm.expectRevert("invalid OS image hash");
+        app.addOsImageHashAtEpoch(0, bytes32(0));
+        app.addOsImageHashAtEpoch(0, otherImage);
+        // The list applies only once the policy is restricted.
+        assertTrue(app.authorizeApp(request).authorized);
+        app.setAllowAnyOsImage(false);
+        vm.stopPrank();
+        assertFalse(app.allowAnyOsImage());
+        assertEq(app.authorizeApp(request).rejectionReason, "OS image not allowed by app");
+        (bool allowed, string memory reason) = app.isAppAllowed(info);
+        assertFalse(allowed);
+        assertEq(reason, "OS image not allowed by app");
+
+        vm.prank(owner);
+        app.addOsImageHashAtEpoch(0, info.osImageHash);
+        assertTrue(app.allowedOsImagesAtEpoch(0, info.osImageHash));
+        assertTrue(app.authorizeApp(request).authorized);
+        (allowed,) = app.isAppAllowed(info);
+        assertTrue(allowed);
+
+        // Allowing any image lifts the restriction at every epoch.
+        vm.startPrank(owner);
+        app.advanceAppEpoch(0);
+        request.requestedAppEpoch = OptionalUint256(true, 1);
+        assertEq(app.authorizeApp(request).rejectionReason, "OS image not allowed by app");
+        app.setAllowAnyOsImage(true);
+        assertTrue(app.authorizeApp(request).authorized);
+        vm.stopPrank();
+
+        vm.startPrank(user);
+        bytes memory unauthorized = abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, user);
+        vm.expectRevert(unauthorized);
+        app.setAllowAnyOsImage(false);
+        vm.expectRevert(unauthorized);
+        app.addOsImageHashAtEpoch(0, otherImage);
+        vm.expectRevert(unauthorized);
+        app.addOsImageHashAtEpochs(0, 1, otherImage);
+        vm.expectRevert(unauthorized);
+        app.removeOsImageHashAtEpoch(0, otherImage);
+        vm.expectRevert(unauthorized);
+        app.removeOsImageHashAtEpochs(0, 1, otherImage);
+        vm.stopPrank();
+    }
+
+    function test_OsImageRejectionPrecedesTeeVariant() public {
+        IAppAuth.AppInfo memory info = epochInfo();
+        info.osImageHash = bytes32(uint256(0x1a));
+        string[] memory tdx = new string[](1);
+        tdx[0] = "dstack-tdx";
+        vm.startPrank(owner);
+        app.addComposeHashAtEpoch(0, info.composeHash);
+        app.addDeviceAtEpoch(0, info.deviceId);
+        app.setAllowedTeeVariants(tdx);
+        app.setAllowAnyTeeVariant(false);
+        app.setAllowAnyOsImage(false);
+        vm.stopPrank();
+        AuthorizationRequest memory request = appRequest(info, OptionalUint256(true, 0), keccak256("app_get_key"));
+        request.teeVariant = "dstack-amd-sev-snp";
+        assertEq(app.authorizeApp(request).rejectionReason, "OS image not allowed by app");
+        vm.prank(owner);
+        app.addOsImageHashAtEpoch(0, info.osImageHash);
+        assertEq(app.authorizeApp(request).rejectionReason, "TEE variant not allowed");
+    }
+
+    function test_OsImageRowsAreIndependentPerAppEpoch() public {
+        IAppAuth.AppInfo memory info = epochInfo();
+        info.osImageHash = bytes32(uint256(0x1a));
+        vm.startPrank(owner);
+        app.addComposeHashAtEpochs(0, 1, info.composeHash);
+        app.addDeviceAtEpochs(0, 1, info.deviceId);
+        app.setAllowAnyOsImage(false);
+        app.addOsImageHashAtEpoch(0, info.osImageHash);
+        app.advanceAppEpoch(0);
+        vm.stopPrank();
+
+        (bool allowed, string memory reason) = authorizeAt(info, 1, keccak256("app_get_key"));
+        assertFalse(allowed, "a new app epoch starts with an empty row");
+        assertEq(reason, "OS image not allowed by app");
+        (allowed,) = authorizeAt(info, 0, keccak256("app_get_key"));
+        assertTrue(allowed);
+
+        vm.startPrank(owner);
+        // The next epoch's row can be prepared before advancing.
+        app.addOsImageHashAtEpochs(1, 2, info.osImageHash);
+        vm.expectRevert("Unknown app epoch");
+        app.addOsImageHashAtEpoch(3, info.osImageHash);
+        app.removeOsImageHashAtEpoch(0, info.osImageHash);
+        vm.stopPrank();
+        assertFalse(app.allowedOsImagesAtEpoch(0, info.osImageHash));
+        assertTrue(app.allowedOsImagesAtEpoch(2, info.osImageHash));
+        (allowed,) = authorizeAt(info, 0, keccak256("app_get_key"));
+        assertFalse(allowed);
+        (allowed,) = authorizeAt(info, 1, keccak256("app_get_key"));
+        assertTrue(allowed, "revoking epoch zero must not revoke epoch one");
+
+        // Removing rows 0 through the current epoch revokes the image everywhere.
+        vm.prank(owner);
+        app.removeOsImageHashAtEpochs(0, 1, info.osImageHash);
+        (allowed,) = authorizeAt(info, 1, keccak256("app_get_key"));
+        assertFalse(allowed);
+    }
+
     function test_AuthorizeAppOwnsOperationScopeAndAppEpoch() public {
         IAppAuth.AppInfo memory info = epochInfo();
         vm.startPrank(owner);

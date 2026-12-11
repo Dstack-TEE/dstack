@@ -19,14 +19,20 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dstack_gateway_rpc::ProxyAccelStatus;
+use tokio_rustls::rustls::NamedGroup;
 
 use crate::config::{EngageAfter, ProxyConfig};
 
 /// Connections handed to the kernel's TLS ULP.
 static KTLS_OFFLOADED: AtomicU64 = AtomicU64::new(0);
-/// Connections where that handover failed. Non-zero here means connections are
-/// being dropped or truncated at the gate, not merely running unaccelerated.
+/// Connections where that handover failed: the kernel refused the ULP for an
+/// established socket (served in userspace) or installing the keys failed
+/// (dropped). Non-zero means the handover is broken, not merely that
+/// connections run unaccelerated.
 static KTLS_OFFLOAD_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Connections the peer took out of ESTABLISHED before the handover, so the
+/// kernel refused the ULP and they were served in userspace as intended.
+static KTLS_OFFLOAD_DECLINED: AtomicU64 = AtomicU64::new(0);
 /// Connections that entered a zero-copy splice relay. Counted on both paths --
 /// TLS passthrough, and terminate once kTLS has handed the socket over -- since
 /// from the relay's point of view they are the same thing.
@@ -35,6 +41,11 @@ static SPLICE_ENGAGED: AtomicU64 = AtomicU64::new(0);
 /// gateway is indistinguishable from one that was never configured for kTLS,
 /// because both end up with `ProxyConfig::ktls` unset.
 static KTLS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+/// TLS handshakes the gateway terminated for an app whose key exchange includes
+/// ML-KEM, and those whose key exchange is classical only and so open to
+/// harvest-now, decrypt-later.
+static TLS_KX_POST_QUANTUM: AtomicU64 = AtomicU64::new(0);
+static TLS_KX_CLASSICAL: AtomicU64 = AtomicU64::new(0);
 
 /// Record that the kernel cannot do kTLS, so the reported mode can say why it
 /// is off rather than just that it is.
@@ -56,9 +67,51 @@ pub(crate) fn record_ktls_offload<T, E>(result: Result<T, E>) -> Result<T, E> {
     result
 }
 
+/// Record a ULP refusal the client did not cause.
+pub(crate) fn record_ktls_offload_failed() {
+    KTLS_OFFLOAD_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a connection served in userspace because the kernel refused the ULP
+/// for a socket that was no longer established.
+pub(crate) fn record_ktls_offload_declined() {
+    KTLS_OFFLOAD_DECLINED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Record that one connection started splice relaying.
 pub(crate) fn record_splice_engaged() {
     SPLICE_ENGAGED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record the key exchange group one TLS handshake negotiated.
+pub(crate) fn record_key_exchange(group: Option<NamedGroup>) {
+    let counter = if is_post_quantum(group) {
+        &TLS_KX_POST_QUANTUM
+    } else {
+        &TLS_KX_CLASSICAL
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+fn is_post_quantum(group: Option<NamedGroup>) -> bool {
+    matches!(
+        group,
+        Some(
+            NamedGroup::X25519MLKEM768
+                | NamedGroup::secp256r1MLKEM768
+                | NamedGroup::MLKEM512
+                | NamedGroup::MLKEM768
+                | NamedGroup::MLKEM1024
+        )
+    )
+}
+
+/// `(post_quantum, classical)` handshake counts since start.
+pub(crate) fn key_exchanges() -> (u64, u64) {
+    (
+        TLS_KX_POST_QUANTUM.load(Ordering::Relaxed),
+        TLS_KX_CLASSICAL.load(Ordering::Relaxed),
+    )
 }
 
 /// Snapshot the effective acceleration state for the `Status` RPC.
@@ -71,6 +124,7 @@ pub fn accel_status(config: &ProxyConfig) -> ProxyAccelStatus {
         },
         ktls_offloaded: KTLS_OFFLOADED.load(Ordering::Relaxed),
         ktls_offload_failed: KTLS_OFFLOAD_FAILED.load(Ordering::Relaxed),
+        ktls_offload_declined: KTLS_OFFLOAD_DECLINED.load(Ordering::Relaxed),
         splice_engaged: SPLICE_ENGAGED.load(Ordering::Relaxed),
     }
 }
@@ -121,5 +175,24 @@ mod tests {
         // once it is on, the gate is the useful thing to report.
         let gate = EngageAfter::default();
         assert_eq!(describe_ktls(Some(&gate), true), "immediate");
+    }
+
+    #[test]
+    fn only_groups_with_ml_kem_count_as_post_quantum() {
+        for group in [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::secp256r1MLKEM768,
+            NamedGroup::MLKEM768,
+        ] {
+            assert!(is_post_quantum(Some(group)), "{group:?}");
+        }
+        for group in [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ] {
+            assert!(!is_post_quantum(Some(group)), "{group:?}");
+        }
+        assert!(!is_post_quantum(None));
     }
 }

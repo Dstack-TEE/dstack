@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::{rustls, server::TlsStream, TlsAcceptor};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::cert_store::CertResolver;
 
@@ -31,6 +31,7 @@ use crate::main_service::Proxy;
 
 use super::access_log::AccessLog;
 use super::io_bridge::bridge;
+use super::kernel_tls::{attach_ulp, can_offload, capture_secrets, Offloaded, TrafficSecrets};
 use super::port_policy::{filter_allowed_addresses, should_send_pp};
 use super::tls_passthough::connect_multiple_hosts;
 use super::DstInfo;
@@ -145,6 +146,7 @@ pub(crate) fn create_acceptor_with_cert_resolver(
     // outside rustls' control (see the `ktls` config docs).
     if proxy_config.ktls.is_some() {
         config.enable_secret_extraction = true;
+        config.key_log = Arc::new(super::kernel_tls::CaptureKeyLog);
     }
 
     if h2 {
@@ -277,34 +279,31 @@ impl Proxy {
             buffer_cursor: 0,
             inbound,
         };
-        let acceptor = if h2 {
-            &self.h2_acceptor
-        } else {
-            &self.acceptor
-        };
-        let tls_stream = timeout(
-            self.config.proxy.timeouts.handshake,
-            acceptor.accept(stream),
-        )
-        .await
-        .context("handshake timeout")?
-        .context("failed to accept tls connection")?;
-        Ok(tls_stream)
+        self.handshake(stream, h2).await
     }
 
     /// Accept a TLS connection keeping the `CorkStream` wrapper, so the
-    /// connection can be handed to the kernel later without re-wrapping.
+    /// connection can be handed to the kernel later without re-wrapping, and
+    /// the traffic secrets the kernel needs to follow TLS 1.3 key updates.
     async fn tls_accept_corked(
         &self,
         inbound: TcpStream,
         buffer: Vec<u8>,
         h2: bool,
-    ) -> Result<TlsStream<ktls::CorkStream<MergedStream>>> {
+    ) -> Result<(TlsStream<ktls::CorkStream<MergedStream>>, TrafficSecrets)> {
         let stream = ktls::CorkStream::new(MergedStream {
             buffer,
             buffer_cursor: 0,
             inbound,
         });
+        let (tls, secrets) = capture_secrets(self.handshake(stream, h2)).await;
+        Ok((tls?, secrets))
+    }
+
+    async fn handshake<IO>(&self, stream: IO, h2: bool) -> Result<TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
         let acceptor = if h2 {
             &self.h2_acceptor
         } else {
@@ -317,39 +316,6 @@ impl Proxy {
         .await
         .context("handshake timeout")?
         .context("failed to accept tls connection")
-    }
-
-    /// Accept a TLS connection and hand the socket over to kernel TLS.
-    ///
-    /// The handshake still runs in rustls; afterwards the negotiated keys are
-    /// installed into the kernel TLS ULP so record encryption happens there.
-    /// The inner IO must be wrapped in `CorkStream` because that is the only
-    /// way to drain a rustls stream cleanly at a record boundary.
-    async fn tls_accept_ktls(
-        &self,
-        inbound: TcpStream,
-        buffer: Vec<u8>,
-        h2: bool,
-    ) -> Result<ktls::KtlsStream<MergedStream>> {
-        let stream = ktls::CorkStream::new(MergedStream {
-            buffer,
-            buffer_cursor: 0,
-            inbound,
-        });
-        let acceptor = if h2 {
-            &self.h2_acceptor
-        } else {
-            &self.acceptor
-        };
-        let tls_stream = timeout(
-            self.config.proxy.timeouts.handshake,
-            acceptor.accept(stream),
-        )
-        .await
-        .context("handshake timeout")?
-        .context("failed to accept tls connection")?;
-        super::stats::record_ktls_offload(ktls::config_ktls_server(tls_stream).await)
-            .context("failed to enable kernel TLS")
     }
 
     pub(super) async fn proxy(
@@ -380,13 +346,15 @@ impl Proxy {
             if let Some(splice) = splice.filter(|_| !ktls.is_immediate()) {
                 // Adaptive: stay in userspace rustls until the connection proves
                 // itself worth the offload, then hand it to the kernel.
-                let tls_stream = self.tls_accept_corked(inbound, buffer, h2).await?;
+                let (tls_stream, secrets) = self.tls_accept_corked(inbound, buffer, h2).await?;
+                record_key_exchange(&tls_stream);
                 let (mut outbound, _counter, instance_id) =
                     self.connect_upstream(addresses, port, app_id, log).await?;
                 self.send_pp_header(&mut outbound, &instance_id, port, pp_header)
                     .await?;
                 return super::adaptive_ktls::relay_with_adaptive_offload(
                     tls_stream,
+                    secrets,
                     outbound,
                     ktls,
                     splice,
@@ -394,58 +362,47 @@ impl Proxy {
                 )
                 .await;
             }
-            let tls_stream = self.tls_accept_ktls(inbound, buffer, h2).await?;
-            if let Some(splice) = splice {
-                // With kTLS the socket carries plaintext from userspace's point
-                // of view, so the payload can be relayed with splice and never
-                // enters this process at all.
-                let (mut outbound, _counter, instance_id) =
-                    self.connect_upstream(addresses, port, app_id, log).await?;
-                self.send_pp_header(&mut outbound, &instance_id, port, pp_header)
-                    .await?;
-                let (drained, stream) = tls_stream.into_raw();
-                let (buffered, tcp) = stream.into_parts();
-                // These two are not the same kind of data and must not be
-                // treated as interchangeable: `drained` is plaintext rustls
-                // decrypted past the handshake and owes to the app, while
-                // `buffered` is whatever raw *ciphertext* was left in the SNI
-                // sniff buffer. Forwarding the latter would hand the app TLS
-                // records to interpret as application data.
-                //
-                // A completed handshake always consumes the sniff buffer, so
-                // this is unreachable rather than merely unlikely -- but it is
-                // cheap to refuse instead of finding out by corrupting a stream.
-                if !buffered.is_empty() {
-                    bail!(
-                        "{} bytes of unconsumed ciphertext at kTLS handover",
-                        buffered.len()
-                    );
+            let (tls_stream, secrets) = self.tls_accept_corked(inbound, buffer, h2).await?;
+            record_key_exchange(&tls_stream);
+            let offloaded = match offload_to_kernel(tls_stream, secrets).await? {
+                Offload::Kernel(offloaded) => offloaded,
+                Offload::Declined(stream) => {
+                    return self
+                        .relay_to_app(stream, addresses, port, app_id, pp_header, log)
+                        .await;
                 }
-                // Plaintext rustls already decrypted has to reach the app before
-                // the kernel starts moving bytes directly.
-                let drained = drained.unwrap_or_default();
-                if !drained.is_empty() {
-                    outbound
-                        .write_all(&drained)
-                        .await
-                        .context("failed to flush drained data to app")?;
-                }
-                // `tcp` is now a kernel-TLS socket, so closing it needs a
-                // close_notify and not just a FIN.
-                return super::splice::splice_bidirectional(
-                    tcp,
-                    outbound,
-                    splice.release_idle_pipes,
-                    self.config.proxy.idle_timeout(),
-                    super::splice::CloseKind::KernelTls,
-                )
+            };
+            let Some(splice) = splice else {
+                let stream = super::kernel_tls::KernelTlsStream::new(offloaded);
+                return self
+                    .relay_to_app(stream, addresses, port, app_id, pp_header, log)
+                    .await;
+            };
+            // With kTLS the socket carries plaintext from userspace's point of
+            // view, so the payload can be relayed with splice and never enters
+            // this process at all.
+            let (mut outbound, _counter, instance_id) =
+                self.connect_upstream(addresses, port, app_id, log).await?;
+            self.send_pp_header(&mut outbound, &instance_id, port, pp_header)
+                .await?;
+            // Plaintext rustls already decrypted has to reach the app before
+            // the kernel starts moving bytes directly.
+            outbound
+                .write_all(&offloaded.drained)
                 .await
-                .context("ktls splice error");
-            }
-            self.relay_to_app(tls_stream, addresses, port, app_id, pp_header, log)
-                .await
+                .context("failed to flush drained data to app")?;
+            super::splice::splice_bidirectional(
+                offloaded.tcp,
+                outbound,
+                splice.release_idle_pipes,
+                self.config.proxy.idle_timeout(),
+                super::splice::CloseKind::KernelTls(offloaded.session),
+            )
+            .await
+            .context("ktls splice error")
         } else {
             let tls_stream = self.tls_accept(inbound, buffer, h2).await?;
+            record_key_exchange(&tls_stream);
             self.relay_to_app(tls_stream, addresses, port, app_id, pp_header, log)
                 .await
         }
@@ -516,6 +473,64 @@ impl Proxy {
         .context("bridge error")?;
         Ok(())
     }
+}
+
+/// Count the key exchange of a connection terminated for an app. Health checks
+/// and the gateway's own endpoints are not ingress traffic and are left out.
+fn record_key_exchange<IO>(tls: &TlsStream<IO>) {
+    super::stats::record_key_exchange(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+    );
+}
+
+/// Outcome of handing a TLS connection to the kernel.
+pub(super) enum Offload<IO> {
+    Kernel(Offloaded),
+    /// The connection stays in userspace: the kernel refused the TLS ULP, or
+    /// could not follow a TLS 1.3 key update. The rustls stream is intact.
+    Declined(Box<TlsStream<ktls::CorkStream<IO>>>),
+}
+
+/// Hand an accepted TLS connection over to kernel TLS.
+///
+/// The kernel attaches the TLS ULP only to an established socket. Under TLS 1.3
+/// a client can finish the handshake, send its request and half-close before we
+/// get here, so the ULP is attached while the rustls stream is still intact and
+/// a refusal keeps the connection in userspace instead of dropping it.
+pub(super) async fn offload_to_kernel<IO>(
+    tls: TlsStream<ktls::CorkStream<IO>>,
+    secrets: TrafficSecrets,
+) -> Result<Offload<IO>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + std::os::fd::AsRawFd + ktls::AsyncReadReady,
+    IO: SocketParts,
+{
+    if let Err(reason) = can_offload(tls.get_ref().1.protocol_version(), &secrets) {
+        debug!("staying in userspace: {reason}");
+        return Ok(Offload::Declined(Box::new(tls)));
+    }
+    if let Err(err) = attach_ulp(tls.get_ref().0.io.as_raw_fd()) {
+        if peer_left_established(&err) {
+            super::stats::record_ktls_offload_declined();
+            debug!("client left ESTABLISHED before kTLS handover, staying in userspace: {err}");
+        } else {
+            super::stats::record_ktls_offload_failed();
+            warn!("kernel refused the TLS ULP, staying in userspace: {err}");
+        }
+        return Ok(Offload::Declined(Box::new(tls)));
+    }
+    super::stats::record_ktls_offload(super::kernel_tls::install(tls, secrets).await)
+        .map(Offload::Kernel)
+        .context("failed to switch connection to kernel TLS")
+}
+
+/// The kernel attaches the TLS ULP only in ESTABLISHED and reports any other
+/// state as `ENOTCONN`, so that error means the peer half-closed or reset first.
+fn peer_left_established(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOTCONN)
 }
 
 /// Give up the raw socket *and* anything still buffered in front of it.
@@ -689,6 +704,39 @@ mod tests {
         assert_eq!(&sink, b"clienthello");
         let (remainder, _socket) = stream.into_socket_parts();
         assert!(remainder.is_empty(), "got {remainder:?}");
+    }
+
+    #[test]
+    fn only_a_peer_leaving_established_counts_as_a_declined_offload() {
+        let os = io::Error::from_raw_os_error;
+        assert!(peer_left_established(&os(libc::ENOTCONN)));
+        for errno in [libc::ENOENT, libc::EEXIST, libc::EINVAL, libc::ENOPROTOOPT] {
+            assert!(!peer_left_established(&os(errno)), "errno {errno}");
+        }
+    }
+
+    /// Pins the kernel behaviour the classification relies on. Skipped where
+    /// the kernel has no TLS ULP.
+    #[tokio::test]
+    async fn the_kernel_refuses_the_ulp_once_the_client_half_closes() {
+        use std::os::fd::AsRawFd as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (established, _) = listener.accept().await.unwrap();
+        if let Err(err) = crate::proxy::kernel_tls::attach_ulp(established.as_raw_fd()) {
+            eprintln!("skipping: kernel has no TLS ULP: {err}");
+            return;
+        }
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut half_closed, _) = listener.accept().await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(half_closed.read(&mut buf).await.unwrap(), 0);
+        let err = crate::proxy::kernel_tls::attach_ulp(half_closed.as_raw_fd()).unwrap_err();
+        assert!(peer_left_established(&err), "got {err}");
     }
 
     fn tcb_info_with_compose(extra: serde_json::Value) -> String {

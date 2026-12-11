@@ -25,6 +25,13 @@ pub mod client;
 #[cfg(feature = "openapi")]
 pub mod openapi;
 
+/// Installs aws-lc-rs as the process-wide rustls provider so TLS built from the
+/// default negotiates the hybrid post-quantum `X25519MLKEM768` group.
+#[cfg(any(feature = "rocket", feature = "client"))]
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnixPeerCred {
     /// Peer process ID (platform-independent representation)

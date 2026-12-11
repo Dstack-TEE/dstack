@@ -128,7 +128,8 @@ and admits one app per epoch, then one symbolic owner write where noted):
 - [x] `check_PolicyWrite_RejectsEpochPastNext` — every `*AtEpoch` setter
       reverts for an epoch above the next one, and every `*AtEpochs` setter
       for a range ending above it, for any caller; the owner may prepare the
-      next epoch's row before advancing.
+      next epoch's row before advancing. Compose hash, device and OS image
+      rows alike.
 - [x] `check_AuthorizeApp_RejectsInactiveEpochAndForeignOperation` — an
       epoch above the current one or a non-app operation is never authorized.
 - [x] `check_IsAppAllowed_RefusesAtNonzeroEpoch` — once the app epoch has
@@ -140,6 +141,8 @@ and admits one app per epoch, then one symbolic owner write where noted):
 - [x] `check_PolicyWrite_PreservesOtherEpochDecisions` — a write never
       changes an authorization decision at an epoch outside the rows it names
       (one epoch, or a symbolic range), including epoch 0's legacy fields.
+      OS image row writes are checked with OS images restricted and one image
+      listed at every active epoch, so that those rows decide.
 - [x] `check_TeeVariantPolicy_NarrowsDecision` — once the TEE platform
       policy is restricted, `authorizeApp` allows exactly when it would
       unrestricted and the request names a listed platform.
@@ -150,11 +153,26 @@ and admits one app per epoch, then one symbolic owner write where noted):
 - [x] `check_PolicyWrite_TakesEffect` — each `*AtEpoch` setter on an epoch
       up to the next one, and each `*AtEpochs` setter on every row of a range
       ending at most there, either sets the value it was given or reverts on
-      a zero ID.
+      a zero ID, for compose hash, device and OS image rows.
 - [x] `check_FullRangeRemoval_RevokesAtEveryAppEpoch` — after removing a
-      compose hash from rows 0 through the next epoch, or a device from those
-      rows and clearing `allowAnyDevice`, no app epoch authorizes it, for
-      either app operation.
+      compose hash from rows 0 through the next epoch, a device from those
+      rows and clearing `allowAnyDevice`, or an OS image from those rows with
+      OS images restricted, no app epoch authorizes it, for either app
+      operation.
+- [x] `check_OsImagePolicy_NarrowsDecision` — after the owner lists any OS
+      image at any epoch and sets `allowAnyOsImage`, `authorizeApp` allows
+      exactly when it would unrestricted and, if restricted, that write
+      listed the request's image at the selected epoch; unrestricted, the
+      decision and its reason are unchanged. The expected membership comes
+      from the write, not from the getter, and the getter must agree with it.
+- [x] `check_UpgradeFromV067_KeepsDecisions` — a v0.6.7 `DstackApp` proxy
+      (`contracts/test-utils/reference/v0.6.7`), after any one owner write of
+      a v0.6.7 policy (a compose hash or device row, `requireTcbUpToDate`,
+      `allowAnyDevice`, the TEE platform switch or list, the launch ticket
+      requirement, or a launch ticket),
+      upgrades to the current implementation with `allowAnyOsImage()` set,
+      and both `authorizeApp` and `isAppAllowed` return what v0.6.7 returned
+      for any request.
 
 Mutation-tested: requiring both the any-device flag and a listed device,
 dropping a setter's epoch bound or widening it past the next epoch, aliasing epoch 1 onto the
@@ -163,7 +181,12 @@ prepared next row, a permissionless
 `advanceAppEpoch` and dropping its stale-transaction guard each produce a
 counterexample. Dropping the inactive-epoch check in `_authorizeApp` does
 not: policy for an inactive epoch cannot be written, so that check is
-defense in depth.
+defense in depth. For the app OS image policy, each of these produces a
+counterexample too: the getter reading row 0, the decision reading row 0,
+restricting by default, the setter writing row 0, an OS image setter without
+the epoch bound, and, for
+`DstackKmsEpochSymbolicTest.check_AuthorizeApp_AppOsImagesOnlyNarrowKms`, an
+app that admits a listed OS image without its other checks.
 
 `test/DstackKmsEpoch.symbolic.t.sol` (root epochs; setUp registers epochs
 0-2, activates 1 so that 2 is pending, admits one KMS identity and OS image
@@ -192,6 +215,13 @@ per epoch, and deploys an app at app epoch 1):
 - [x] `check_AuthorizeApp_MatchesKmsAndAppPolicy` — app authorization allows
       exactly when both epochs are active, the selected root epoch admits
       the OS image, and the app's own `authorizeApp` admits it.
+- [x] `check_AuthorizeApp_AppOsImagesOnlyNarrowKms` — whatever OS image the
+      app lists at any epoch, restricted or not, app authorization allows
+      only when the selected root epoch admits the image and the unrestricted
+      app allows it, and, if restricted, exactly when that write also listed
+      the image at the selected app epoch: an app OS image list never widens
+      the KMS allowlist. As above, membership comes from the write and the
+      getter must agree.
 - [x] `check_KmsPolicyWrite_PreservesOtherEpochDecisions` — a KMS policy
       write never changes a KMS decision at a root epoch outside the rows it
       names (one epoch, or a symbolic range).

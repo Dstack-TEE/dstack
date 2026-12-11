@@ -592,6 +592,73 @@ contract DstackKmsTest is Test {
         kms.setAllowAnyTeeVariant(false);
     }
 
+    function test_AppOsImagesNarrowTheKmsAllowlist() public {
+        IAppAuth.AppInfo memory info = authorizationInfo(address(0));
+        bytes32 otherImage = bytes32(uint256(222));
+        vm.startPrank(owner);
+        kms.registerRootEpoch(ca(0xa0), k256(0xb0), "https://example.com/epoch-0");
+        kms.addOsImageHashAtEpochs(0, 0, info.osImageHash);
+        info.appId = kms.deployAndRegisterApp(user, false, true, info.deviceId, info.composeHash);
+        vm.stopPrank();
+        DstackApp app = DstackApp(info.appId);
+        assertTrue(authorize(info, false).authorized);
+
+        // An app listing an image the KMS does not admit cannot widen the KMS policy.
+        vm.startPrank(user);
+        app.addOsImageHashAtEpoch(0, otherImage);
+        app.setAllowAnyOsImage(false);
+        vm.stopPrank();
+        assertEq(authorize(info, false).rejectionReason, "OS image not allowed by app");
+        (bool allowed, string memory reason) = kms.isAppAllowed(info);
+        assertFalse(allowed);
+        assertEq(reason, "OS image not allowed by app");
+        info.osImageHash = otherImage;
+        assertEq(authorize(info, false).rejectionReason, "OS image is not allowed");
+
+        info.osImageHash = bytes32(uint256(111));
+        vm.prank(user);
+        app.addOsImageHashAtEpoch(0, info.osImageHash);
+        assertTrue(authorize(info, false).authorized);
+        (allowed,) = kms.isAppAllowed(info);
+        assertTrue(allowed);
+    }
+
+    function test_AppOsImagesApplyAtTheRequestedAppEpoch() public {
+        IAppAuth.AppInfo memory info = authorizationInfo(address(0));
+        vm.startPrank(owner);
+        kms.registerRootEpoch(ca(0xa0), k256(0xb0), "https://example.com/epoch-0");
+        kms.addOsImageHashAtEpochs(0, 0, info.osImageHash);
+        info.appId = kms.deployAndRegisterApp(user, false, true, info.deviceId, info.composeHash);
+        vm.stopPrank();
+        DstackApp app = DstackApp(info.appId);
+        vm.startPrank(user);
+        app.setAllowAnyOsImage(false);
+        app.addOsImageHashAtEpoch(0, info.osImageHash);
+        app.addComposeHashAtEpoch(1, info.composeHash);
+        app.advanceAppEpoch(0);
+        vm.stopPrank();
+
+        // Row 0 lists the image; a request at app epoch 1 is decided on row 1.
+        AuthorizationRequest memory request = AuthorizationRequest(
+            info,
+            keccak256("app_get_key"),
+            OptionalUint256(true, 1),
+            OptionalUint256(false, 0),
+            "dstack-tdx",
+            bytes32(0)
+        );
+        assertEq(kms.authorizeApp(request).rejectionReason, "OS image not allowed by app");
+        request.requestedAppEpoch = OptionalUint256(true, 0);
+        assertTrue(kms.authorizeApp(request).authorized);
+
+        vm.prank(user);
+        app.addOsImageHashAtEpoch(1, info.osImageHash);
+        request.requestedAppEpoch = OptionalUint256(true, 1);
+        AuthorizationResult memory result = kms.authorizeApp(request);
+        assertTrue(result.authorized);
+        assertEq(result.currentAppEpoch, 1);
+    }
+
     function test_AuthorizationOperationsFailClosedAndBootstrapBeforeRegistration() public {
         IAppAuth.AppInfo memory info = authorizationInfo(address(kms));
         vm.startPrank(owner);

@@ -171,6 +171,8 @@ pub(crate) struct Snapshot {
     pub nodes_total: u64,
     pub nodes_active: u64,
     pub accel: ProxyAccelStatus,
+    pub tls_kx_post_quantum: u64,
+    pub tls_kx_classical: u64,
     pub stores: Vec<StoreSnapshot>,
     /// domain -> certificate `notAfter`, in seconds since the epoch.
     pub cert_not_after: Vec<(String, u64)>,
@@ -250,9 +252,16 @@ pub(crate) fn render(snapshot: &Snapshot) -> String {
     counter(
         &mut out,
         "dstack_gateway_ktls_offload_failed_total",
-        "Connections whose kernel TLS handover failed.",
+        "Connections whose kernel TLS handover failed, whether served in userspace or dropped.",
         "",
         snapshot.accel.ktls_offload_failed,
+    );
+    counter(
+        &mut out,
+        "dstack_gateway_ktls_offload_declined_total",
+        "Connections served in userspace because the client left ESTABLISHED before the kernel TLS handover.",
+        "",
+        snapshot.accel.ktls_offload_declined,
     );
     counter(
         &mut out,
@@ -260,6 +269,24 @@ pub(crate) fn render(snapshot: &Snapshot) -> String {
         "Connections that entered a zero-copy splice relay.",
         "",
         snapshot.accel.splice_engaged,
+    );
+    header(
+        &mut out,
+        "dstack_gateway_tls_handshakes_total",
+        "TLS handshakes terminated by the gateway for apps, by whether the key exchange is post-quantum (includes ML-KEM) or classical. Passthrough and failed handshakes are not counted.",
+        "counter",
+    );
+    line(
+        &mut out,
+        "dstack_gateway_tls_handshakes_total",
+        "{kx=\"post_quantum\"}",
+        snapshot.tls_kx_post_quantum,
+    );
+    line(
+        &mut out,
+        "dstack_gateway_tls_handshakes_total",
+        "{kx=\"classical\"}",
+        snapshot.tls_kx_classical,
     );
 
     header(
@@ -512,8 +539,11 @@ mod tests {
                 splice_mode: "off".to_string(),
                 ktls_offloaded: 5,
                 ktls_offload_failed: 1,
+                ktls_offload_declined: 2,
                 splice_engaged: 4,
             },
+            tls_kx_post_quantum: 9,
+            tls_kx_classical: 2,
             stores: vec![StoreSnapshot {
                 name: "persistent",
                 keys: 42,
@@ -563,6 +593,9 @@ mod tests {
             "dstack_gateway_connections 12",
             "dstack_gateway_cluster_nodes_active 2",
             "dstack_gateway_ktls_offload_failed_total 1",
+            "dstack_gateway_ktls_offload_declined_total 2",
+            "dstack_gateway_tls_handshakes_total{kx=\"post_quantum\"} 9",
+            "dstack_gateway_tls_handshakes_total{kx=\"classical\"} 2",
             "dstack_gateway_cluster_kv_keys{store=\"persistent\"} 42",
             "dstack_gateway_kv_dirty{store=\"persistent\"} 1",
             "dstack_gateway_cluster_cert_not_after_seconds{domain=\"app.example.com\"} 1800000000",

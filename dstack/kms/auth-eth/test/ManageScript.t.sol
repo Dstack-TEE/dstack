@@ -9,6 +9,7 @@ pragma solidity ^0.8.24;
 import "forge-std/Test.sol";
 import "openzeppelin-foundry-upgrades/Upgrades.sol";
 import "../script/Manage.s.sol";
+import "../script/Query.s.sol";
 
 contract ManageScriptTest is Test {
     function deployApp(string memory release, address owner) internal returns (address) {
@@ -35,6 +36,8 @@ contract ManageScriptTest is Test {
         vm.setEnv("KMS_CONTRACT_ADDR", vm.toString(address(1)));
         vm.setEnv("PRIVATE_KEY", vm.toString(key));
         vm.setEnv("COMPOSE_HASH", vm.toString(composeHash));
+        // Before any app epoch variable is set, which SetAllowAnyAppOsImage refuses.
+        setAllowAnyOsImage(current);
 
         // A legacy app takes its epoch-less setter, which writes app epoch 0.
         addComposeHash(legacy).run();
@@ -77,5 +80,65 @@ contract ManageScriptTest is Test {
         teeScript.setUp();
         vm.expectRevert(bytes("this app predates TEE variant policies"));
         teeScript.run();
+
+        appOsImageScripts(current, owner);
+    }
+
+    function setAllowAnyOsImage(address current) internal {
+        vm.setEnv("APP_CONTRACT_ADDR", vm.toString(current));
+        vm.setEnv("ALLOW_ANY_OS_IMAGE", "false");
+        SetAllowAnyAppOsImage script = new SetAllowAnyAppOsImage();
+        script.setUp();
+        script.run();
+        assertFalse(DstackApp(current).allowAnyOsImage());
+        vm.setEnv("ALLOW_ANY_OS_IMAGE", "true");
+        script.run();
+        assertTrue(DstackApp(current).allowAnyOsImage());
+    }
+
+    // APP_CONTRACT_ADDR still names the legacy app.
+    function appOsImageScripts(address current, address owner) internal {
+        // App OS image rows take app epochs, and exist only in current apps; the
+        // switch covers every epoch, so it refuses one.
+        bytes32 imageHash = bytes32(uint256(0x1a));
+        vm.setEnv("OS_IMAGE_HASH", vm.toString(imageHash));
+        // GetAppSettings reports the policies an older app lacks instead of reverting.
+        GetAppSettings settings = new GetAppSettings();
+        settings.setUp();
+        settings.run();
+        AddAppOsImage imageScript = new AddAppOsImage();
+        imageScript.setUp();
+        bytes memory predates = bytes("this app predates OS image policies: upgrade the app implementation first");
+        vm.expectRevert(predates);
+        imageScript.run();
+        // An epoch-aware app from before the policy is refused the same way.
+        vm.setEnv("APP_CONTRACT_ADDR", vm.toString(deployApp("DstackAppV067.sol:DstackApp", owner)));
+        settings = new GetAppSettings();
+        settings.setUp();
+        settings.run();
+        imageScript = new AddAppOsImage();
+        imageScript.setUp();
+        vm.expectRevert(predates);
+        imageScript.run();
+        SetAllowAnyAppOsImage anyImageScript = new SetAllowAnyAppOsImage();
+        anyImageScript.setUp();
+        vm.setEnv("ALLOW_ANY_OS_IMAGE", "false");
+        vm.expectRevert(predates);
+        anyImageScript.run();
+        vm.setEnv("APP_CONTRACT_ADDR", vm.toString(current));
+        imageScript = new AddAppOsImage();
+        imageScript.setUp();
+        imageScript.run();
+        assertTrue(DstackApp(current).allowedOsImagesAtEpoch(0, imageHash));
+        anyImageScript = new SetAllowAnyAppOsImage();
+        anyImageScript.setUp();
+        vm.expectRevert(
+            bytes("allowAnyOsImage covers every app epoch: unset APP_EPOCH, FROM_APP_EPOCH and TO_APP_EPOCH")
+        );
+        anyImageScript.run();
+        RemoveAppOsImage removeImageScript = new RemoveAppOsImage();
+        removeImageScript.setUp();
+        removeImageScript.run();
+        assertFalse(DstackApp(current).allowedOsImagesAtEpoch(0, imageHash));
     }
 }

@@ -562,6 +562,7 @@ impl RpcHandler {
                 operation,
                 app_id = %hex::encode(&boot_info.app_id),
                 instance_id = %instance_id_text(boot_info),
+                os_image_hash = %hex::encode(&boot_info.os_image_hash),
                 remote = ?self.remote_endpoint,
                 error = %ra_rpc::log_text(&format_args!("{err:#}")),
                 "key release denied"
