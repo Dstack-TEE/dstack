@@ -25,6 +25,8 @@ dstack is the open framework for confidential AI — deploy AI applications with
 
 AI providers ask users to trust them with sensitive data. But trust doesn't scale, and trust can't be verified. With dstack, your containers run inside confidential VMs (Intel TDX) with native support for NVIDIA Confidential Computing (H100, Blackwell). Users can cryptographically verify exactly what's running: private AI with your existing Docker workflow.
 
+Critical logic is [formally verified](./docs/security/formal-verification.md) with Lean, TLA+, and Halmos.
+
 ## Supported Platforms
 
 | Platform | Status | Attestation |
@@ -127,6 +129,7 @@ Security docs are linked here so deployers and reviewers can quickly find the tr
 - [Public Security Reports](./docs/security/public-security-reports.md) - public status for security reports and related hardening work
 - [Security Best Practices](./docs/security/security-best-practices.md) - production settings and hardening guidance
 - [Security Audit](./docs/security/dstack-audit.pdf) - third-party audit by zkSecurity
+- [Formal Verification](./docs/security/formal-verification.md) - machine-checked proofs and model checking of key release, key rotation, and governance contracts
 - [Report a Vulnerability](./SECURITY.md) - use GitHub's private security reporting path
 
 Please do not disclose exploitable vulnerabilities in public GitHub issues. Use the private reporting path in [SECURITY.md](./SECURITY.md).
@@ -206,7 +209,7 @@ Minimal. Intel TDX adds ~2-5% overhead for CPU workloads. NVIDIA Confidential Co
 <details>
 <summary><strong>Is this production-ready?</strong></summary>
 
-Yes. dstack powers production AI infrastructure at [OpenRouter](https://openrouter.ai/provider/phala) and [NEAR AI](https://x.com/ilblackdragon/status/1962920246148268235). The framework has been [audited by zkSecurity](./docs/security/dstack-audit.pdf) and is a Linux Foundation Confidential Computing Consortium project.
+Yes. dstack powers production AI infrastructure at [OpenRouter](https://openrouter.ai/provider/phala) and [NEAR AI](https://x.com/ilblackdragon/status/1962920246148268235). The framework has been [audited by zkSecurity](./docs/security/dstack-audit.pdf), with its critical logic [formally verified](./docs/security/formal-verification.md), and is a Linux Foundation Confidential Computing Consortium project.
 
 </details>
 
