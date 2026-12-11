@@ -11,8 +11,7 @@ component_cache_key() {
       "$STARGZ_VERSION" "$STARGZ_SHA256"
     key_file "$COMPONENT_PATH/container-stack-build.sh" \
       "$COMPONENT_PATH/patches/0001-omit-prefix-map-from-build-flags.patch"
-    key_tree os/yocto/layers/meta-nvidia/recipes-graphics/nvidia-container-toolkit \
-      os/yocto/layers/meta-dstack/recipes-containers
+    key_tree os/common/containerd os/common/nvidia-container-toolkit
     key_tools gcc go
     key_packages libelf-dev libtirpc-dev
 }

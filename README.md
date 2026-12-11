@@ -91,18 +91,15 @@ docs/    User and operator documentation
 tools/   Standalone development and security tools
 ```
 
-The default and recommended OS backend is mkosi under `os/mkosi/`. The Yocto
-backend under `os/yocto/` is deprecated and kept only to rebuild existing
-images; do not use it for new work. Shared rootfs payload and release assembly
-stay outside the backends so they are not duplicated. See
-[`os/README.md`](./os/README.md).
+The guest OS is built with mkosi under `os/mkosi/`. Shared guest payload,
+patches and release assembly stay outside the backend in `os/common/` and
+`os/image/`. See [`os/README.md`](./os/README.md).
 
 Scripts follow the same ownership boundaries: component-specific helpers stay
 beside their component under `dstack/`; files installed into every guest live
 in `os/common/rootfs/`; backend-neutral image tooling lives in `os/image/`;
-mkosi-only helpers live in `os/mkosi/scripts/` (deprecated Yocto-only helpers
-in `os/yocto/scripts/`); and repository-wide standalone utilities live in
-`tools/`.
+mkosi-only helpers live in `os/mkosi/scripts/`; and repository-wide standalone
+utilities live in `tools/`.
 
 Your container runs inside a Confidential VM, such as Intel TDX or AMD SEV-SNP, with optional GPU isolation via NVIDIA Confidential Computing. The CPU TEE protects application logic; the GPU TEE protects model weights and inference data.
 
