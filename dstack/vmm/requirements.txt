@@ -1,6 +1,6 @@
 annotated-types==0.8.0
 cffi==2.1.1
-cryptography==50.0.2
+cryptography==51.0.1
 cytoolz==1.2.0
 eth-hash==0.8.0
 eth-keys==0.8.0
