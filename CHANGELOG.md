@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CVM bootstraps it verifies the KMS attestation and records
   `kmsContractAddr` and root epoch 0 in `auth-allowlist.json`. An existing
   pre-0.6.6 KMS VM is kept with its keys and needs its root epoch registered
-  by hand; see `docs/onboarding.md`. `--allow-unpinned-image` no longer has
+  by hand; see
+  [Upgrading the local KMS to root epochs](docs/onboarding.md#upgrading-the-local-kms-to-root-epochs). `--allow-unpinned-image` no longer has
   an effect with a KMS.
 
 ### Added
@@ -57,9 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.6.7 releases keep their `mkosi-os-v` tags. `dstackup` tries `os-v`, then
   `mkosi-os-v` and `guest-os-v`; `dstack-cloud`, `tools/dev-stack.sh` and the
   docs pick `mkosi-os-v` up to 0.6.7 and `os-v` after, instead of the
-  `guest-os-v` tag they asked for, which was never published. Phala Cloud
-  links releases as `mkosi-os-v<version>` and must handle `os-v` tags before
-  0.6.8 is published; this change must land before the 0.6.8 branch cut.
+  `guest-os-v` tag they asked for, which was never published.
 - **KMS and gateway RPC endpoints prefer post-quantum TLS key exchange.** They
   use the `aws-lc-rs` rustls provider, so `X25519MLKEM768` is negotiated with
   peers that support it and classical groups remain for older ones. The
