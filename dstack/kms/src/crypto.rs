@@ -16,6 +16,16 @@ pub(crate) fn app_epoch_context(epoch: u32) -> Vec<u8> {
     }
 }
 
+/// The X-Wing public key of a SealedEnv v2 receiver, whose private key is the
+/// 32-byte `sealed_env_key` used directly as the X-Wing seed.
+pub(crate) fn sealed_env_xwing_public_key(secret: &[u8; 32]) -> Result<Vec<u8>> {
+    use hpke::{kem::XWing, Deserializable, Kem, Serializable};
+    let secret = <XWing as Kem>::PrivateKey::from_bytes(secret)
+        .ok()
+        .context("invalid sealed env key")?;
+    Ok(XWing::sk_to_pk(&secret).to_bytes().to_vec())
+}
+
 pub(crate) fn derive_k256_key(
     parent_key: &SigningKey,
     app_id: &[u8],

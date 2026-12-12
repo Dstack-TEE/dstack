@@ -1023,10 +1023,7 @@ impl RpcHandler {
         let image_dir = self.app.config.image.image_dir(image)?;
         let target =
             Image::load(&image_dir).with_context(|| format!("failed to load image {image:?}"))?;
-        if !target.info.sealed_env {
-            bail!("image {image:?} does not support sealed_env; provide encrypted_env or choose a compatible image");
-        }
-        Ok(())
+        work_dir.ensure_env_supported(image, &target.info, encrypted_env, sealed_env)
     }
 
     /// Grows the data disk to `manifest.disk_size` if that exceeds `old_size`.
@@ -1168,6 +1165,7 @@ impl VmmRpc for RpcHandler {
                 .map(|(name, info)| RpcImageInfo {
                     name,
                     description: serde_json::to_string(&info).unwrap_or_default(),
+                    sealed_env_versions: info.sealed_env_versions(),
                     version: info.version,
                     sealed_env: info.sealed_env,
                     app_epoch_pin: info.app_epoch_pin,
@@ -1375,6 +1373,8 @@ impl VmmRpc for RpcHandler {
             root_epoch: response.root_epoch,
             timestamp: response.timestamp,
             signature: response.signature,
+            xwing_public_key: response.xwing_public_key,
+            xwing_signature: response.xwing_signature,
         })
     }
 
@@ -3122,6 +3122,7 @@ mod tests {
             ("legacy", None),
             ("unsupported", Some(false)),
             ("sealed", Some(true)),
+            ("sealed-v2", Some(true)),
         ] {
             let image_dir = config.image.path.join(name);
             fs::create_dir_all(&image_dir).unwrap();
@@ -3130,6 +3131,9 @@ mod tests {
             let mut metadata = serde_json::json!({"kernel": "kernel", "initrd": "initrd"});
             if let Some(capability) = capability {
                 metadata["sealed_env"] = capability.into();
+            }
+            if name == "sealed-v2" {
+                metadata["sealed_env_versions"] = serde_json::json!([1, 2]);
             }
             fs::write(
                 image_dir.join("metadata.json"),
@@ -3185,6 +3189,35 @@ mod tests {
                     .is_ok());
             }
         }
+    }
+
+    #[test]
+    fn env_image_validation_checks_the_sealed_env_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = env_image_handler(tmp.path());
+        let work_dir = handler.app.work_dir("vm-test").unwrap();
+        let envelope = |version: u32| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": version, "root_epoch": 0, "app_epoch": 0, "enc": "", "ciphertext": "",
+            }))
+            .unwrap()
+        };
+        let accepts = |image, sealed: &[u8]| {
+            handler
+                .validate_env_image(&work_dir, image, b"", sealed)
+                .is_ok()
+        };
+        for (version, by_sealed, by_sealed_v2) in
+            [(1, true, true), (2, false, true), (3, false, false)]
+        {
+            assert_eq!(accepts("sealed", &envelope(version)), by_sealed);
+            assert_eq!(accepts("sealed-v2", &envelope(version)), by_sealed_v2);
+        }
+        // An image change is checked against the stored envelope.
+        fs::create_dir_all(work_dir.shared_dir()).unwrap();
+        fs::write(work_dir.sealed_env_path(), envelope(2)).unwrap();
+        assert!(!accepts("sealed", b""));
+        assert!(accepts("sealed-v2", b""));
     }
 
     #[tokio::test]

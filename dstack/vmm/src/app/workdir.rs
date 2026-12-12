@@ -17,7 +17,10 @@ use dstack_types::{
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 
-use crate::{app::Manifest, config::Networking};
+use crate::{
+    app::{image::check_sealed_env_version, ImageInfo, Manifest},
+    config::Networking,
+};
 
 pub use dstack_types::InstanceInfo;
 
@@ -155,6 +158,32 @@ impl VmWorkDir {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err).context("failed to inspect sealed environment"),
         }
+    }
+
+    /// Reject an effective SealedEnv that `image` cannot open, before anything is written.
+    pub(crate) fn ensure_env_supported(
+        &self,
+        image_name: &str,
+        image: &ImageInfo,
+        encrypted: &[u8],
+        sealed: &[u8],
+    ) -> Result<()> {
+        if !self.uses_sealed_env(encrypted, sealed)? {
+            return Ok(());
+        }
+        if !image.sealed_env {
+            anyhow::bail!("image {image_name:?} does not support sealed_env; provide encrypted_env or choose a compatible image");
+        }
+        let existing;
+        let envelope = if sealed.is_empty() {
+            // An unreadable file is left for the guest to reject.
+            existing = fs::read(self.sealed_env_path()).unwrap_or_default();
+            &existing
+        } else {
+            sealed
+        };
+        check_sealed_env_version(&image.sealed_env_versions(), envelope)
+            .with_context(|| format!("image {image_name:?} cannot open this sealed_env"))
     }
 
     /// Caller serializes updates to an existing VM with its launch lock.
