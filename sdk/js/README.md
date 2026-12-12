@@ -92,13 +92,13 @@ const enc = await client.getKey('storage-encryption', 'secp256k1')
 const old = await client.getKey('storage-encryption', 'secp256k1', 2, 1)
 
 enc.key             // Uint8Array, 32 bytes
-enc.public_key      // Uint8Array — SEC1 compressed (33) for secp256k1, raw (32) for ed25519
+enc.public_key      // Uint8Array — SEC1 compressed (33) for secp256k1, raw (32) for ed25519, 1952/2592 for ml-dsa-65/87
 enc.signature_chain // Uint8Array[], exactly 2 links
 enc.root_epoch      // KMS root epoch actually used
 enc.app_epoch       // application key epoch actually used
 ```
 
-The first two arguments are required. `algorithm` is exactly `'secp256k1'` or `'ed25519'` — there is no default and no `k256` alias, because v0's defaulting meant a typo silently produced a key of the wrong type under a name the caller thought meant something else.
+The first two arguments are required. `algorithm` is exactly `'secp256k1'`, `'ed25519'`, `'ml-dsa-65'` or `'ml-dsa-87'` — there is no default and no `k256` alias, because v0's defaulting meant a typo silently produced a key of the wrong type under a name the caller thought meant something else.
 
 `rootEpoch` and `appEpoch` are optional uint32 selectors. Omit either one to use the current epoch; pass `0` to select epoch zero explicitly. The request uses the proto JSON names `root_epoch` and `app_epoch`, and the client rejects a response that returns different epochs than requested.
 

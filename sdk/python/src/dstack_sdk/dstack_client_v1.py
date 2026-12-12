@@ -100,9 +100,10 @@ class IssueCertResponseV1(BaseModel):
 
 
 class GetKeyResponseV1(BaseModel):
-    # 32 bytes for both algorithms.
+    # 32 bytes for every algorithm (the FIPS 204 seed for ML-DSA).
     key: HexBytes
-    # SEC1 compressed (33 bytes) for secp256k1, raw (32 bytes) for ed25519.
+    # SEC1 compressed (33 bytes) for secp256k1, raw (32 bytes) for ed25519,
+    # FIPS 204 encoded (1952 or 2592 bytes) for ml-dsa-65 or ml-dsa-87.
     # This is the exact byte string the chain's first link commits to.
     public_key: HexBytes
     # Two links: the app root key's signature over the v1 key claim, then the
@@ -252,7 +253,7 @@ class AsyncDstackClientV1(AsyncBaseClient):
 
         Both arguments are required. Derivation is flat: two domains yield
         unrelated keys, and ``a/b`` is not a child of ``a``. ``algorithm`` is
-        exactly ``secp256k1`` or ``ed25519`` -- there is no default and no
+        one of ``secp256k1``, ``ed25519``, ``ml-dsa-65`` or ``ml-dsa-87`` -- there is no default and no
         ``k256`` alias, because in v0 a typo silently produced a key of the
         wrong type under a name the caller thought meant something else.
 
@@ -262,7 +263,7 @@ class AsyncDstackClientV1(AsyncBaseClient):
         example to migrate off it.
         """
         if not algorithm:
-            raise ValueError("algorithm is required, use `secp256k1` or `ed25519`")
+            raise ValueError("algorithm is required, use `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`")
         data: Dict[str, Any] = {"domain": domain, "algorithm": algorithm}
         if root_epoch is not None:
             if type(root_epoch) is not int or not 0 <= root_epoch <= 0xFFFFFFFF:

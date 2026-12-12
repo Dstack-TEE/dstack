@@ -30,7 +30,7 @@ Four things changed for the operations that remain.
 
 **Keys are domain-separated.** v0 derived a key from a path alone and handed the
 same 32 bytes to both secp256k1 and ed25519. v1 binds the algorithm and a
-versioned context tag into the derivation, so the two curves never share a secret
+versioned context tag into the derivation, so no two algorithms share a secret
 and a v1 key is never a v0 key.
 
 **A key is named by one field.** v0 had `path` and `purpose`, of which only `path`
@@ -207,9 +207,9 @@ certificate fields on `IssueCertRequest` are the ones that take those. It may be
 any byte string a proto3 `string` can carry, including one containing `:`, `/`, or
 NUL.
 
-`algorithm` is `secp256k1` or `ed25519`. There is no default and no alias. An
-empty string is an error, and so is any other value, including `k256` and
-`secp256k1_prehashed`.
+`algorithm` is `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`. There is no
+default and no alias. An empty string is an error, and so is any other value,
+including `k256`, `secp256k1_prehashed` and `ML-DSA-65`.
 
 Derivation is **flat**. Two domains yield unrelated keys. `a/b` is an opaque
 string that happens to contain a slash, not a child of `a`, and no key derived
@@ -244,8 +244,9 @@ L    = 32
 key = HKDF-SHA256(salt, IKM, info, L)   (RFC 5869: extract, then expand)
 ```
 
-`algorithm` is bound as its canonical name, `secp256k1` or `ed25519`, never as the
-string the caller sent.
+`algorithm` is bound as its canonical name, one of the four above, never as the
+string the caller sent. Every algorithm therefore derives from its own `info`, and
+no two algorithms share key material under the same domain.
 
 The primitive is unchanged from v0, which also used HKDF-SHA256 over the same
 input key material. Two things changed. The `info` now binds the algorithm and a
@@ -272,6 +273,10 @@ The 32 output bytes are used directly:
   caller can choose another one. Folding the scalar into range would silently land
   two domains on one key.
 - **ed25519**: the RFC 8032 seed, from which the key expands as usual.
+- **ml-dsa-65**, **ml-dsa-87**: the FIPS 204 key-generation seed `ξ`, expanded with
+  `ML-DSA.KeyGen_internal(ξ)`. This is the seed-only private key form; a library
+  that takes only the expanded private key must run that expansion itself.
+  `ml-dsa-87` is the CNSA 2.0 parameter set.
 
 ### Public key encoding
 
@@ -279,6 +284,8 @@ The 32 output bytes are used directly:
 |---|---|---|
 | `secp256k1` | SEC1 compressed point, `0x02`/`0x03` prefix | 33 bytes |
 | `ed25519` | RFC 8032 raw public key | 32 bytes |
+| `ml-dsa-65` | FIPS 204 raw public key (`pkEncode`) | 1952 bytes |
+| `ml-dsa-87` | FIPS 204 raw public key (`pkEncode`) | 2592 bytes |
 
 These are the exact bytes returned in `public_key` and the exact bytes bound into
 the chain claim. A relying party never has to re-derive the public key from the
@@ -304,6 +311,17 @@ Generated with an app root key of
 The last row's domain is the five bytes `6b 00 3a 65 79`. It is there because a
 delimiter-joined encoding would mishandle it.
 
+ML-DSA public keys are too long to print, so their column is `sha256(public_key)`.
+The public keys were cross-checked against an independent FIPS 204 implementation.
+
+| domain | algorithm | private key (seed) | sha256(public key) |
+|---|---|---|---|
+| `""` | ml-dsa-65 | `b22d534f6d415bf76beafbef9143261758ff5f35ab92ab36b69b1bc30b1c2025` | `6ed9d9bc5df3eac52593e030b14e4be5eb08511bac07d25269b434530ca2059a` |
+| `""` | ml-dsa-87 | `4c46766a8bfc5325aa01ecf46dc3a4dd19f4e4683068bd1ece84b87b82ba1434` | `22d8760c2d258a6f91f567f1eb20396ea4125a17002d581e228929fa1f8edf5e` |
+| `storage-encryption` | ml-dsa-65 | `f120c9cfcee0c383be028f89d86f18eba078a4b0c07c822a4f007f616584f186` | `755906faa9ee16e501d8b218dfa6c345bda36c435fa0ea600e123f210d864b55` |
+| `storage-encryption` | ml-dsa-87 | `a66227aac4eef8942e0ea15439a4ab7e75f324434780682e2da427b33016346e` | `ddf777e8af770254dce891dbad989fcb9117dba7bb6d888872965161b58e6508` |
+| `k\0:ey` | ml-dsa-87 | `a746b41890358b069523aac0d2ee4c8d2da930f9753cbd0822fb13901b85f5a1` | `d0d46422e5fb99c7f666343f41b967f1bcd2fdc4478090358a73fb9df2425335` |
+
 The same vectors are asserted in `dstack/ra-tls/src/api_v1.rs`, which pins the
 private-key column next to the primitives that produce it;
 `dstack/guest-agent/src/rpc_service_v1/keys.rs` pins the public-key column
@@ -321,6 +339,12 @@ material, so a diff against them is a bug in the derivation, not a stale fixture
 
 Link 1 is produced by the KMS, outside the agent, and both API surfaces pass the
 same bytes through. Only link 0 is new.
+
+Both links are secp256k1 signatures whatever `algorithm` the key has. For an
+ML-DSA key the chain is therefore only as strong as secp256k1: the key itself is
+post-quantum, but the proof that it belongs to the application is classical. A
+relying party that needs a post-quantum binding must establish it some other way
+until the chain itself moves to a post-quantum scheme.
 
 ### Link 0: the key claim
 
@@ -377,6 +401,13 @@ from the end. That is inside the region a v0 preimage requires to be hex-only, a
 `0x00` is not a hex character. No choice of `purpose` reproduces a v1 claim byte
 string, and since the two byte strings can never be equal, matching their keccak
 digests would require a preimage attack on keccak256.
+
+ML-DSA weakens this from structural to computational. An ML-DSA public key is
+longer than the hex-only window, so the window holds raw public-key bytes and the
+length prefix sits outside it. A forgery would need an ML-DSA key pair whose
+public key ends in the exact 64 or 66 lowercase hex characters of a v0 public key
+the application can derive, which is far beyond any feasible key-generation
+search.
 
 The regression test is `a_v0_claim_cannot_be_crafted_into_a_v1_claim` in
 `dstack/ra-tls/src/api_v1.rs`. It builds the strongest available forgery, a
@@ -437,7 +468,8 @@ following.
 
 To also check a payload signature an application produced with a key from
 `GetKey`, verify that signature against `public_key` under whatever scheme the
-application used, then run steps 2 through 6 to establish that `public_key` is what
+application used (for ML-DSA keys, normally pure ML-DSA with an empty context
+string: 3309-byte signatures for `ml-dsa-65`, 4627 for `ml-dsa-87`), then run steps 2 through 6 to establish that `public_key` is what
 it claims to be. The two halves are independent: a valid payload signature under an
 unverified public key says nothing.
 

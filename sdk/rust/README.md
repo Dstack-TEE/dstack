@@ -87,7 +87,7 @@ let config = GetKeyConfig::builder()
     .build();
 let key = client.get_key(config).await?;
 let private_key: Vec<u8> = key.key;        // 32 bytes
-let public_key: Vec<u8> = key.public_key;  // SEC1 compressed, or 32 raw for ed25519
+let public_key: Vec<u8> = key.public_key;  // SEC1 compressed, 32 raw for ed25519, FIPS 204 for ML-DSA
 ```
 
 Every field the proto declares `bytes` is a `Vec<u8>` here, hex only on the
@@ -97,7 +97,7 @@ over 66 ASCII characters and produce a chain that silently never verifies.
 
 `domain` is a caller-chosen domain-separation string -- not a DNS name and not a
 path. Derivation is **flat**: `a/b` is unrelated to `a`, and no key derives
-another. `algorithm` is required and must be `secp256k1` or `ed25519`; there is
+another. `algorithm` is required and must be `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`; there is
 no default and no `k256` alias, so a typo is an error rather than a key of the
 wrong type.
 

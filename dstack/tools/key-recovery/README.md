@@ -228,7 +228,7 @@ Arguments:
 Options:
       --api <API>              auto | v0 | v1                  [default: auto]
       --purpose <PURPOSE>      0.5.x purpose, affects chain[0] [default: ""]
-      --algorithm <ALGORITHM>  secp256k1 | ed25519             [default: secp256k1]
+      --algorithm <ALGORITHM>  secp256k1 | ed25519, v1 also ml-dsa-65 | ml-dsa-87 [default: secp256k1]
       --root-epoch <N>         KMS root epoch                  [default: 0]
       --app-epoch <N>          app epoch                       [default: 0]
       --keys-file <PATH>       .appkeys.json                   [default: /dstack/.host-shared/.appkeys.json]
@@ -449,7 +449,7 @@ Query/body fields:
 |---|---|---|
 | `name` / `path` / `domain` | — | key name |
 | `purpose` | `""` | 0.5.x only |
-| `algorithm` | `secp256k1` | `secp256k1` or `ed25519` |
+| `algorithm` | `secp256k1` | `secp256k1` or `ed25519`; v1 also `ml-dsa-65` or `ml-dsa-87` |
 | `root_epoch` | `0` | KMS root epoch |
 | `app_epoch` | `0` | app epoch |
 

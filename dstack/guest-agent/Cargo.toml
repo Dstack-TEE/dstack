@@ -69,3 +69,4 @@ lspci.workspace = true
 dstack-attest = { workspace = true, features = ["simulator"] }
 nix = { workspace = true, features = ["fs"] }
 tokio = { workspace = true, features = ["test-util"] }
+aws-lc-rs.workspace = true
