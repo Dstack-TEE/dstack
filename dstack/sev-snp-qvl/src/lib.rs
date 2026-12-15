@@ -9,15 +9,22 @@
 //! report_data binding, and invariant SNP policy checks. KMS/app authorization
 //! must still bind the verified measurement to app/config identity before
 //! production key release.
+//!
+//! For offline builds, including `wasm32-unknown-unknown`, disable the default
+//! `kds` feature and pass the certificate chain and CRL to
+//! [`QuoteVerifier::verify_with_collateral`].
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::fmt;
+#[cfg(feature = "kds")]
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(feature = "kds")]
 use moka::future::Cache;
 use sev::certs::snp::{builtin, ca, Certificate, Chain, Verifiable};
 use sev::firmware::{guest::AttestationReport, host::TcbVersion};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "kds"))]
 mod kds_tests;
 
 const ASK_CERT_GUID: [u8; 16] = [
@@ -34,10 +41,15 @@ const CERT_TABLE_ENTRY_SIZE: usize = 24;
 /// crate decodes.
 const AMD_SNP_REPORT_LEN: usize = 1184;
 pub const AMD_KDS_DEFAULT_BASE_URL: &str = "https://kdsintf.amd.com/vcek/v1";
+#[cfg(feature = "kds")]
 const AMD_KDS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "kds")]
 const AMD_KDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(feature = "kds")]
 const AMD_KDS_CA_CACHE_CAPACITY: u64 = 16;
+#[cfg(feature = "kds")]
 const AMD_KDS_VCEK_CACHE_CAPACITY: u64 = 1024;
+#[cfg(feature = "kds")]
 /// AMD reissues each CRL every few weeks; refetch well within that.
 const AMD_KDS_CRL_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
@@ -58,16 +70,19 @@ impl std::error::Error for CollateralUnavailable {
     }
 }
 
+#[cfg(feature = "kds")]
 /// Preserve typed causes when a coalesced cache initialization fails.
 #[derive(Debug)]
 struct SharedFetchError(Arc<anyhow::Error>);
 
+#[cfg(feature = "kds")]
 impl fmt::Display for SharedFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
 
+#[cfg(feature = "kds")]
 impl std::error::Error for SharedFetchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref().as_ref())
@@ -223,7 +238,8 @@ impl QuoteVerifier {
         }]
     }
 
-    /// Verify offline. This does not check AMD's CRL; `fetch_and_verify` does.
+    /// Verify offline without checking revocation. Use [`Self::verify_with_collateral`]
+    /// to check the ASK against a caller-supplied CRL.
     pub fn verify(
         &self,
         report: &[u8],
@@ -231,6 +247,25 @@ impl QuoteVerifier {
         expected_report_data: &[u8; 64],
     ) -> Result<VerifiedAmdSnpReport> {
         let (_, _, verified) = self.verify_supplied(report, cert_chain, expected_report_data)?;
+        Ok(verified)
+    }
+
+    /// Verify offline with the ASK and VCEK (or a kernel certificate table)
+    /// and the product's DER-encoded CRL. Supply trusted Unix time in seconds
+    /// to check the CRL's validity window.
+    pub fn verify_with_collateral(
+        &self,
+        report: &[u8],
+        cert_chain: &[Vec<u8>],
+        crl_der: &[u8],
+        expected_report_data: &[u8; 64],
+        now_secs: i64,
+    ) -> Result<VerifiedAmdSnpReport> {
+        let (product, ask, verified) =
+            self.verify_supplied(report, cert_chain, expected_report_data)?;
+        let now = x509_parser::time::ASN1Time::from_timestamp(now_secs)
+            .context("invalid CRL verification time")?;
+        self.check_crl(product, &ask, crl_der, now)?;
         Ok(verified)
     }
 
@@ -254,10 +289,24 @@ impl QuoteVerifier {
         Ok((product, ask, verified))
     }
 
-    /// Reject an ASK that the product's CRL, signed by its pinned ARK, revokes.
-    /// A CRL that cannot be used (stale, corrupt, wrongly signed) is
-    /// unavailable collateral, not evidence against the quote, and is dropped
-    /// from the cache.
+    fn check_crl(
+        &self,
+        product: AmdSnpProduct,
+        ask: &CertBytes,
+        crl_der: &[u8],
+        now: x509_parser::time::ASN1Time,
+    ) -> Result<()> {
+        match crl_revokes_ask(&self.ark(product), ask, crl_der, now) {
+            Ok(false) => Ok(()),
+            Ok(true) => bail!("amd sev-snp {} ASK is revoked", product.kds_name()),
+            Err(err) => {
+                let err = err.context(format!("unusable amd sev-snp {} crl", product.kds_name()));
+                Err(CollateralUnavailable(err).into())
+            }
+        }
+    }
+
+    #[cfg(feature = "kds")]
     async fn check_ask_not_revoked(
         &self,
         kds_client: &AmdKdsClient,
@@ -265,21 +314,18 @@ impl QuoteVerifier {
         ask: &CertBytes,
     ) -> Result<()> {
         let crl = kds_client.fetch_crl(product).await?;
-        let now = x509_parser::time::ASN1Time::now();
-        match crl_revokes_ask(&self.ark(product), ask, &crl, now) {
-            Ok(false) => Ok(()),
-            Ok(true) => bail!("amd sev-snp {} ASK is revoked", product.kds_name()),
-            Err(err) => {
-                kds_client
-                    .crl_cache
-                    .invalidate(&AmdKdsCaCacheKey { product })
-                    .await;
-                let err = err.context(format!("unusable amd sev-snp {} crl", product.kds_name()));
-                Err(CollateralUnavailable(err).into())
-            }
+        let result = self.check_crl(product, ask, &crl, x509_parser::time::ASN1Time::now());
+        // Refetch unusable collateral, but keep a valid CRL that revoked the ASK.
+        if result.as_ref().is_err_and(collateral_unavailable) {
+            kds_client
+                .crl_cache
+                .invalidate(&AmdKdsCaCacheKey { product })
+                .await;
         }
+        result
     }
 
+    #[cfg(feature = "kds")]
     pub async fn fetch_and_verify(
         &self,
         kds_client: &AmdKdsClient,
@@ -492,6 +538,7 @@ pub struct AmdSnpAttestationInput<'a> {
     pub vcek_pem: &'a [u8],
 }
 
+#[cfg(feature = "kds")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AmdKdsCollateral {
     ark: CertBytes,
@@ -499,11 +546,13 @@ struct AmdKdsCollateral {
     vcek: CertBytes,
 }
 
+#[cfg(feature = "kds")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AmdKdsCaCacheKey {
     product: AmdSnpProduct,
 }
 
+#[cfg(feature = "kds")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AmdKdsVcekCacheKey {
     product: AmdSnpProduct,
@@ -511,6 +560,7 @@ struct AmdKdsVcekCacheKey {
     tcb: AmdSnpTcbVersion,
 }
 
+#[cfg(feature = "kds")]
 #[derive(Clone)]
 pub struct AmdKdsClient {
     base_url: String,
@@ -520,6 +570,7 @@ pub struct AmdKdsClient {
     crl_cache: Cache<AmdKdsCaCacheKey, Vec<u8>>,
 }
 
+#[cfg(feature = "kds")]
 impl AmdKdsClient {
     pub fn new() -> Result<Self> {
         Self::with_base_url(AMD_KDS_DEFAULT_BASE_URL)
@@ -1063,6 +1114,7 @@ pub fn verify_amd_snp_evidence(
     Ok(verified)
 }
 
+#[cfg(feature = "kds")]
 fn normalize_amd_kds_base_url(base_url: &str) -> Result<String> {
     let base_url = base_url.trim().trim_end_matches('/').to_string();
     if base_url.is_empty() {
@@ -1071,6 +1123,7 @@ fn normalize_amd_kds_base_url(base_url: &str) -> Result<String> {
     Ok(base_url)
 }
 
+#[cfg(feature = "kds")]
 fn join_amd_kds_url(base_url: &str, path: &str) -> String {
     format!(
         "{}/{}",
@@ -1127,6 +1180,7 @@ fn amd_snp_product_from_report(report: &AttestationReport) -> Result<Option<AmdS
     Ok(Some(product))
 }
 
+#[cfg(feature = "kds")]
 fn amd_kds_vcek_url_with_base(
     base_url: &str,
     product: AmdSnpProduct,
@@ -1168,6 +1222,7 @@ fn amd_kds_vcek_url_with_base(
     Ok(url)
 }
 
+#[cfg(feature = "kds")]
 fn extract_ark_ask_from_amd_kds_cert_chain(chain: &[u8]) -> Result<(CertBytes, CertBytes)> {
     let certs = extract_pem_certs(chain)?;
     if certs.len() < 2 {
@@ -1185,6 +1240,7 @@ fn extract_ark_ask_from_amd_kds_cert_chain(chain: &[u8]) -> Result<(CertBytes, C
     ))
 }
 
+#[cfg(feature = "kds")]
 fn extract_pem_certs(chain: &[u8]) -> Result<Vec<Vec<u8>>> {
     let chain = std::str::from_utf8(chain).context("amd sev-snp cert_chain is not utf-8 pem")?;
     let begin = "-----BEGIN CERTIFICATE-----";
@@ -1638,6 +1694,7 @@ mod tests {
         assert!(!with_fmc(None).meets(&with_fmc(Some(2))));
     }
 
+    #[cfg(feature = "kds")]
     /// `fetch_and_verify` takes the KDS branch whenever `cert_chain` is empty,
     /// and that branch reached `AttestationReport::from_bytes` with whatever
     /// the requester sent. `from_bytes` reads `bytes[0..4]` and, for an unknown
@@ -1680,6 +1737,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kds")]
     #[test]
     fn amd_kds_vcek_url_binds_chip_id_and_reported_tcb() {
         let chip_id = [0xab; 64];
@@ -1708,6 +1766,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kds")]
     #[test]
     fn amd_kds_vcek_url_for_turin_uses_short_chip_id_and_fmc() {
         let chip_id = [0xab; 64];
@@ -1773,6 +1832,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kds")]
     #[test]
     fn amd_kds_endpoint_joins_base_url_and_relative_path() {
         assert_eq!(
@@ -1781,6 +1841,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "kds")]
     #[test]
     fn amd_kds_cert_chain_extracts_ask_pem_and_ark_pem() {
         let chain = b"-----BEGIN CERTIFICATE-----\nASK\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nARK\n-----END CERTIFICATE-----\n";
