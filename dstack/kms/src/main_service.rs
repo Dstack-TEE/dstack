@@ -1273,7 +1273,7 @@ impl KmsRpc for RpcHandler {
                         .await
                 })
                 .await
-                .map_err(|err| anyhow!("{err:#}"))?;
+                .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))?;
             self.state
                 .sign_env_pubkey_response(root, &request.app_id, cached)
         }
