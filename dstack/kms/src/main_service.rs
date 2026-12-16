@@ -412,17 +412,48 @@ impl KmsState {
         let key = (epoch, app_id);
         if let Some(cached) = self.env_encrypt_pubkeys.get(&key).await {
             self.metrics.record_cache_lookup(true);
-            return Ok(cached);
+            return self.with_fresh_env_pubkey_timestamp(epoch, &key.1, cached);
         }
         self.metrics.record_cache_lookup(false);
         let this = self.clone();
         let app_id = key.1.clone();
-        self.env_encrypt_pubkeys
-            .try_get_with(key, async move {
+        let cached = self
+            .env_encrypt_pubkeys
+            .try_get_with(key.clone(), async move {
                 this.build_app_env_encrypt_pub_key(epoch, &app_id).await
             })
             .await
-            .map_err(|err| anyhow!("{err:#}"))
+            .map_err(|err| anyhow!("{err:#}"))?;
+        self.with_fresh_env_pubkey_timestamp(epoch, &key.1, cached)
+    }
+
+    /// Legacy `signature` is epoch-stable. `signature_v1` includes a unix
+    /// timestamp; JS/Python/Go verifiers reject age over 300s, so resign on every serve.
+    fn with_fresh_env_pubkey_timestamp(
+        &self,
+        epoch: u32,
+        app_id: &[u8],
+        cached: PublicKeyResponse,
+    ) -> Result<PublicKeyResponse> {
+        let root = self.epoch_root(epoch)?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("System time before UNIX epoch")?
+            .as_secs();
+        let signature_v1 = sign_message_with_timestamp(
+            &root.k256,
+            b"dstack-env-encrypt-pubkey",
+            app_id,
+            timestamp,
+            &cached.public_key,
+        )
+        .context("Failed to sign the public key with timestamp")?;
+        Ok(PublicKeyResponse {
+            public_key: cached.public_key,
+            signature: cached.signature,
+            timestamp,
+            signature_v1,
+        })
     }
 
     async fn build_app_env_encrypt_pub_key(
@@ -435,7 +466,7 @@ impl KmsState {
             bail!("epoch-aware applications must use GetSealedEnvPubKey");
         }
         let root = self.epoch_root(epoch)?;
-        let secret = kdf::derive_dh_secret(&root.ca.key, &[&app_id[..], b"env-encrypt-key"])
+        let secret = kdf::derive_dh_secret(&root.ca.key, &[app_id, b"env-encrypt-key"])
             .context("Failed to derive env encrypt key")?;
         let secret = x25519_dalek::StaticSecret::from(secret);
         let pubkey = x25519_dalek::PublicKey::from(&secret);
@@ -3326,11 +3357,39 @@ mod tests {
             .unwrap();
             assert_eq!(again.public_key, first.public_key);
             assert_eq!(again.signature, first.signature);
+            assert!(again.timestamp >= first.timestamp);
         }
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         let metrics = state.metrics().render_prometheus();
         assert!(metrics.contains(&cache_lookups("miss", 1)), "{metrics}");
         assert!(metrics.contains(&cache_lookups("hit", 2)), "{metrics}");
+
+        let epoch = state.rpc_listener_epoch().unwrap();
+        let cache_key = (epoch, app_id.clone());
+        let mut stale = state
+            .env_encrypt_pubkeys
+            .get(&cache_key)
+            .await
+            .expect("cache should hold the first response");
+        stale.timestamp = 1;
+        stale.signature_v1 = vec![9];
+        state.env_encrypt_pubkeys.insert(cache_key, stale).await;
+        let refreshed = RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_app_env_encrypt_pub_key(AppId {
+            app_id: app_id.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(refreshed.public_key, first.public_key);
+        assert_ne!(
+            refreshed.timestamp, 1,
+            "signature_v1 must be resigned on serve"
+        );
+        assert_ne!(refreshed.signature_v1, vec![9]);
 
         tokio::time::sleep(AUTH_API_CACHE_TTL + Duration::from_millis(100)).await;
         RpcHandler {
@@ -3357,6 +3416,6 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         let metrics = state.metrics().render_prometheus();
         assert!(metrics.contains(&cache_lookups("miss", 2)), "{metrics}");
-        assert!(metrics.contains(&cache_lookups("hit", 3)), "{metrics}");
+        assert!(metrics.contains(&cache_lookups("hit", 4)), "{metrics}");
     }
 }
