@@ -266,15 +266,15 @@ impl Checker {
             // last_force stays None after a periodic (non-forced) failure, so
             // honor last_attempt + backoff there too: a 422 from periodic
             // re-registration must not immediately trigger a forced retry.
-            let due = match self.last_force {
-                Some(last) => {
-                    obs.now.saturating_sub(last) >= HANDSHAKE_TIMEOUT.max(self.backoff.delay())
-                }
-                None => match self.last_attempt {
-                    None => true,
-                    Some(last) => obs.now.saturating_sub(last) >= self.backoff.delay(),
-                },
+            let force_due = match self.last_force {
+                Some(last) => obs.now.saturating_sub(last) >= HANDSHAKE_TIMEOUT,
+                None => true,
             };
+            let backoff_due = match self.last_attempt {
+                Some(last) => obs.now.saturating_sub(last) >= self.backoff.delay(),
+                None => true,
+            };
+            let due = force_due && backoff_due;
             // Return either way. While the tunnel is dead a periodic refresh
             // is pointless, since only the forced path can rebuild it.
             return due.then_some(STALE_HANDSHAKE);
@@ -861,6 +861,27 @@ mod tests {
         );
         assert_eq!(
             checker.decide(obs(30, true, frozen)),
+            Some(STALE_HANDSHAKE),
+            "forced refresh is due once the quote delay elapses"
+        );
+    }
+
+    #[test]
+    fn previous_forced_success_still_honors_periodic_quote_backoff() {
+        let mut checker = Checker::default();
+        checker.record_kind(T0, STALE_HANDSHAKE, true, BackoffKind::Network);
+        checker.record_kind(T0 + 180, PERIODIC, false, BackoffKind::Quote);
+        assert_eq!(checker.last_force, Some(T0));
+        assert_eq!(checker.backoff.delay(), 30);
+
+        let frozen = Some(T0 - HANDSHAKE_TIMEOUT);
+        assert_eq!(
+            checker.decide(obs(T0 + 190, true, frozen)),
+            None,
+            "must not force 10s into a 30s quote cooldown"
+        );
+        assert_eq!(
+            checker.decide(obs(T0 + 210, true, frozen)),
             Some(STALE_HANDSHAKE),
             "forced refresh is due once the quote delay elapses"
         );
