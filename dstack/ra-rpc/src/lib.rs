@@ -8,8 +8,9 @@ use std::{fmt::Display, net::SocketAddr, path::PathBuf};
 
 use anyhow::Result;
 use prpc::{codec::encode_message_to_vec, server::Service as PrpcService};
-use ra_tls::attestation::AppInfo;
+use ra_tls::traits::CertExt;
 use tracing::{error, info};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 pub use ra_tls::attestation::{Attestation, VerifiedAttestation};
 
@@ -65,8 +66,25 @@ pub struct CallContext<'a, State> {
     pub state: &'a State,
     pub attestation: Option<VerifiedAttestation>,
     pub remote_endpoint: Option<RemoteEndpoint>,
-    pub remote_app_id: Option<Vec<u8>>,
-    pub remote_app_info: Option<AppInfo>,
+    pub client_cert: Option<ClientCert>,
+}
+
+/// DER of the TLS client certificate. Extensions are parsed on demand and are
+/// only as trustworthy as the issuer check of the listener that accepted it.
+#[derive(Clone)]
+pub struct ClientCert(Vec<u8>);
+
+impl ClientCert {
+    pub fn new(der: Vec<u8>) -> Self {
+        Self(der)
+    }
+}
+
+impl CertExt for ClientCert {
+    fn get_extension_der(&self, oid: &[u64]) -> Result<Option<Vec<u8>>> {
+        let (_, cert) = X509Certificate::from_der(&self.0)?;
+        cert.get_extension_der(oid)
+    }
 }
 
 /// An RPC error carrying a status code, so a failure can be reported as

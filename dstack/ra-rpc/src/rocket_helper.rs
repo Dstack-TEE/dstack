@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use ra_tls::{attestation::AttestationVerifier, traits::CertExt};
+use ra_tls::attestation::AttestationVerifier;
 use rocket::listener::unix::UnixStream;
 use rocket::listener::{Connection, Listener};
 use rocket::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -34,7 +34,7 @@ use rocket::{
 use rocket_vsock_listener::VsockEndpoint;
 use tracing::warn;
 
-use crate::{encode_error, CallContext, RemoteEndpoint, RpcCall, UnixPeerCred};
+use crate::{encode_error, CallContext, ClientCert, RemoteEndpoint, RpcCall, UnixPeerCred};
 
 pub struct RpcResponse {
     is_json: bool,
@@ -542,19 +542,6 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         .strip_prefix(method_trim_prefix.unwrap_or_default())
         .unwrap_or(method);
     let is_json = request.wants_json();
-    let info = request
-        .certificate
-        .as_ref()
-        .map(|cert| -> Result<_> {
-            let app_id = RocketCertificate(cert).get_app_id()?;
-            let app_info = RocketCertificate(cert).get_app_info()?;
-            Ok((app_id, app_info))
-        })
-        .transpose()?;
-    let (remote_app_id, remote_app_info) = match info {
-        Some((app_id, app_info)) => (app_id, app_info),
-        None => (None, None),
-    };
     let attestation = request
         .certificate
         .as_ref()
@@ -565,6 +552,7 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         (Some(quote_verifier), Some(attestation)) => {
             let pubkey = request
                 .certificate
+                .as_ref()
                 .context("certificate is missing")?
                 .public_key()
                 .raw
@@ -594,8 +582,10 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         state,
         attestation,
         remote_endpoint: request.remote_addr.cloned().map(RemoteEndpoint::from),
-        remote_app_id,
-        remote_app_info,
+        client_cert: request
+            .certificate
+            .as_ref()
+            .map(|cert| ClientCert::new(cert.as_bytes().to_vec())),
     };
     let call = Call::construct(context).context("failed to construct call")?;
     let (status_code, output) = call
@@ -606,20 +596,6 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         status: Status::new(status_code),
         body: output,
     })
-}
-
-struct RocketCertificate<'a>(&'a rocket::mtls::Certificate<'a>);
-
-impl CertExt for RocketCertificate<'_> {
-    fn get_extension_der(&self, oid: &[u64]) -> Result<Option<Vec<u8>>> {
-        let oid = x509_parser::der_parser::Oid::from(oid)
-            .ok()
-            .context("invalid oid")?;
-        let Some(ext) = self.0.extensions().iter().find(|ext| ext.oid == oid) else {
-            return Ok(None);
-        };
-        Ok(Some(ext.value.to_vec()))
-    }
 }
 
 #[cfg(all(feature = "rocket", feature = "openapi"))]
