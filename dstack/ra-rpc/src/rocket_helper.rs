@@ -34,7 +34,7 @@ use rocket::{
 use rocket_vsock_listener::VsockEndpoint;
 use tracing::warn;
 
-use crate::{encode_error, CallContext, RemoteEndpoint, RpcCall, UnixPeerCred};
+use crate::{encode_error, CallContext, PendingAttestation, RemoteEndpoint, RpcCall, UnixPeerCred};
 
 pub struct RpcResponse {
     is_json: bool,
@@ -185,6 +185,9 @@ fn unix_peer_cred(stream: &UnixStream) -> Option<UnixPeerCred> {
 #[derive(Clone)]
 pub struct QuoteVerifier {
     verifier: Arc<AttestationVerifier>,
+    /// When true, the RA-TLS client quote is extracted but not verified until a
+    /// handler calls `ensure_attested` (KMS GetAppKey / key handover).
+    lazy: bool,
 }
 
 pub mod deps {
@@ -321,7 +324,17 @@ impl<'r> FromRequest<'r> for &'r QuoteVerifier {
 
 impl QuoteVerifier {
     pub fn new(verifier: Arc<AttestationVerifier>) -> Self {
-        Self { verifier }
+        Self {
+            verifier,
+            lazy: false,
+        }
+    }
+
+    pub fn new_lazy(verifier: Arc<AttestationVerifier>) -> Self {
+        Self {
+            verifier,
+            lazy: true,
+        }
     }
 }
 
@@ -555,13 +568,13 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         Some((app_id, app_info)) => (app_id, app_info),
         None => (None, None),
     };
-    let attestation = request
+    let parsed_attestation = request
         .certificate
         .as_ref()
         .map(|cert| ra_tls::attestation::from_der(cert.as_bytes()))
         .transpose()?
         .flatten();
-    let attestation = match (request.quote_verifier, attestation) {
+    let (attestation, pending_attestation) = match (request.quote_verifier, parsed_attestation) {
         (Some(quote_verifier), Some(attestation)) => {
             let pubkey = request
                 .certificate
@@ -569,14 +582,18 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
                 .public_key()
                 .raw
                 .to_vec();
-            let verified = attestation
-                .into_v1()
-                .verify_with_ra_pubkey(&pubkey, &quote_verifier.verifier)
-                .await
-                .context("invalid quote")?;
-            Some(verified)
+            if quote_verifier.lazy {
+                (None, Some(PendingAttestation::new(attestation, pubkey)))
+            } else {
+                let verified = attestation
+                    .into_v1()
+                    .verify_with_ra_pubkey(&pubkey, &quote_verifier.verifier)
+                    .await
+                    .context("invalid quote")?;
+                (Some(verified), None)
+            }
         }
-        _ => None,
+        _ => (None, None),
     };
     let payload = match data {
         Some(data) => {
@@ -593,9 +610,10 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
     let context = CallContext {
         state,
         attestation,
+        pending_attestation,
         remote_endpoint: request.remote_addr.cloned().map(RemoteEndpoint::from),
-        remote_app_id,
-        remote_app_info,
+        cert_app_id: remote_app_id,
+        cert_app_info: remote_app_info,
     };
     let call = Call::construct(context).context("failed to construct call")?;
     let (status_code, output) = call

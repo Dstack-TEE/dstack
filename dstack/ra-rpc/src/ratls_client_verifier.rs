@@ -96,8 +96,9 @@ impl ClientCertVerifier for RaTlsClientVerifier {
         }
 
         // Only presence and decodability are checked here. The quote itself, and its
-        // binding to this certificate's public key, are verified asynchronously in
-        // `rocket_helper::handle_prpc_impl` before any handler sees the caller.
+        // binding to this certificate's public key, are verified asynchronously:
+        // eagerly in `rocket_helper::handle_prpc_impl` for gateway, and on demand
+        // in KMS `ensure_attested` when QuoteVerifier is lazy.
         match ra_tls::attestation::from_cert(&cert) {
             Ok(Some(_)) => Ok(ClientCertVerified::assertion()),
             Ok(None) => Err(rustls::Error::General(

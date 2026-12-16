@@ -22,7 +22,7 @@ use fs_err as fs;
 use k256::ecdsa::SigningKey;
 use moka::future::Cache;
 use p256::pkcs8::DecodePrivateKey;
-use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
+use ra_rpc::{CallContext, PendingAttestation, RemoteEndpoint, RpcCall};
 use ra_tls::{
     attestation::{resolve_vm_config, AttestationVerifier, TeeVariant, VerifiedAttestation},
     cert::{CaCert, CertRequest, CertSigningRequestV1, CertSigningRequestV2, Csr},
@@ -699,6 +699,7 @@ pub(crate) fn read_root_epoch(config: &KmsConfig) -> Result<u32> {
 pub struct RpcHandler {
     state: KmsState,
     attestation: Option<VerifiedAttestation>,
+    pending_attestation: Option<PendingAttestation>,
     remote_endpoint: Option<RemoteEndpoint>,
 }
 
@@ -707,6 +708,7 @@ impl RpcHandler {
         Self {
             state: context.state.clone(),
             attestation: context.attestation,
+            pending_attestation: context.pending_attestation,
             remote_endpoint: context.remote_endpoint,
         }
     }
@@ -851,12 +853,12 @@ impl RpcHandler {
     }
 
     pub(crate) async fn handover_keys(
-        self,
+        mut self,
         release: KeyRelease,
         request: GetKmsKeyRequest,
     ) -> Result<KmsKeyResponse> {
         // reject anonymous callers before the self check reaches the backend
-        let att = self.ensure_attested()?;
+        let att = self.ensure_attested().await?;
         let cached = self.self_allowed_cached(Operation::KmsExportKeys);
         self.ensure_self_allowed(Operation::KmsExportKeys)
             .await
@@ -1029,11 +1031,22 @@ impl RpcHandler {
         Ok(epoch)
     }
 
-    fn ensure_attested(&self) -> Result<&VerifiedAttestation> {
-        let Some(attestation) = &self.attestation else {
+    async fn ensure_attested(&mut self) -> Result<VerifiedAttestation> {
+        if let Some(attestation) = &self.attestation {
+            return Ok(attestation.clone());
+        }
+        let Some(pending) = self.pending_attestation.take() else {
             bail!("No attestation provided");
         };
-        Ok(attestation)
+        let verified = pending
+            .attestation()
+            .clone()
+            .into_v1()
+            .verify_with_ra_pubkey(pending.pubkey(), &self.state.attestation_verifier())
+            .await
+            .context("invalid quote")?;
+        self.attestation = Some(verified.clone());
+        Ok(verified)
     }
 
     async fn ensure_kms_allowed(
@@ -1151,12 +1164,12 @@ impl RpcHandler {
 }
 
 impl KmsRpc for RpcHandler {
-    async fn get_app_key(self, request: GetAppKeyRequest) -> Result<AppKeyResponse> {
+    async fn get_app_key(mut self, request: GetAppKeyRequest) -> Result<AppKeyResponse> {
         if request.api_version > 1 {
             bail!("Unsupported API version: {}", request.api_version);
         }
         // reject anonymous callers before the self check reaches the backend
-        let att = self.ensure_attested()?;
+        let att = self.ensure_attested().await?;
         let cached = self.self_allowed_cached(Operation::KmsServe);
         self.ensure_self_allowed(Operation::KmsServe)
             .await
@@ -2374,6 +2387,7 @@ mod tests {
         let handler = RpcHandler {
             state,
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         };
         assert_eq!(
@@ -2488,6 +2502,7 @@ mod tests {
         let handler = RpcHandler {
             state: state.clone(),
             attestation: Some(attestation),
+            pending_attestation: None,
             remote_endpoint: None,
         };
         let request = GetKmsKeyRequest {
@@ -2663,6 +2678,7 @@ mod tests {
         let handler = RpcHandler {
             state: state.clone(),
             attestation: attested.then_some(attestation),
+            pending_attestation: None,
             remote_endpoint: None,
         };
         let result = handler
@@ -2805,6 +2821,7 @@ mod tests {
         let result = RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .sign_cert(request)
@@ -2922,6 +2939,7 @@ mod tests {
         let handler = RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         };
         let result = handler
@@ -2989,6 +3007,7 @@ mod tests {
         let handler = RpcHandler {
             state: kms_state(dir.path(), &url),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         };
         let app_id = vec![0x11; 20];
@@ -3048,6 +3067,7 @@ mod tests {
         let response = RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_sealed_env_pub_key(SealedEnvPubKeyRequest {
@@ -3092,6 +3112,7 @@ mod tests {
             let result = RpcHandler {
                 state: state.clone(),
                 attestation: None,
+                pending_attestation: None,
                 remote_endpoint: None,
             }
             .get_sealed_env_pub_key(SealedEnvPubKeyRequest {
@@ -3140,6 +3161,7 @@ mod tests {
         let response = RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_temp_ca_cert()
@@ -3181,6 +3203,7 @@ mod tests {
                     RpcHandler {
                         state,
                         attestation: None,
+                        pending_attestation: None,
                         remote_endpoint: None,
                     }
                     .get_meta()
@@ -3208,6 +3231,7 @@ mod tests {
         let meta = RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_meta()
@@ -3221,6 +3245,7 @@ mod tests {
         let meta = RpcHandler {
             state,
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_meta()
@@ -3238,6 +3263,7 @@ mod tests {
         RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_meta()
@@ -3250,6 +3276,7 @@ mod tests {
         let err = RpcHandler {
             state,
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_meta()

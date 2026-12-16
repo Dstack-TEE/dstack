@@ -8,7 +8,7 @@ use std::{fmt::Display, net::SocketAddr, path::PathBuf};
 
 use anyhow::Result;
 use prpc::{codec::encode_message_to_vec, server::Service as PrpcService};
-use ra_tls::attestation::AppInfo;
+use ra_tls::attestation::{AppInfo, VersionedAttestation};
 use tracing::{error, info};
 
 pub use ra_tls::attestation::{Attestation, VerifiedAttestation};
@@ -60,13 +60,60 @@ pub enum RemoteEndpoint {
     Other(String),
 }
 
+/// RA-TLS client-certificate attestation that has not been verified yet.
+///
+/// Quote verification talks to PCCS. Handlers that do not read the client
+/// quote should leave this unverified; key-release RPCs verify on demand.
+#[derive(Clone)]
+pub struct PendingAttestation {
+    attestation: VersionedAttestation,
+    pubkey: Vec<u8>,
+}
+
+impl PendingAttestation {
+    pub fn new(attestation: VersionedAttestation, pubkey: Vec<u8>) -> Self {
+        Self {
+            attestation,
+            pubkey,
+        }
+    }
+
+    pub fn pubkey(&self) -> &[u8] {
+        &self.pubkey
+    }
+
+    pub fn attestation(&self) -> &VersionedAttestation {
+        &self.attestation
+    }
+}
+
 #[derive(Clone, bon::Builder)]
 pub struct CallContext<'a, State> {
     pub state: &'a State,
+    #[builder(default)]
     pub attestation: Option<VerifiedAttestation>,
+    #[builder(default)]
+    pub pending_attestation: Option<PendingAttestation>,
+    #[builder(default)]
     pub remote_endpoint: Option<RemoteEndpoint>,
-    pub remote_app_id: Option<Vec<u8>>,
-    pub remote_app_info: Option<AppInfo>,
+    #[builder(default)]
+    cert_app_id: Option<Vec<u8>>,
+    #[builder(default)]
+    cert_app_info: Option<AppInfo>,
+}
+
+impl<'a, State> CallContext<'a, State> {
+    /// App id from the client certificate. None until the quote is verified.
+    pub fn remote_app_id(&self) -> Option<&[u8]> {
+        self.attestation.as_ref()?;
+        self.cert_app_id.as_deref()
+    }
+
+    /// App info from the client certificate. None until the quote is verified.
+    pub fn remote_app_info(&self) -> Option<&AppInfo> {
+        self.attestation.as_ref()?;
+        self.cert_app_info.as_ref()
+    }
 }
 
 /// An RPC error carrying a status code, so a failure can be reported as
@@ -432,5 +479,24 @@ mod coded_error_tests {
         let err = outer().unwrap_err();
         assert_eq!(code_of(&err), Some(503));
         assert_eq!(format!("{err:#}"), "outer failed: db down");
+    }
+}
+
+#[cfg(test)]
+mod pending_attestation_tests {
+    use super::CallContext;
+
+    #[test]
+    fn remote_app_id_is_none_until_the_quote_is_verified() {
+        let ctx = CallContext {
+            state: &(),
+            attestation: None,
+            pending_attestation: None,
+            remote_endpoint: None,
+            cert_app_id: Some(vec![1, 2, 3]),
+            cert_app_info: None,
+        };
+        assert!(ctx.remote_app_id().is_none());
+        assert!(ctx.remote_app_info().is_none());
     }
 }
