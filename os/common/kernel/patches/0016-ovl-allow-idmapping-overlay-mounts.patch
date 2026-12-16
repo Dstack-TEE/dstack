@@ -34,16 +34,15 @@ Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/fs/overlayfs/super.c b/fs/overlayfs/super.c
-index 0e971ea97..d5a84fc89 100644
 --- a/fs/overlayfs/super.c
 +++ b/fs/overlayfs/super.c
-@@ -1578,7 +1578,7 @@ struct file_system_type ovl_fs_type = {
+@@ -1647,7 +1647,7 @@ struct file_system_type ovl_fs_type = {
  	.name			= "overlay",
  	.init_fs_context	= ovl_init_fs_context,
  	.parameters		= ovl_parameter_spec,
 -	.fs_flags		= FS_USERNS_MOUNT,
 +	.fs_flags		= FS_USERNS_MOUNT | FS_ALLOW_IDMAP,
- 	.kill_sb		= kill_anon_super,
+ 	.kill_sb		= ovl_kill_sb,
  };
  MODULE_ALIAS_FS("overlay");
 -- 
