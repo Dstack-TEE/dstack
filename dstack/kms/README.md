@@ -127,6 +127,14 @@ The self check caches this KMS's own boot info for an hour, so a change to its
 TCB status takes effect up to an hour later, and caches the backend's decision
 for a second.
 
+`GetMeta` serves a snapshot of the auth API's `GET /` body, refreshed in the
+background every 8 minutes. While a refresh fails, GetMeta keeps the last good
+copy for up to 30 minutes, then refuses. Startup, onboarding and epoch checks
+call the auth API directly and update the snapshot. `ca_cert`, `k256_pubkey` and
+`bootstrap_info` come from the root that issued the running TLS certificate, so
+they stay consistent with the listener between a `currentRootEpoch` bump and
+the restart that refreshes it.
+
 `GetAppEnvEncryptPubKey` and `GetSealedEnvPubKey` need no client certificate and
 read the app epoch from the auth backend (`/app/:appId`). The KMS caches each
 app's epoch for a second (up to 10,000 apps; failures are not cached), so

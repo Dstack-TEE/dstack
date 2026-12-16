@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -46,10 +46,16 @@ pub(crate) mod upgrade_authority;
 
 /// How long the auth API's info and this KMS's own authorization are reused.
 ///
-/// `GetMeta` and `GetAppEnvEncryptPubKey` need no client certificate, and each
-/// would otherwise cost the auth API a round of chain RPC calls. Concurrent callers share one
+/// `GetAppEnvEncryptPubKey` needs no client certificate, and would otherwise
+/// cost the auth API a round of chain RPC calls. Concurrent callers share one
 /// in-flight request. App authorization is never cached.
 const AUTH_API_CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// How often GetMeta's background refresh hits the auth API.
+const AUTH_INFO_REFRESH: Duration = Duration::from_secs(8 * 60);
+
+/// GetMeta refuses a snapshot older than this, even if the auth API is down.
+const AUTH_INFO_MAX_STALE: Duration = Duration::from_secs(30 * 60);
 
 /// Apps whose epoch is cached at once. Floods of random app IDs still reach the
 /// auth API; limit them per source in a proxy in front of the KMS.
@@ -190,11 +196,19 @@ pub struct KmsStateInner {
     attestation_verifier: Arc<AttestationVerifier>,
     self_boot_info: Cache<(), BootInfo>,
     self_allowed: Cache<Operation, AuthorizationResult>,
-    auth_api_info: Cache<(), GetInfoResponse>,
+    /// Last successful auth-API GetMeta payload, refreshed in the background.
+    auth_info: tokio::sync::RwLock<Option<AuthInfoSnapshot>>,
+    auth_info_fetch: tokio::sync::Mutex<()>,
     /// App epochs read for the unauthenticated env public key RPCs, so repeated
     /// requests for one app do not each reach the auth API.
     app_epochs: Cache<Vec<u8>, u32>,
     metrics: KmsMetrics,
+}
+
+#[derive(Clone)]
+struct AuthInfoSnapshot {
+    info: GetInfoResponse,
+    loaded_at: Instant,
 }
 
 #[derive(Default)]
@@ -330,7 +344,8 @@ impl KmsState {
                     .time_to_live(SELF_BOOT_INFO_TTL)
                     .build(),
                 self_allowed: short_lived_cache(4),
-                auth_api_info: short_lived_cache(1),
+                auth_info: tokio::sync::RwLock::new(None),
+                auth_info_fetch: tokio::sync::Mutex::new(()),
                 app_epochs: short_lived_cache(APP_EPOCH_CACHE_CAPACITY),
                 metrics: KmsMetrics::default(),
             }),
@@ -354,6 +369,84 @@ impl KmsState {
         self.inner.attestation_verifier.clone()
     }
 
+    pub(crate) async fn seed_auth_info(&self, info: GetInfoResponse) {
+        *self.auth_info.write().await = Some(AuthInfoSnapshot {
+            info,
+            loaded_at: Instant::now(),
+        });
+    }
+
+    /// Live auth-API read; updates the GetMeta snapshot on success.
+    /// `force` always talks to the auth API (startup, onboarding, epoch checks).
+    async fn fetch_auth_info(&self, force: bool) -> Result<GetInfoResponse> {
+        let _guard = self.auth_info_fetch.lock().await;
+        if !force {
+            if let Some(snap) = self.auth_info.read().await.as_ref() {
+                if snap.loaded_at.elapsed() < AUTH_INFO_REFRESH {
+                    return Ok(snap.info.clone());
+                }
+            }
+        }
+        let info = self.config.auth_api.get_info().await?;
+        *self.auth_info.write().await = Some(AuthInfoSnapshot {
+            info: info.clone(),
+            loaded_at: Instant::now(),
+        });
+        Ok(info)
+    }
+
+    /// GetMeta path: serve a recent snapshot, refresh when stale, keep the last
+    /// good copy while the auth API fails, refuse past [`AUTH_INFO_MAX_STALE`].
+    async fn get_meta_auth_info(&self) -> Result<GetInfoResponse> {
+        let snap = self.auth_info.read().await.clone();
+        if let Some(snap) = snap {
+            if snap.loaded_at.elapsed() < AUTH_INFO_REFRESH {
+                return Ok(snap.info);
+            }
+            let age = snap.loaded_at.elapsed();
+            match self.fetch_auth_info(false).await {
+                Ok(info) => Ok(info),
+                Err(err) if age < AUTH_INFO_MAX_STALE => {
+                    warn!("serving last auth info: {err:#}");
+                    Ok(snap.info)
+                }
+                Err(err) => Err(err).context("auth info is too stale to serve"),
+            }
+        } else {
+            self.fetch_auth_info(false).await
+        }
+    }
+
+    /// The root that issued the running TLS certificate. GetMeta's key material
+    /// follows that listener, not a chain-read current epoch.
+    fn rpc_listener_root(&self) -> Result<&RootKeys> {
+        self.keyring
+            .roots
+            .iter()
+            .find(|root| root.ca.key.public_key_der() == self.rpc_ca_pubkey)
+            .context("no root matches the running TLS listener")
+    }
+
+    pub(crate) fn spawn_auth_info_refresh(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(AUTH_INFO_REFRESH).await;
+                if let Err(err) = state.fetch_auth_info(true).await {
+                    warn!("auth info refresh failed: {err:#}");
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    async fn age_auth_info(&self, age: Duration) {
+        let mut guard = self.auth_info.write().await;
+        if let Some(snap) = guard.as_mut() {
+            snap.loaded_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        }
+    }
+
     fn epoch_root(&self, epoch: u32) -> Result<&RootKeys> {
         self.keyring
             .roots
@@ -366,11 +459,7 @@ impl KmsState {
     }
 
     async fn current_epoch_from_info(&self) -> Result<u32> {
-        let info = self
-            .auth_api_info
-            .try_get_with((), self.config.auth_api.get_info())
-            .await
-            .map_err(|err| anyhow!("{err:#}"))?;
+        let info = self.fetch_auth_info(true).await?;
         self.keyring.servable_epoch(info.root_epochs)
     }
 
@@ -413,19 +502,24 @@ impl KmsState {
 /// Wait for the registered current roots to issue the RPC certificate at startup.
 /// An epoch-0 keyring may start while the info endpoint is unreachable, but
 /// key release still requires an authorization result with registered roots.
-pub(crate) async fn wait_for_servable_epoch(config: &KmsConfig, keyring: &Keyring) -> u32 {
+pub(crate) async fn wait_for_servable_epoch(
+    config: &KmsConfig,
+    keyring: &Keyring,
+) -> (u32, Option<GetInfoResponse>) {
     const RETRY: Duration = Duration::from_secs(10);
     loop {
-        let result = match config.auth_api.get_info().await {
-            Ok(info) => keyring.servable_epoch(info.root_epochs),
+        match config.auth_api.get_info().await {
+            Ok(info) => match keyring.servable_epoch(info.root_epochs) {
+                Ok(epoch) => return (epoch, Some(info)),
+                Err(err) => {
+                    warn!("not serving yet: {err:#}; retrying in {}s", RETRY.as_secs());
+                    tokio::time::sleep(RETRY).await;
+                }
+            },
             Err(err) if keyring.latest() == 0 => {
                 warn!("skipping the root epoch check: {err:#}");
-                return 0;
+                return (0, None);
             }
-            Err(err) => Err(err.context("failed to read the current root epoch")),
-        };
-        match result {
-            Ok(epoch) => return epoch,
             Err(err) => {
                 warn!("not serving yet: {err:#}; retrying in {}s", RETRY.as_secs());
                 tokio::time::sleep(RETRY).await;
@@ -1129,14 +1223,8 @@ impl KmsRpc for RpcHandler {
     }
 
     async fn get_meta(self) -> Result<GetMetaResponse> {
-        let info = self
-            .state
-            .auth_api_info
-            .try_get_with((), self.state.config.auth_api.get_info())
-            .await
-            .map_err(|err| anyhow!("{err:#}"))?;
-        let epoch = self.state.keyring.servable_epoch(info.root_epochs)?;
-        let root = self.state.epoch_root(epoch)?;
+        let info = self.state.get_meta_auth_info().await?;
+        let root = self.state.rpc_listener_root()?;
         let k256_pubkey = root.k256.verifying_key().to_sec1_bytes().to_vec();
         let bootstrap_info = (!root.attestation.is_empty()).then(|| BootstrapResponse {
             ca_pubkey: root.ca.key.public_key_der(),
@@ -3026,5 +3114,64 @@ mod tests {
             upstream_requests.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[rocket::async_test]
+    async fn get_meta_keeps_the_last_good_auth_info_while_the_backend_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, server) =
+            upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO), (503, "down")]);
+        let state = kms_state(dir.path(), &url);
+        let meta = RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_meta()
+        .await
+        .unwrap();
+        assert_eq!(meta.chain_id, Some(1));
+        state
+            .age_auth_info(AUTH_INFO_REFRESH + Duration::from_secs(1))
+            .await;
+        let meta = RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_meta()
+        .await
+        .unwrap();
+        assert_eq!(meta.chain_id, Some(1));
+        let _ = server.join();
+    }
+
+    #[rocket::async_test]
+    async fn get_meta_refuses_auth_info_past_max_staleness() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, server) =
+            upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO), (503, "down")]);
+        let state = kms_state(dir.path(), &url);
+        RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_meta()
+        .await
+        .unwrap();
+        state
+            .age_auth_info(AUTH_INFO_MAX_STALE + Duration::from_secs(1))
+            .await;
+        let err = RpcHandler {
+            state,
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_meta()
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("too stale"), "{err:#}");
+        let _ = server.join();
     }
 }
