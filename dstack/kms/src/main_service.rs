@@ -209,8 +209,17 @@ pub struct KmsStateInner {
     /// requests for one app do not each reach the auth API.
     app_epochs: Cache<Vec<u8>, u32>,
     /// Successful legacy env encrypt pubkeys, keyed by (served root epoch, app_id).
-    env_encrypt_pubkeys: Cache<(u32, Vec<u8>), PublicKeyResponse>,
+    /// Timestamped `signature_v1` is signed on every serve, not stored.
+    env_encrypt_pubkeys: Cache<(u32, Vec<u8>), CachedEnvEncryptPubKey>,
     metrics: KmsMetrics,
+}
+
+/// Epoch-stable material for `GetAppEnvEncryptPubKey`. `signature_v1` is not
+/// stored: JS/Python/Go verifiers reject timestamps older than 300s.
+#[derive(Clone)]
+struct CachedEnvEncryptPubKey {
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -399,41 +408,60 @@ impl KmsState {
             .context("no root matches the running TLS listener")
     }
 
-    async fn app_env_encrypt_pub_key(&self, app_id: &[u8]) -> Result<PublicKeyResponse> {
-        self.cached_app_env_encrypt_pub_key(self.rpc_listener_epoch()?, app_id.to_vec())
-            .await
-    }
-
     async fn cached_app_env_encrypt_pub_key(
         &self,
         epoch: u32,
         app_id: Vec<u8>,
     ) -> Result<PublicKeyResponse> {
-        let key = (epoch, app_id);
-        if let Some(cached) = self.env_encrypt_pubkeys.get(&key).await {
-            self.metrics.record_cache_lookup(true);
-            return self.with_fresh_env_pubkey_timestamp(epoch, &key.1, cached);
+        if let Some(response) = self.cached_env_encrypt_pub_key(epoch, &app_id).await? {
+            return Ok(response);
         }
+        self.fill_env_encrypt_pub_key(epoch, app_id).await
+    }
+
+    async fn cached_env_encrypt_pub_key(
+        &self,
+        epoch: u32,
+        app_id: &[u8],
+    ) -> Result<Option<PublicKeyResponse>> {
+        let Some(cached) = self
+            .env_encrypt_pubkeys
+            .get(&(epoch, app_id.to_vec()))
+            .await
+        else {
+            return Ok(None);
+        };
+        self.metrics.record_cache_lookup(true);
+        self.with_fresh_env_pubkey_timestamp(epoch, app_id, cached)
+            .map(Some)
+    }
+
+    async fn fill_env_encrypt_pub_key(
+        &self,
+        epoch: u32,
+        app_id: Vec<u8>,
+    ) -> Result<PublicKeyResponse> {
         self.metrics.record_cache_lookup(false);
         let this = self.clone();
-        let app_id = key.1.clone();
+        let cached_app_id = app_id.clone();
         let cached = self
             .env_encrypt_pubkeys
-            .try_get_with(key.clone(), async move {
-                this.build_app_env_encrypt_pub_key(epoch, &app_id).await
+            .try_get_with((epoch, app_id.clone()), async move {
+                this.build_app_env_encrypt_pub_key(epoch, &cached_app_id)
+                    .await
             })
             .await
             .map_err(|err| anyhow!("{err:#}"))?;
-        self.with_fresh_env_pubkey_timestamp(epoch, &key.1, cached)
+        self.with_fresh_env_pubkey_timestamp(epoch, &app_id, cached)
     }
 
-    /// Legacy `signature` is epoch-stable. `signature_v1` includes a unix
-    /// timestamp; JS/Python/Go verifiers reject age over 300s, so resign on every serve.
+    /// Legacy `signature` is epoch-stable. `signature_v1` is signed here so a
+    /// 10-minute cache cannot serve a timestamp older than the 300s SDK limit.
     fn with_fresh_env_pubkey_timestamp(
         &self,
         epoch: u32,
         app_id: &[u8],
-        cached: PublicKeyResponse,
+        cached: CachedEnvEncryptPubKey,
     ) -> Result<PublicKeyResponse> {
         let root = self.epoch_root(epoch)?;
         let timestamp = std::time::SystemTime::now()
@@ -460,7 +488,7 @@ impl KmsState {
         &self,
         epoch: u32,
         app_id: &[u8],
-    ) -> Result<PublicKeyResponse> {
+    ) -> Result<CachedEnvEncryptPubKey> {
         let app_epoch = self.app_epoch(app_id).await?;
         if app_epoch != 0 {
             bail!("epoch-aware applications must use GetSealedEnvPubKey");
@@ -470,14 +498,7 @@ impl KmsState {
             .context("Failed to derive env encrypt key")?;
         let secret = x25519_dalek::StaticSecret::from(secret);
         let pubkey = x25519_dalek::PublicKey::from(&secret);
-
         let public_key = pubkey.to_bytes().to_vec();
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .context("System time before UNIX epoch")?
-            .as_secs();
-
-        // Legacy signature (without timestamp) for backward compatibility
         let signature = sign_message(
             &root.k256,
             b"dstack-env-encrypt-pubkey",
@@ -485,22 +506,9 @@ impl KmsState {
             &public_key,
         )
         .context("Failed to sign the public key")?;
-
-        // New signature with timestamp to prevent replay attacks
-        let signature_v1 = sign_message_with_timestamp(
-            &root.k256,
-            b"dstack-env-encrypt-pubkey",
-            app_id,
-            timestamp,
-            &public_key,
-        )
-        .context("Failed to sign the public key with timestamp")?;
-
-        Ok(PublicKeyResponse {
+        Ok(CachedEnvEncryptPubKey {
             public_key,
             signature,
-            timestamp,
-            signature_v1,
         })
     }
 
@@ -1258,7 +1266,28 @@ impl KmsRpc for RpcHandler {
 
     async fn get_app_env_encrypt_pub_key(self, request: AppId) -> Result<PublicKeyResponse> {
         ensure_app_id_len(&request.app_id)?;
-        let result = self.state.app_env_encrypt_pub_key(&request.app_id).await;
+        let result = async {
+            let epoch = self.state.rpc_listener_epoch()?;
+            if let Some(cached) = self
+                .state
+                .cached_env_encrypt_pub_key(epoch, &request.app_id)
+                .await?
+            {
+                return Ok(cached);
+            }
+            // Hits skip the chain. A miss still self-checks (when enforcement
+            // is on) so a revoked KMS or a currentRootEpoch bump is noticed
+            // within the 10-minute TTL.
+            if self.state.config.enforce_self_authorization {
+                self.ensure_self_allowed(Operation::KmsServe)
+                    .await
+                    .context("KMS self authorization failed")?;
+            }
+            self.state
+                .fill_env_encrypt_pub_key(self.state.rpc_listener_epoch()?, request.app_id.clone())
+                .await
+        }
+        .await;
         self.audit_env_pubkey("app_env_encrypt_pubkey", &request.app_id, &result);
         result
     }
@@ -3364,33 +3393,6 @@ mod tests {
         assert!(metrics.contains(&cache_lookups("miss", 1)), "{metrics}");
         assert!(metrics.contains(&cache_lookups("hit", 2)), "{metrics}");
 
-        let epoch = state.rpc_listener_epoch().unwrap();
-        let cache_key = (epoch, app_id.clone());
-        let mut stale = state
-            .env_encrypt_pubkeys
-            .get(&cache_key)
-            .await
-            .expect("cache should hold the first response");
-        stale.timestamp = 1;
-        stale.signature_v1 = vec![9];
-        state.env_encrypt_pubkeys.insert(cache_key, stale).await;
-        let refreshed = RpcHandler {
-            state: state.clone(),
-            attestation: None,
-            remote_endpoint: None,
-        }
-        .get_app_env_encrypt_pub_key(AppId {
-            app_id: app_id.clone(),
-        })
-        .await
-        .unwrap();
-        assert_eq!(refreshed.public_key, first.public_key);
-        assert_ne!(
-            refreshed.timestamp, 1,
-            "signature_v1 must be resigned on serve"
-        );
-        assert_ne!(refreshed.signature_v1, vec![9]);
-
         tokio::time::sleep(AUTH_API_CACHE_TTL + Duration::from_millis(100)).await;
         RpcHandler {
             state: state.clone(),
@@ -3416,6 +3418,6 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         let metrics = state.metrics().render_prometheus();
         assert!(metrics.contains(&cache_lookups("miss", 2)), "{metrics}");
-        assert!(metrics.contains(&cache_lookups("hit", 4)), "{metrics}");
+        assert!(metrics.contains(&cache_lookups("hit", 3)), "{metrics}");
     }
 }
