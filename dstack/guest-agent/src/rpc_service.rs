@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cert_client::CertRequestClient;
+use cert_client::{kms_failure_kind, CertRequestClient, ErrorBackoff, KmsFailureKind};
 use dstack_attest::default_verifier;
 use dstack_guest_agent_rpc::v0::{
     dstack_guest_server::{DstackGuestRpc, DstackGuestServer},
@@ -122,6 +122,12 @@ impl AppRoot {
     }
 }
 
+#[derive(Default)]
+struct SignCertBackoff {
+    quote: ErrorBackoff,
+    deny: ErrorBackoff,
+}
+
 struct AppStateInner {
     config: Config,
     keys: AppKeys,
@@ -135,6 +141,10 @@ struct AppStateInner {
     demo_cert: tokio::sync::OnceCell<String>,
     /// When the last demo-cert request failed; held while one is running.
     demo_cert_last_failure: tokio::sync::Mutex<Option<Instant>>,
+    /// SignCert backoff. Quote verdicts and denials each have one slot for the
+    /// whole CVM, so a subject name cannot collide with the quote slot or dodge
+    /// the throttle.
+    sign_cert_backoff: Mutex<SignCertBackoff>,
     platform: Arc<dyn PlatformBackend>,
     /// Present only when the app opted into health gating; see `health`.
     health: Option<Arc<crate::health::HealthMonitor>>,
@@ -226,12 +236,41 @@ impl AppStateInner {
         }
     }
 
+    fn sign_cert_backoff_lock(&self) -> std::sync::MutexGuard<'_, SignCertBackoff> {
+        self.sign_cert_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check_sign_cert_backoff(&self) -> Result<()> {
+        let backoff = self.sign_cert_backoff_lock();
+        backoff.quote.check()?;
+        backoff.deny.check()
+    }
+
+    fn record_sign_cert_success(&self) {
+        *self.sign_cert_backoff_lock() = SignCertBackoff::default();
+    }
+
+    fn record_sign_cert_failure(&self, err: &anyhow::Error) {
+        let Some(kind) = kms_failure_kind(err) else {
+            return;
+        };
+        let mut backoff = self.sign_cert_backoff_lock();
+        match kind {
+            KmsFailureKind::InvalidQuote => backoff.quote.record_failure(err),
+            KmsFailureKind::Denied => backoff.deny.record_failure(err),
+        }
+    }
+
     async fn issue_cert(
         &self,
         key: &KeyPair,
         config: CertConfigV2,
         wire: AttestationWire,
     ) -> Result<Vec<String>> {
+        self.check_sign_cert_backoff()
+            .context("Failed to sign the CSR")?;
         let pubkey = key.public_key_der();
         let attested = pubkey.clone();
         let attestation = wire.apply(
@@ -246,10 +285,16 @@ impl AppStateInner {
             attestation,
         };
         let signature = csr.signed_by(key).context("Failed to sign the CSR")?;
-        self.cert_client
-            .sign_csr(&csr, &signature)
-            .await
-            .context("Failed to sign the CSR")
+        match self.cert_client.sign_csr(&csr, &signature).await {
+            Ok(chain) => {
+                self.record_sign_cert_success();
+                Ok(chain)
+            }
+            Err(err) => {
+                self.record_sign_cert_failure(&err);
+                Err(err).context("Failed to sign the CSR")
+            }
+        }
     }
 
     async fn request_demo_cert(&self) -> Result<String> {
@@ -360,6 +405,7 @@ impl AppState {
                 historical_roots: Default::default(),
                 demo_cert: Default::default(),
                 demo_cert_last_failure: Default::default(),
+                sign_cert_backoff: Mutex::new(SignCertBackoff::default()),
                 vm_config,
                 platform,
                 health,
@@ -1618,6 +1664,7 @@ pNs85uhOZE8z2jr8Pg==
             historical_roots: Default::default(),
             demo_cert: Default::default(),
             demo_cert_last_failure: Default::default(),
+            sign_cert_backoff: Mutex::new(SignCertBackoff::default()),
             platform: Arc::new(TestSimulatorPlatform {
                 attestation: {
                     let fixture = VersionedAttestation::from_bytes(

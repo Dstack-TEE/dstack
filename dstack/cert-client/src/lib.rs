@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use dstack_kms_rpc::{kms_client::KmsClient, AppKeyResponse, GetAppKeyRequest, SignCertRequest};
@@ -33,6 +34,115 @@ fn local_ca_app_info(attestation: &VersionedAttestation) -> Option<AppInfo> {
 }
 
 const KMS_RPC_CERT_USAGE: &str = "kms:rpc";
+
+const DETERMINISTIC_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
+const QUOTE_BACKOFF_CAP: Duration = Duration::from_secs(60 * 60);
+/// Aligns with the KMS denial negative-cache TTL so a later allow is not
+/// hidden for an hour.
+const DENIAL_BACKOFF_CAP: Duration = Duration::from_secs(3 * 60);
+
+/// A KMS failure that will not succeed without a guest or policy change.
+///
+/// Matched on the HTTP status the KMS attaches, not on error text. Transient
+/// failures (PCCS, chain RPC) are 503 and are not deterministic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KmsFailureKind {
+    Denied,
+    InvalidQuote,
+}
+
+impl KmsFailureKind {
+    fn cap(self) -> Duration {
+        match self {
+            Self::Denied => DENIAL_BACKOFF_CAP,
+            Self::InvalidQuote => QUOTE_BACKOFF_CAP,
+        }
+    }
+
+    /// Retry cap in seconds for the gateway checker, which works in wall-clock seconds.
+    pub fn retry_cap_secs(self) -> i64 {
+        self.cap().as_secs() as i64
+    }
+}
+
+/// Classify a KMS RPC error from its status code. Unknown statuses, including
+/// transport failures with no status, are retryable.
+pub fn kms_failure_kind(err: &anyhow::Error) -> Option<KmsFailureKind> {
+    let status = err.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<ra_rpc::RpcStatusError>()
+            .map(|e| e.status)
+    })?;
+    match status {
+        ra_rpc::CODE_FORBIDDEN => Some(KmsFailureKind::Denied),
+        ra_rpc::CODE_UNPROCESSABLE => Some(KmsFailureKind::InvalidQuote),
+        _ => None,
+    }
+}
+
+/// True for quote verdicts and policy denials. Used by the gateway checker.
+pub fn is_deterministic_kms_failure(err: &anyhow::Error) -> bool {
+    kms_failure_kind(err).is_some()
+}
+
+/// Exponential backoff for repeating deterministic KMS failures.
+/// Network errors leave the delay unchanged so the caller keeps its current cadence.
+#[derive(Debug, Default)]
+pub struct ErrorBackoff {
+    next_attempt: Option<Instant>,
+    delay: Duration,
+    last_error: Option<String>,
+}
+
+impl ErrorBackoff {
+    /// Fail immediately while a deterministic error is still cooling down.
+    pub fn check(&self) -> Result<()> {
+        if let Some(until) = self.next_attempt {
+            if Instant::now() < until {
+                let reason = self
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("kms request delayed after a deterministic error");
+                bail!("{reason}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_success(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn record_failure(&mut self, err: &anyhow::Error) {
+        let Some(kind) = kms_failure_kind(err) else {
+            return;
+        };
+        let cap = kind.cap();
+        let now = Instant::now();
+        self.last_error = Some(truncate_error(err));
+        if self.next_attempt.is_some_and(|until| now < until) {
+            return;
+        }
+        let delay = if self.delay.is_zero() {
+            DETERMINISTIC_BACKOFF_INITIAL.min(cap)
+        } else {
+            self.delay.min(cap)
+        };
+        self.next_attempt = Some(now + delay);
+        self.delay = delay.saturating_mul(2).min(cap);
+    }
+
+    #[cfg(test)]
+    fn next_step(&self) -> Duration {
+        self.delay
+    }
+}
+
+fn truncate_error(err: &anyhow::Error) -> String {
+    let msg = format!("{err:#}");
+    let end = msg.floor_char_boundary(128);
+    msg[..end].to_string()
+}
 
 /// The KMS root also anchors every per-app CA, whose leaves may carry any
 /// hostname an app asks for, so pinning the root alone accepts any app's
@@ -947,5 +1057,60 @@ mod tests {
             .await
             .expect("the KMS's own certificate must be accepted");
         assert_eq!(ca_cert, "served ca cert");
+    }
+
+    fn status_err(status: u16) -> anyhow::Error {
+        anyhow::Error::new(ra_rpc::RpcStatusError { status }).context("Request failed with status")
+    }
+
+    #[test]
+    fn deterministic_kms_failures_match_status_codes_not_text() {
+        assert_eq!(
+            kms_failure_kind(&status_err(ra_rpc::CODE_UNPROCESSABLE)),
+            Some(KmsFailureKind::InvalidQuote)
+        );
+        assert_eq!(
+            kms_failure_kind(&status_err(ra_rpc::CODE_FORBIDDEN)),
+            Some(KmsFailureKind::Denied)
+        );
+        assert!(kms_failure_kind(&status_err(ra_rpc::CODE_UNAVAILABLE)).is_none());
+        assert!(kms_failure_kind(&anyhow::anyhow!(
+            "invalid quote: V1 runtime event name \"tee-proxy:heads\" must not contain ':'"
+        ))
+        .is_none());
+        assert!(kms_failure_kind(&anyhow::anyhow!(
+            "HTTP status server error (502 Bad Gateway)"
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn deterministic_backoff_blocks_until_the_delay_elapses() {
+        let mut backoff = ErrorBackoff::default();
+        backoff.check().unwrap();
+        backoff.record_failure(&anyhow::anyhow!("connection refused"));
+        backoff.check().unwrap();
+        backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
+        let err = backoff.check().unwrap_err();
+        assert!(err.to_string().contains("status"));
+        backoff.record_success();
+        backoff.check().unwrap();
+    }
+
+    #[test]
+    fn concurrent_failures_in_one_window_do_not_escalate() {
+        let mut backoff = ErrorBackoff::default();
+        backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
+        let step = backoff.next_step();
+        for _ in 0..8 {
+            backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
+        }
+        assert_eq!(backoff.next_step(), step);
+    }
+
+    #[test]
+    fn retry_cap_secs_are_three_minutes_and_one_hour() {
+        assert_eq!(KmsFailureKind::Denied.retry_cap_secs(), 3 * 60);
+        assert_eq!(KmsFailureKind::InvalidQuote.retry_cap_secs(), 60 * 60);
     }
 }
