@@ -32,6 +32,7 @@ COPY --chmod=0644 ./shared/pinned-packages.txt /build/
 WORKDIR /build
 RUN ./pin-packages.sh ./pinned-packages.txt && \
     apt-get update -o APT::Update::Error-Mode=any && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
     git \
     wireguard-tools \
