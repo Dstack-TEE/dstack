@@ -90,28 +90,31 @@ impl PendingAttestation {
 #[derive(Clone, bon::Builder)]
 pub struct CallContext<'a, State> {
     pub state: &'a State,
-    #[builder(default)]
     pub attestation: Option<VerifiedAttestation>,
-    #[builder(default)]
     pub pending_attestation: Option<PendingAttestation>,
-    #[builder(default)]
     pub remote_endpoint: Option<RemoteEndpoint>,
-    #[builder(default)]
     cert_app_id: Option<Vec<u8>>,
-    #[builder(default)]
     cert_app_info: Option<AppInfo>,
 }
 
 impl<'a, State> CallContext<'a, State> {
-    /// App id from the client certificate. None until the quote is verified.
+    /// App id from the client certificate.
+    ///
+    /// Hidden while a quote is pending verification (lazy KMS path). A
+    /// KMS-issued cert with no quote still exposes the extension, which
+    /// gateway RegisterCvm needs.
     pub fn remote_app_id(&self) -> Option<&[u8]> {
-        self.attestation.as_ref()?;
+        if self.pending_attestation.is_some() && self.attestation.is_none() {
+            return None;
+        }
         self.cert_app_id.as_deref()
     }
 
-    /// App info from the client certificate. None until the quote is verified.
+    /// App info from the client certificate. Same rule as [`Self::remote_app_id`].
     pub fn remote_app_info(&self) -> Option<&AppInfo> {
-        self.attestation.as_ref()?;
+        if self.pending_attestation.is_some() && self.attestation.is_none() {
+            return None;
+        }
         self.cert_app_info.as_ref()
     }
 }
@@ -487,7 +490,7 @@ mod pending_attestation_tests {
     use super::CallContext;
 
     #[test]
-    fn remote_app_id_is_none_until_the_quote_is_verified() {
+    fn kms_issued_cert_app_id_is_visible_without_a_quote() {
         let ctx = CallContext {
             state: &(),
             attestation: None,
@@ -496,7 +499,6 @@ mod pending_attestation_tests {
             cert_app_id: Some(vec![1, 2, 3]),
             cert_app_info: None,
         };
-        assert!(ctx.remote_app_id().is_none());
-        assert!(ctx.remote_app_info().is_none());
+        assert_eq!(ctx.remote_app_id(), Some(&[1, 2, 3][..]));
     }
 }

@@ -864,9 +864,9 @@ impl RpcHandler {
             .await
             .context("KMS self authorization failed")?;
         let auth_api = &self.state.config.auth_api;
-        let info = auth_api.boot_info(att, false, &request.vm_config).await?;
+        let info = auth_api.boot_info(&att, false, &request.vm_config).await?;
         let result = async {
-            self.ensure_kms_allowed(att, &info, &request.vm_config, &request.launch_ticket)
+            self.ensure_kms_allowed(&att, &info, &request.vm_config, &request.launch_ticket)
                 .await?;
             ensure_key_release_allowed(&info, (&self.state.config).into())
         }
@@ -1175,7 +1175,7 @@ impl KmsRpc for RpcHandler {
             .await
             .context("KMS self authorization failed")?;
         let auth_api = &self.state.config.auth_api;
-        let boot_info = auth_api.boot_info(att, false, &request.vm_config).await?;
+        let boot_info = auth_api.boot_info(&att, false, &request.vm_config).await?;
         let result = async {
             let BootConfig {
                 boot_info,
@@ -1184,7 +1184,7 @@ impl KmsRpc for RpcHandler {
                 app_epoch,
             } = self
                 .ensure_app_attestation_allowed(
-                    att,
+                    &att,
                     boot_info.clone(),
                     &request.vm_config,
                     &request.launch_ticket,

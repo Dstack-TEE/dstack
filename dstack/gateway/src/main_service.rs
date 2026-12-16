@@ -3070,10 +3070,12 @@ impl RpcCall<Proxy> for RpcHandler {
     type PrpcService = GatewayServer<Self>;
 
     fn construct(context: CallContext<'_, Proxy>) -> Result<Self> {
+        let remote_app_id = context.remote_app_id().map(|id| id.to_vec());
+        let remote_app_info = context.remote_app_info().cloned();
         Ok(RpcHandler {
             remote_endpoint: context.remote_endpoint,
-            remote_app_id: context.remote_app_id().map(|id| id.to_vec()),
-            remote_app_info: context.remote_app_info().cloned(),
+            remote_app_id,
+            remote_app_info,
             attestation: context.attestation,
             state: context.state.clone(),
         })
