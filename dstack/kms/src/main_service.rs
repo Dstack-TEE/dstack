@@ -23,8 +23,8 @@ use k256::ecdsa::SigningKey;
 use moka::future::Cache;
 use p256::pkcs8::DecodePrivateKey;
 use ra_rpc::{
-    CallContext, ClientAttestation, ErrorExt, RemoteEndpoint, RpcCall, CODE_UNAVAILABLE,
-    CODE_UNPROCESSABLE,
+    CallContext, ClientAttestation, ErrorExt, RemoteEndpoint, RpcCall, CODE_FORBIDDEN,
+    CODE_UNAVAILABLE, CODE_UNPROCESSABLE,
 };
 use ra_tls::{
     attestation::{
@@ -570,7 +570,8 @@ impl KmsState {
         requested: Option<u32>,
     ) -> Result<u32> {
         if !result.authorized {
-            bail!("Authorization denied: {}", result.rejection_reason);
+            return Err(anyhow!("Authorization denied: {}", result.rejection_reason)
+                .with_code(CODE_FORBIDDEN));
         }
         let current = if self.config.auth_api.is_dev() {
             self.keyring.latest()
@@ -1373,13 +1374,23 @@ impl KmsRpc for RpcHandler {
             }
             _ => bail!("Unsupported API version: {}", request.api_version),
         };
-        let attestation = csr
+        let attestation = match csr
             .attestation
             .clone()
             .into_v1()
             .verify_with_ra_pubkey(&csr.pubkey, &self.state.attestation_verifier)
             .await
-            .context("Quote verification failed")?;
+        {
+            Ok(verified) => verified,
+            Err(err) if quote_is_verdict(&err) => {
+                return Err(err.context("invalid quote").with_code(CODE_UNPROCESSABLE));
+            }
+            Err(err) => {
+                return Err(err
+                    .context("quote verification unavailable")
+                    .with_code(CODE_UNAVAILABLE));
+            }
+        };
         let cached = self.self_allowed_cached(Operation::KmsServe);
         self.ensure_self_allowed(Operation::KmsServe)
             .await
