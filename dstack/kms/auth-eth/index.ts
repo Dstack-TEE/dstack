@@ -9,6 +9,7 @@ import { HTTPException } from 'hono/http-exception';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { BaseError, createPublicClient, custom, http, keccak256, toBytes, zeroAddress, type Address, type Hex } from 'viem';
+import { metrics } from './metrics';
 
 // zod schemas for validation - compatible with original fastify implementation
 const boundedHex = (bytes: number, description: string) =>
@@ -349,6 +350,7 @@ export class EthereumBackend {
   private client: ReturnType<typeof createPublicClient>;
   private kmsContractAddr: Address;
   private expectedChainId?: number;
+  private cachedChainId?: number;
   readonly blockTag: BlockTag;
   readonly finalityConfirmations: bigint;
   readonly maxBlockAge?: number;
@@ -374,10 +376,7 @@ export class EthereumBackend {
   /// they fail rather than follow a reorg. An RPC that does not support the
   /// tag fails closed.
   async resolveBlock(tag: BlockTag = this.blockTag, confirmations = this.finalityConfirmations): Promise<Snapshot> {
-    const chainId = await this.client.getChainId();
-    if (this.expectedChainId !== undefined && chainId !== this.expectedChainId) {
-      throw new BaseError('authorization backend chain ID mismatch');
-    }
+    await this.getChainId();
     const tip = await this.client.getBlock({ blockTag: tag });
     if (tip.number === null || tip.number < confirmations) {
       throw new BaseError('authorization backend has not reached configured finality');
@@ -585,8 +584,21 @@ export class EthereumBackend {
   }
 
   async getChainId(): Promise<number> {
-    const chainId = await this.client.getChainId();
-    return Number(chainId);
+    if (this.cachedChainId !== undefined) {
+      metrics.observeCache('chainId', 'hit');
+      return this.cachedChainId;
+    }
+    metrics.observeCache('chainId', 'miss');
+    const chainId = Number(await this.client.getChainId());
+    if (this.expectedChainId !== undefined && chainId !== this.expectedChainId) {
+      throw new BaseError('authorization backend chain ID mismatch');
+    }
+    this.cachedChainId = chainId;
+    return chainId;
+  }
+
+  resetCaches() {
+    this.cachedChainId = undefined;
   }
 
   async getAppImplementation(block?: Snapshot): Promise<string> {
@@ -650,16 +662,29 @@ const expectedChainId = parseNonNegativeInteger('ETH_CHAIN_ID', process.env.ETH_
 const finalityConfirmations = BigInt(
   parseNonNegativeInteger('ETH_FINALITY_CONFIRMATIONS', process.env.ETH_FINALITY_CONFIRMATIONS) ?? 0,
 );
+function instrumentRpc(origin: string, request: RpcProvider['request']): RpcProvider['request'] {
+  return async (args) => {
+    const started = performance.now();
+    try {
+      const result = await request(args);
+      metrics.observeRpc(args.method, origin, 'ok', (performance.now() - started) / 1000);
+      return result;
+    } catch (err) {
+      metrics.observeRpc(args.method, origin, 'error', (performance.now() - started) / 1000);
+      throw err;
+    }
+  };
+}
 const client = createPublicClient({
   transport: quorumTransport(rpc.urls.map((url, i) => ({
     origin: rpc.origins[i],
     // A redirect would take the request off the configured origin. With
     // several providers the others stand in for a retry, which would only
     // hold the decision up behind a dead one.
-    request: http(url, {
+    request: instrumentRpc(rpc.origins[i], http(url, {
       fetchOptions: { redirect: 'error' },
       retryCount: rpc.urls.length > 1 ? 0 : undefined,
-    })({}).request,
+    })({}).request),
   })), rpc.threshold),
 });
 const ethereum = new EthereumBackend(
@@ -667,6 +692,20 @@ const ethereum = new EthereumBackend(
   parseNonNegativeInteger('ETH_MAX_BLOCK_AGE', process.env.ETH_MAX_BLOCK_AGE),
 );
 const ethRpcUrl = rpc.origins.join(',');
+
+export function resetCaches() {
+  ethereum.resetCaches();
+  metrics.reset();
+}
+
+function httpRoute(path: string): string | undefined {
+  if (path === '/') return '/';
+  if (path === '/metrics') return '/metrics';
+  if (path === '/authorizeApp') return 'authorizeApp';
+  if (path === '/authorizeKms') return 'authorizeKms';
+  if (path.startsWith('/app/')) return '/app';
+  return undefined;
+}
 
 // Keep the delegate-specific timeout below the default KMS webhook budget
 // (60s), which also has to cover the preceding chain reads.
@@ -805,6 +844,11 @@ const MAX_BOOT_INFO_BYTES = 128 * 1024;
 // Every response is JSON for the KMS, never a page; the headers keep a browser
 // that reaches this port from sniffing or framing one.
 app.use('*', secureHeaders());
+app.use('*', async (c, next) => {
+  await next();
+  const route = httpRoute(c.req.path);
+  if (route) metrics.observeHttp(route, String(c.res.status));
+});
 app.use('/bootAuth/*', bodyLimit({
   maxSize: MAX_BOOT_INFO_BYTES,
   onError: (c) => c.json(invalidRequest, 413),
@@ -853,6 +897,12 @@ app.get('/', async (c) => {
       message: backendUnavailable
     }, 500);
   }
+});
+
+app.get('/metrics', (c) => {
+  return c.text(metrics.render(), 200, {
+    'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+  });
 });
 
 app.get('/app/:appId', async (c) => {
