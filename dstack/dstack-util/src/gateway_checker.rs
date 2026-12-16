@@ -244,7 +244,9 @@ impl Checker {
             // poll: a self-inflicted flood aimed at something already broken.
             let due = match self.last_force {
                 None => true,
-                Some(last) => obs.now.saturating_sub(last) >= HANDSHAKE_TIMEOUT,
+                Some(last) => {
+                    obs.now.saturating_sub(last) >= HANDSHAKE_TIMEOUT.max(self.backoff.delay())
+                }
             };
             // Return either way. While the tunnel is dead a periodic refresh
             // is pointless, since only the forced path can rebuild it.
@@ -256,7 +258,8 @@ impl Checker {
         let Some(last) = self.last_attempt else {
             return Some(PERIODIC);
         };
-        (obs.now.saturating_sub(last) >= REFRESH_INTERVAL).then_some(PERIODIC)
+        (obs.now.saturating_sub(last) >= REFRESH_INTERVAL.max(self.backoff.delay()))
+            .then_some(PERIODIC)
     }
 
     /// Record the outcome of a refresh triggered by [`Checker::decide`].

@@ -37,8 +37,7 @@ const KMS_RPC_CERT_USAGE: &str = "kms:rpc";
 
 const DETERMINISTIC_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
 const QUOTE_BACKOFF_CAP: Duration = Duration::from_secs(60 * 60);
-/// Aligns with the KMS denial negative-cache TTL so a later allow is not
-/// hidden for an hour.
+/// Short enough that a later policy allow is not hidden for an hour.
 const DENIAL_BACKOFF_CAP: Duration = Duration::from_secs(3 * 60);
 
 /// A KMS failure that will not succeed without a guest or policy change.
