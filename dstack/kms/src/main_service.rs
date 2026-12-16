@@ -3002,7 +3002,9 @@ mod tests {
     #[rocket::async_test]
     async fn sign_cert_rejects_a_bad_signature_before_the_auth_api() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, server) = rotated_kms(dir.path(), &[], |_| {}).await;
+        // One queued 200 keeps the mock accepting. A SignCert that reached
+        // ensure_self_allowed would consume it; CSR failure must not.
+        let (state, server) = rotated_kms(dir.path(), &[true], |_| {}).await;
         let key = KeyPair::generate_for(&ra_tls::rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let dummy = ra_tls::attestation::Attestation {
             quote: ra_tls::attestation::AttestationQuote::DstackTdx(
