@@ -12,9 +12,9 @@ use sev::firmware::guest::AttestationReport;
 
 use crate::{
     amd_snp_product_candidates_for_report, collateral_unavailable, decode_amd_snp_report,
-    verify_amd_snp_attestation_with_cert_chain, AmdSnpProduct, AmdSnpTcbVersion, CertBytes,
-    CertEncoding, CollateralUnavailable, QuoteVerifier, VerifiedAmdSnpReport,
-    AMD_KDS_DEFAULT_BASE_URL,
+    ensure_report_data, verify_amd_snp_attestation_with_cert_chain, AmdSnpProduct,
+    AmdSnpTcbVersion, CertBytes, CertEncoding, CollateralUnavailable, QuoteVerifier,
+    VerifiedAmdSnpReport, AMD_KDS_DEFAULT_BASE_URL,
 };
 
 #[cfg(test)]
@@ -93,12 +93,12 @@ impl QuoteVerifier {
                     self.uses_external_root(product),
                     &self.tcb_requirements,
                 ) {
-                    Ok(verified) if &verified.report_data == expected_report_data => {
+                    Ok(verified) => {
+                        ensure_report_data(&verified, expected_report_data)?;
                         self.check_ask_not_revoked(kds_client, product, &collateral.ask)
                             .await?;
                         return Ok(verified);
                     }
-                    Ok(_) => bail!("amd sev-snp report_data mismatch"),
                     Err(err) => errors.push(format!("{}: {err:#}", product.kds_name())),
                 },
                 Err(err) => {

@@ -22,9 +22,14 @@ use fs_err as fs;
 use k256::ecdsa::SigningKey;
 use moka::future::Cache;
 use p256::pkcs8::DecodePrivateKey;
-use ra_rpc::{CallContext, ClientAttestation, RemoteEndpoint, RpcCall};
+use ra_rpc::{
+    CallContext, ClientAttestation, ErrorExt, RemoteEndpoint, RpcCall, CODE_UNAVAILABLE,
+    CODE_UNPROCESSABLE,
+};
 use ra_tls::{
-    attestation::{resolve_vm_config, AttestationVerifier, TeeVariant, VerifiedAttestation},
+    attestation::{
+        quote_is_verdict, resolve_vm_config, AttestationVerifier, TeeVariant, VerifiedAttestation,
+    },
     cert::{CaCert, CertRequest, CertSigningRequestV1, CertSigningRequestV2, Csr},
     kdf,
     rcgen::KeyPair,

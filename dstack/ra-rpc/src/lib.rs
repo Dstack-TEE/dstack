@@ -258,8 +258,29 @@ fn is_known_method<S: PrpcService>(method: &str) -> bool {
 pub const CODE_BAD_REQUEST: u16 = 400;
 /// Status code reported when a requested method does not exist.
 pub const CODE_NOT_FOUND: u16 = 404;
+/// Status code reported when the caller is not authorized.
+pub const CODE_FORBIDDEN: u16 = 403;
 /// Status code reported when the request body exceeds the configured limit.
 pub const CODE_PAYLOAD_TOO_LARGE: u16 = 413;
+/// Status code reported for a quote that failed content or signature checks.
+/// Retrying will not help; guests match this rather than parsing error text.
+pub const CODE_UNPROCESSABLE: u16 = 422;
+/// Status code reported for a transient failure (PCCS, chain RPC, network).
+pub const CODE_UNAVAILABLE: u16 = 503;
+
+/// A pRPC call failed with an HTTP status other than 200.
+#[derive(Debug, Clone, Copy)]
+pub struct RpcStatusError {
+    pub status: u16,
+}
+
+impl Display for RpcStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request failed with status {}", self.status)
+    }
+}
+
+impl std::error::Error for RpcStatusError {}
 
 pub trait RpcCall<State>: Sized {
     type PrpcService: PrpcService + From<Self> + Send + 'static;

@@ -57,6 +57,25 @@ impl std::error::Error for CollateralUnavailable {
     }
 }
 
+/// The signed report committed a different `report_data` than the verifier asked for.
+/// This depends only on the presented report, not on KDS/CRL collateral.
+#[derive(Debug)]
+pub struct ReportDataMismatch;
+
+impl fmt::Display for ReportDataMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("amd sev-snp report_data mismatch")
+    }
+}
+
+impl std::error::Error for ReportDataMismatch {}
+
+/// Whether `error` is an SNP `report_data` mismatch rather than a signature or
+/// collateral failure.
+pub fn report_data_mismatch(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ReportDataMismatch>())
+}
+
 pub fn collateral_unavailable(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -251,9 +270,7 @@ impl QuoteVerifier {
             |product| (self.ark(product), self.uses_external_root(product)),
             &self.tcb_requirements,
         )?;
-        if &verified.report_data != expected_report_data {
-            bail!("amd sev-snp report_data mismatch");
-        }
+        ensure_report_data(&verified, expected_report_data)?;
         Ok((product, ask, verified))
     }
 
@@ -856,10 +873,18 @@ pub fn verify_amd_snp_evidence(
 ) -> Result<VerifiedAmdSnpReport> {
     let (ask, vcek) = normalize_ask_vcek_certs(cert_chain)?;
     let verified = verify_amd_snp_attestation_with_certs(report, ask, vcek)?;
-    if &verified.report_data != expected_report_data {
-        bail!("amd sev-snp report_data mismatch");
-    }
+    ensure_report_data(&verified, expected_report_data)?;
     Ok(verified)
+}
+
+fn ensure_report_data(
+    verified: &VerifiedAmdSnpReport,
+    expected_report_data: &[u8; 64],
+) -> Result<()> {
+    if &verified.report_data != expected_report_data {
+        return Err(anyhow!(ReportDataMismatch));
+    }
+    Ok(())
 }
 
 fn amd_snp_product_candidates_for_report(report: &AttestationReport) -> Result<Vec<AmdSnpProduct>> {
@@ -1338,6 +1363,14 @@ mod tests {
         assert!(with_fmc(Some(2)).meets(&with_fmc(Some(2))));
         assert!(!with_fmc(Some(1)).meets(&with_fmc(Some(2))));
         assert!(!with_fmc(None).meets(&with_fmc(Some(2))));
+    }
+
+    #[test]
+    fn a_string_report_data_mismatch_is_not_the_typed_error() {
+        assert!(!report_data_mismatch(&anyhow!(
+            "amd sev-snp report_data mismatch"
+        )));
+        assert!(report_data_mismatch(&anyhow!(ReportDataMismatch)));
     }
 
     #[test]
