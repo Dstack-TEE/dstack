@@ -128,6 +128,27 @@ struct SignCertBackoff {
     deny: ErrorBackoff,
 }
 
+impl SignCertBackoff {
+    fn check(&self) -> Result<()> {
+        self.quote.check()?;
+        self.deny.check()
+    }
+
+    fn record_success(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record_failure(&mut self, err: &anyhow::Error) {
+        let Some(kind) = kms_failure_kind(err) else {
+            return;
+        };
+        match kind {
+            KmsFailureKind::InvalidQuote => self.quote.record_failure(err),
+            KmsFailureKind::Denied => self.deny.record_failure(err),
+        }
+    }
+}
+
 struct AppStateInner {
     config: Config,
     keys: AppKeys,
@@ -243,24 +264,15 @@ impl AppStateInner {
     }
 
     fn check_sign_cert_backoff(&self) -> Result<()> {
-        let backoff = self.sign_cert_backoff_lock();
-        backoff.quote.check()?;
-        backoff.deny.check()
+        self.sign_cert_backoff_lock().check()
     }
 
     fn record_sign_cert_success(&self) {
-        *self.sign_cert_backoff_lock() = SignCertBackoff::default();
+        self.sign_cert_backoff_lock().record_success();
     }
 
     fn record_sign_cert_failure(&self, err: &anyhow::Error) {
-        let Some(kind) = kms_failure_kind(err) else {
-            return;
-        };
-        let mut backoff = self.sign_cert_backoff_lock();
-        match kind {
-            KmsFailureKind::InvalidQuote => backoff.quote.record_failure(err),
-            KmsFailureKind::Denied => backoff.deny.record_failure(err),
-        }
+        self.sign_cert_backoff_lock().record_failure(err);
     }
 
     async fn issue_cert(
@@ -2525,5 +2537,40 @@ pNs85uhOZE8z2jr8Pg==
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(probe.cert_calls.load(Ordering::Relaxed), 1);
+    }
+
+    fn status_err(status: u16) -> anyhow::Error {
+        anyhow::Error::new(ra_rpc::RpcStatusError { status })
+    }
+
+    /// SignCertBackoff is tested here rather than through `issue_cert`: the
+    /// dummy cert client is a local CA (`KeyProvider::None`) and never returns
+    /// 422/403. Wiring a KMS client that fails with those codes needs a live
+    /// RPC fixture, which is out of scope for this unit test.
+    #[test]
+    fn sign_cert_backoff_routes_quote_and_denial_separately() {
+        let mut backoff = SignCertBackoff::default();
+        backoff.check().unwrap();
+
+        backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
+        backoff.quote.check().unwrap_err();
+        backoff.deny.check().unwrap();
+        backoff.check().unwrap_err();
+
+        backoff.record_failure(&status_err(ra_rpc::CODE_FORBIDDEN));
+        backoff.quote.check().unwrap_err();
+        backoff.deny.check().unwrap_err();
+
+        backoff.record_success();
+        backoff.check().unwrap();
+    }
+
+    #[test]
+    fn sign_cert_backoff_ignores_unavailable_and_transport_errors() {
+        let mut backoff = SignCertBackoff::default();
+        backoff.record_failure(&status_err(ra_rpc::CODE_UNAVAILABLE));
+        backoff.check().unwrap();
+        backoff.record_failure(&anyhow::anyhow!("connection refused"));
+        backoff.check().unwrap();
     }
 }

@@ -79,11 +79,6 @@ pub fn kms_failure_kind(err: &anyhow::Error) -> Option<KmsFailureKind> {
     }
 }
 
-/// True for quote verdicts and policy denials. Used by the gateway checker.
-pub fn is_deterministic_kms_failure(err: &anyhow::Error) -> bool {
-    kms_failure_kind(err).is_some()
-}
-
 /// Exponential backoff for repeating deterministic KMS failures.
 /// Network errors leave the delay unchanged so the caller keeps its current cadence.
 #[derive(Debug, Default)]
@@ -97,8 +92,9 @@ impl ErrorBackoff {
     /// Fail immediately while a deterministic error is still cooling down.
     pub fn check(&self) -> Result<()> {
         if let Some(until) = self.next_attempt {
-            if Instant::now() < until {
-                let remaining = until.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            if now < until {
+                let remaining = until.saturating_duration_since(now);
                 let reason = self
                     .last_error
                     .as_deref()

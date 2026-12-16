@@ -72,13 +72,38 @@ pub struct GatewayCheckerArgs {
 /// to [`MAX_RETRY_INTERVAL`] keeps recovery prompt while bounding that load.
 /// Quote verdicts and denials take their cap from [`KmsFailureKind::retry_cap_secs`].
 /// Each kind keeps its own counter so a 503 between 422s does not undo quote
-/// escalation.
+/// escalation. Routing is by [`BackoffKind`], not by comparing cap values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffKind {
+    Quote,
+    Denied,
+    Network,
+}
+
+impl BackoffKind {
+    fn cap(self) -> i64 {
+        match self {
+            Self::Quote => KmsFailureKind::InvalidQuote.retry_cap_secs(),
+            Self::Denied => KmsFailureKind::Denied.retry_cap_secs(),
+            Self::Network => MAX_RETRY_INTERVAL,
+        }
+    }
+
+    fn from_error(err: &anyhow::Error) -> Self {
+        match kms_failure_kind(err) {
+            Some(KmsFailureKind::InvalidQuote) => Self::Quote,
+            Some(KmsFailureKind::Denied) => Self::Denied,
+            None => Self::Network,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Backoff {
     quote: u32,
     denied: u32,
     network: u32,
-    cap: i64,
+    kind: BackoffKind,
 }
 
 impl Default for Backoff {
@@ -87,7 +112,7 @@ impl Default for Backoff {
             quote: 0,
             denied: 0,
             network: 0,
-            cap: MAX_RETRY_INTERVAL,
+            kind: BackoffKind::Network,
         }
     }
 }
@@ -96,7 +121,7 @@ impl Backoff {
     /// Minimum seconds that must elapse after the last attempt before the next
     /// one. Zero while the last attempt succeeded.
     fn delay(&self) -> i64 {
-        Self::delay_for(self.counter(self.cap), self.cap)
+        Self::delay_for(self.counter(self.kind), self.kind.cap())
     }
 
     fn delay_for(n: u32, cap: i64) -> i64 {
@@ -112,29 +137,25 @@ impl Backoff {
         }
     }
 
-    fn counter(&self, cap: i64) -> u32 {
-        if cap == KmsFailureKind::InvalidQuote.retry_cap_secs() {
-            self.quote
-        } else if cap == KmsFailureKind::Denied.retry_cap_secs() {
-            self.denied
-        } else {
-            self.network
+    fn counter(&self, kind: BackoffKind) -> u32 {
+        match kind {
+            BackoffKind::Quote => self.quote,
+            BackoffKind::Denied => self.denied,
+            BackoffKind::Network => self.network,
         }
     }
 
-    fn record(&mut self, succeeded: bool, cap: i64) {
+    fn record(&mut self, succeeded: bool, kind: BackoffKind) {
         if succeeded {
             *self = Self::default();
             return;
         }
-        if cap == KmsFailureKind::InvalidQuote.retry_cap_secs() {
-            self.quote = self.quote.saturating_add(1);
-        } else if cap == KmsFailureKind::Denied.retry_cap_secs() {
-            self.denied = self.denied.saturating_add(1);
-        } else {
-            self.network = self.network.saturating_add(1);
+        match kind {
+            BackoffKind::Quote => self.quote = self.quote.saturating_add(1),
+            BackoffKind::Denied => self.denied = self.denied.saturating_add(1),
+            BackoffKind::Network => self.network = self.network.saturating_add(1),
         }
-        self.cap = cap;
+        self.kind = kind;
     }
 }
 
@@ -242,11 +263,17 @@ impl Checker {
             // certificates, so cap it at one attempt per HANDSHAKE_TIMEOUT.
             // Unthrottled, a gateway that stays down would be hit on every
             // poll: a self-inflicted flood aimed at something already broken.
+            // last_force stays None after a periodic (non-forced) failure, so
+            // honor last_attempt + backoff there too: a 422 from periodic
+            // re-registration must not immediately trigger a forced retry.
             let due = match self.last_force {
-                None => true,
                 Some(last) => {
                     obs.now.saturating_sub(last) >= HANDSHAKE_TIMEOUT.max(self.backoff.delay())
                 }
+                None => match self.last_attempt {
+                    None => true,
+                    Some(last) => obs.now.saturating_sub(last) >= self.backoff.delay(),
+                },
             };
             // Return either way. While the tunnel is dead a periodic refresh
             // is pointless, since only the forced path can rebuild it.
@@ -265,21 +292,17 @@ impl Checker {
     /// Record the outcome of a refresh triggered by [`Checker::decide`].
     #[cfg(test)]
     fn record(&mut self, now: i64, refresh: Refresh, succeeded: bool) {
-        self.record_kind(now, refresh, succeeded, MAX_RETRY_INTERVAL);
+        self.record_kind(now, refresh, succeeded, BackoffKind::Network);
     }
 
-    fn record_kind(&mut self, now: i64, refresh: Refresh, succeeded: bool, cap: i64) {
+    fn record_kind(&mut self, now: i64, refresh: Refresh, succeeded: bool, kind: BackoffKind) {
         self.last_attempt = Some(now);
         if refresh.force {
             self.last_force = Some(now);
         }
         // handshake_missing_since is deliberately NOT cleared here; see decide().
-        self.backoff.record(succeeded, cap);
+        self.backoff.record(succeeded, kind);
     }
-}
-
-fn retry_cap_for(err: &anyhow::Error) -> i64 {
-    kms_failure_kind(err).map_or(MAX_RETRY_INTERVAL, KmsFailureKind::retry_cap_secs)
 }
 
 fn now_secs() -> i64 {
@@ -431,21 +454,20 @@ pub async fn cmd_gateway_checker(args: GatewayCheckerArgs) -> Result<()> {
         let now = now_secs();
         if let Some(refresh) = checker.decide(observe(now)) {
             info!("refreshing dstack-gateway: {}", refresh.reason);
-            let (succeeded, cap) = match refresher.refresh(refresh.force).await {
+            let (succeeded, kind) = match refresher.refresh(refresh.force).await {
                 Ok(()) => {
                     info!("dstack-gateway refresh succeeded");
-                    (true, MAX_RETRY_INTERVAL)
+                    (true, BackoffKind::Network)
                 }
                 Err(error) => {
                     warn!("dstack-gateway refresh failed: {error:#}");
-                    let cap = retry_cap_for(&error);
-                    (false, cap)
+                    (false, BackoffKind::from_error(&error))
                 }
             };
             // now_secs() is re-read here rather than reusing `now`: a refresh can
             // block on network timeouts for a long time, and the backoff has to
             // count from when the attempt ended, not when it started.
-            checker.record_kind(now_secs(), refresh, succeeded, cap);
+            checker.record_kind(now_secs(), refresh, succeeded, kind);
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -696,11 +718,11 @@ mod tests {
     fn backoff_resets_after_a_success() {
         let mut backoff = Backoff::default();
         assert_eq!(backoff.delay(), 0);
-        backoff.record(false, MAX_RETRY_INTERVAL);
+        backoff.record(false, BackoffKind::Network);
         assert_eq!(backoff.delay(), 30);
-        backoff.record(false, MAX_RETRY_INTERVAL);
+        backoff.record(false, BackoffKind::Network);
         assert_eq!(backoff.delay(), 60);
-        backoff.record(true, MAX_RETRY_INTERVAL);
+        backoff.record(true, BackoffKind::Network);
         assert_eq!(backoff.delay(), 0);
     }
 
@@ -709,75 +731,72 @@ mod tests {
     }
 
     #[test]
-    fn retry_cap_follows_kms_failure_kind() {
+    fn retry_kind_follows_kms_failure_kind() {
         assert_eq!(
-            retry_cap_for(&status_err(ra_rpc::CODE_FORBIDDEN)),
-            KmsFailureKind::Denied.retry_cap_secs()
+            BackoffKind::from_error(&status_err(ra_rpc::CODE_FORBIDDEN)),
+            BackoffKind::Denied
         );
         assert_eq!(
-            retry_cap_for(&status_err(ra_rpc::CODE_UNPROCESSABLE)),
-            KmsFailureKind::InvalidQuote.retry_cap_secs()
+            BackoffKind::from_error(&status_err(ra_rpc::CODE_UNPROCESSABLE)),
+            BackoffKind::Quote
         );
         assert_eq!(
-            retry_cap_for(&anyhow::anyhow!("connection refused")),
-            MAX_RETRY_INTERVAL
+            BackoffKind::from_error(&anyhow::anyhow!("connection refused")),
+            BackoffKind::Network
         );
     }
 
     #[test]
     fn quote_failures_cap_around_an_hour() {
-        let cap = KmsFailureKind::InvalidQuote.retry_cap_secs();
         let mut backoff = Backoff::default();
         let mut delay = 0;
         for expected in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
-            backoff.record(false, cap);
+            backoff.record(false, BackoffKind::Quote);
             delay = backoff.delay();
             assert_eq!(delay, expected);
         }
-        assert_eq!(delay, cap);
-        backoff.record(false, MAX_RETRY_INTERVAL);
+        assert_eq!(delay, BackoffKind::Quote.cap());
+        backoff.record(false, BackoffKind::Network);
         assert_eq!(backoff.delay(), 30);
     }
 
     #[test]
     fn alternating_quote_and_unavailable_keeps_quote_escalation() {
-        let quote = KmsFailureKind::InvalidQuote.retry_cap_secs();
         let mut backoff = Backoff::default();
         let mut expected = MISSING_CONFIG_RETRY_INTERVAL;
         for _ in 0..8 {
-            backoff.record(false, quote);
+            backoff.record(false, BackoffKind::Quote);
             assert_eq!(backoff.delay(), expected);
-            expected = (expected * 2).min(quote);
-            backoff.record(false, MAX_RETRY_INTERVAL);
+            expected = (expected * 2).min(BackoffKind::Quote.cap());
+            backoff.record(false, BackoffKind::Network);
         }
-        backoff.record(false, quote);
-        assert_eq!(backoff.delay(), quote);
+        backoff.record(false, BackoffKind::Quote);
+        assert_eq!(backoff.delay(), BackoffKind::Quote.cap());
     }
 
     #[test]
     fn denials_cap_at_three_minutes() {
-        let cap = KmsFailureKind::Denied.retry_cap_secs();
         let mut backoff = Backoff::default();
-        backoff.record(false, cap);
+        backoff.record(false, BackoffKind::Denied);
         assert_eq!(backoff.delay(), 30);
-        backoff.record(false, cap);
+        backoff.record(false, BackoffKind::Denied);
         assert_eq!(backoff.delay(), 60);
-        backoff.record(false, cap);
+        backoff.record(false, BackoffKind::Denied);
         assert_eq!(backoff.delay(), 120);
-        backoff.record(false, cap);
-        assert_eq!(backoff.delay(), cap);
-        backoff.record(false, cap);
-        assert_eq!(backoff.delay(), cap);
+        backoff.record(false, BackoffKind::Denied);
+        assert_eq!(backoff.delay(), BackoffKind::Denied.cap());
+        backoff.record(false, BackoffKind::Denied);
+        assert_eq!(backoff.delay(), BackoffKind::Denied.cap());
     }
 
     #[test]
     fn new_kind_starts_at_the_initial_delay() {
         let mut backoff = Backoff::default();
         for _ in 0..8 {
-            backoff.record(false, MAX_RETRY_INTERVAL);
+            backoff.record(false, BackoffKind::Network);
         }
-        assert_eq!(backoff.delay(), MAX_RETRY_INTERVAL);
-        backoff.record(false, KmsFailureKind::InvalidQuote.retry_cap_secs());
+        assert_eq!(backoff.delay(), BackoffKind::Network.cap());
+        backoff.record(false, BackoffKind::Quote);
         assert_eq!(backoff.delay(), 30);
     }
 
@@ -787,9 +806,77 @@ mod tests {
             quote: 0,
             denied: 0,
             network: u32::MAX,
-            cap: MAX_RETRY_INTERVAL,
+            kind: BackoffKind::Network,
         };
         assert_eq!(backoff.delay(), MAX_RETRY_INTERVAL);
+    }
+
+    /// Four quote failures raise the delay to 240s, past REFRESH_INTERVAL, so
+    /// `REFRESH_INTERVAL.max(self.backoff.delay())` is the quote delay.
+    #[test]
+    fn quote_backoff_extends_periodic_refresh_while_config_is_present() {
+        let mut checker = Checker::starting(T0, true);
+        for _ in 0..4 {
+            checker.record_kind(T0, PERIODIC, false, BackoffKind::Quote);
+        }
+        assert_eq!(checker.backoff.delay(), 240);
+        assert_eq!(checker.decide(obs(180, true, Some(T0 + 180))), None);
+        assert_eq!(checker.decide(obs(230, true, Some(T0 + 230))), None);
+        assert_eq!(
+            checker.decide(obs(240, true, Some(T0 + 240))),
+            Some(PERIODIC)
+        );
+    }
+
+    /// Denial cap equals REFRESH_INTERVAL, so the `.max(self.backoff.delay())`
+    /// path still waits a full 180s while a WireGuard config is present.
+    #[test]
+    fn denial_backoff_holds_periodic_refresh_while_config_is_present() {
+        let mut checker = Checker::starting(T0, true);
+        for _ in 0..4 {
+            checker.record_kind(T0, PERIODIC, false, BackoffKind::Denied);
+        }
+        assert_eq!(checker.backoff.delay(), BackoffKind::Denied.cap());
+        assert_eq!(checker.decide(obs(170, true, Some(T0 + 170))), None);
+        assert_eq!(
+            checker.decide(obs(180, true, Some(T0 + 180))),
+            Some(PERIODIC)
+        );
+    }
+
+    /// A periodic 422 leaves last_force unset. The first stale-handshake force
+    /// must still wait out the quote delay instead of retrying immediately.
+    #[test]
+    fn quote_backoff_from_periodic_refresh_delays_the_first_forced_refresh() {
+        let mut checker = Checker::default();
+        checker.record_kind(T0, PERIODIC, false, BackoffKind::Quote);
+        assert_eq!(checker.last_force, None);
+        assert_eq!(checker.backoff.delay(), 30);
+
+        let frozen = Some(T0 - HANDSHAKE_TIMEOUT);
+        assert_eq!(
+            checker.decide(obs(20, true, frozen)),
+            None,
+            "must not force while quote backoff is still cooling down"
+        );
+        assert_eq!(
+            checker.decide(obs(30, true, frozen)),
+            Some(STALE_HANDSHAKE),
+            "forced refresh is due once the quote delay elapses"
+        );
+    }
+
+    #[test]
+    fn quote_backoff_extends_forced_refresh_while_the_tunnel_is_dead() {
+        let mut checker = Checker::default();
+        for _ in 0..4 {
+            checker.record_kind(T0, STALE_HANDSHAKE, false, BackoffKind::Quote);
+        }
+        checker.handshake_missing_since = Some(T0 - HANDSHAKE_TIMEOUT);
+        assert_eq!(checker.backoff.delay(), 240);
+        assert_eq!(checker.decide(obs(180, true, None)), None);
+        assert_eq!(checker.decide(obs(230, true, None)), None);
+        assert_eq!(checker.decide(obs(240, true, None)), Some(STALE_HANDSHAKE));
     }
 
     #[test]
