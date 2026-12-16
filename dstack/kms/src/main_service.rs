@@ -3002,9 +3002,12 @@ mod tests {
     #[rocket::async_test]
     async fn sign_cert_rejects_a_bad_signature_before_the_auth_api() {
         let dir = tempfile::tempdir().unwrap();
-        // One queued 200 keeps the mock accepting. A SignCert that reached
-        // ensure_self_allowed would consume it; CSR failure must not.
-        let (state, server) = rotated_kms(dir.path(), &[true], |_| {}).await;
+        let (url, requests) = serve_concurrent_auth_api(AUTH_API_INFO);
+        let initial = kms_state(dir.path(), &url);
+        let mut config = initial.config.clone();
+        config.enforce_self_authorization = true;
+        let rpc_ca = initial.rpc_listener_root().unwrap().ca.pem_cert.clone();
+        let state = KmsState::new(config, initial.keyring.clone(), rpc_ca).unwrap();
         let key = KeyPair::generate_for(&ra_tls::rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let dummy = ra_tls::attestation::Attestation {
             quote: ra_tls::attestation::AttestationQuote::DstackTdx(
@@ -3031,7 +3034,11 @@ mod tests {
         .await;
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("Failed to verify csr signature"), "{err}");
-        assert!(auth_requests(server).is_empty());
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a bad CSR must not reach the auth API"
+        );
     }
 
     /// Fetch an env public key while the auth API answers the app epoch query
