@@ -23,10 +23,7 @@ class Counter {
 
   render(name: string, help: string, labelNames: string[]): string {
     let out = `# HELP ${name} ${help}\n# TYPE ${name} counter\n`;
-    if (this.counts.size === 0) {
-      out += `${name} 0\n`;
-      return out;
-    }
+    if (this.counts.size === 0) return out;
     for (const [key, value] of [...this.counts.entries()].sort()) {
       const values = key.split('\t');
       const pair: Record<string, string> = {};

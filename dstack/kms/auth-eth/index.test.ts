@@ -169,7 +169,9 @@ describe('API Compatibility Tests', () => {
       const response = await appFetch(new Request('http://localhost:3001/metrics'));
       expect(response.status).toBe(200);
       const body = await response.text();
-      expect(body).toContain('auth_eth_rpc_requests_total');
+      expect(body).toContain('# HELP auth_eth_rpc_requests_total');
+      expect(body).toContain('# TYPE auth_eth_rpc_requests_total counter');
+      expect(body).not.toMatch(/^auth_eth_rpc_requests_total 0$/m);
       expect(body).not.toContain('localhost:8545');
     });
   });
