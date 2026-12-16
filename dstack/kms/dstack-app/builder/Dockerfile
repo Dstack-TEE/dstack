@@ -36,6 +36,7 @@ WORKDIR /build
 # certificates fails to boot before it serves anything.
 RUN ./pin-packages.sh ./pinned-packages.txt && \
     apt-get update -o APT::Update::Error-Mode=any && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/* /var/log/* /var/cache/ldconfig/aux-cache
