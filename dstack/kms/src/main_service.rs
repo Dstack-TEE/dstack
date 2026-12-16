@@ -46,9 +46,8 @@ pub(crate) mod upgrade_authority;
 
 /// How long the auth API's info and this KMS's own authorization are reused.
 ///
-/// `GetAppEnvEncryptPubKey` needs no client certificate, and would otherwise
-/// cost the auth API a round of chain RPC calls. Concurrent callers share one
-/// in-flight request. App authorization is never cached.
+/// App epoch lookups and self-authorization share one in-flight request per
+/// key. App authorization is never cached.
 const AUTH_API_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// How often GetMeta's background refresh hits the auth API.
@@ -60,6 +59,13 @@ const AUTH_INFO_MAX_STALE: Duration = Duration::from_secs(30 * 60);
 /// Apps whose epoch is cached at once. Floods of random app IDs still reach the
 /// auth API; limit them per source in a proxy in front of the KMS.
 const APP_EPOCH_CACHE_CAPACITY: u64 = 10_000;
+
+/// Successful `GetAppEnvEncryptPubKey` responses, keyed by served root epoch
+/// and app ID. The pubkey is derived from the root CA and app ID, so it is
+/// safe to cache. 10 minutes bounds how long an app that switches to
+/// epoch-aware still gets the legacy key, without another live chain read.
+const ENV_ENCRYPT_PUBKEY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const ENV_ENCRYPT_PUBKEY_CACHE_CAPACITY: u64 = 10_000;
 
 /// How long this KMS's own verified boot info is reused.
 ///
@@ -202,6 +208,8 @@ pub struct KmsStateInner {
     /// App epochs read for the unauthenticated env public key RPCs, so repeated
     /// requests for one app do not each reach the auth API.
     app_epochs: Cache<Vec<u8>, u32>,
+    /// Successful legacy env encrypt pubkeys, keyed by (served root epoch, app_id).
+    env_encrypt_pubkeys: Cache<(u32, Vec<u8>), PublicKeyResponse>,
     metrics: KmsMetrics,
 }
 
@@ -216,6 +224,8 @@ pub(crate) struct KmsMetrics {
     attestation_requests_total: AtomicU64,
     attestation_failures_total: AtomicU64,
     key_releases_total: [AtomicU64; KeyRelease::ALL.len()],
+    cache_hits_total: AtomicU64,
+    cache_misses_total: AtomicU64,
 }
 
 /// A listener and operation that hands out key material.
@@ -260,6 +270,14 @@ impl KmsMetrics {
         self.key_releases_total[release as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_cache_lookup(&self, hit: bool) {
+        if hit {
+            self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.cache_misses_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn render_prometheus(&self) -> String {
         let attestation_requests_total = self.attestation_requests_total.load(Ordering::Relaxed);
         let attestation_failures_total = self.attestation_failures_total.load(Ordering::Relaxed);
@@ -275,6 +293,8 @@ impl KmsMetrics {
             ));
         }
 
+        let cache_hits = self.cache_hits_total.load(Ordering::Relaxed);
+        let cache_misses = self.cache_misses_total.load(Ordering::Relaxed);
         format!(
             "# HELP dstack_kms_attestation_requests_total Total number of KMS attestation requests.\n\
              # TYPE dstack_kms_attestation_requests_total counter\n\
@@ -282,7 +302,11 @@ impl KmsMetrics {
              # HELP dstack_kms_attestation_failures_total Total number of failed KMS attestation requests.\n\
              # TYPE dstack_kms_attestation_failures_total counter\n\
              dstack_kms_attestation_failures_total {attestation_failures_total}\n\
-             {key_releases}"
+             {key_releases}\
+             # HELP dstack_kms_cache_lookups_total Total number of KMS cache lookups.\n\
+             # TYPE dstack_kms_cache_lookups_total counter\n\
+             dstack_kms_cache_lookups_total{{cache=\"env_encrypt_pubkey\",result=\"hit\"}} {cache_hits}\n\
+             dstack_kms_cache_lookups_total{{cache=\"env_encrypt_pubkey\",result=\"miss\"}} {cache_misses}\n"
         )
     }
 }
@@ -347,6 +371,10 @@ impl KmsState {
                 auth_info: tokio::sync::RwLock::new(None),
                 auth_info_fetch: tokio::sync::Mutex::new(()),
                 app_epochs: short_lived_cache(APP_EPOCH_CACHE_CAPACITY),
+                env_encrypt_pubkeys: Cache::builder()
+                    .max_capacity(ENV_ENCRYPT_PUBKEY_CACHE_CAPACITY)
+                    .time_to_live(ENV_ENCRYPT_PUBKEY_CACHE_TTL)
+                    .build(),
                 metrics: KmsMetrics::default(),
             }),
         })
@@ -359,6 +387,90 @@ impl KmsState {
             .try_get_with(app_id.to_vec(), self.config.auth_api.app_epoch(app_id))
             .await
             .map_err(|err| anyhow!("{err:#}"))
+    }
+
+    /// Epoch of the root that issued the running TLS certificate.
+    fn rpc_listener_epoch(&self) -> Result<u32> {
+        self.keyring
+            .roots
+            .iter()
+            .position(|root| root.ca.key.public_key_der() == self.rpc_ca_pubkey)
+            .map(|i| i as u32)
+            .context("no root matches the running TLS listener")
+    }
+
+    async fn app_env_encrypt_pub_key(&self, app_id: &[u8]) -> Result<PublicKeyResponse> {
+        self.cached_app_env_encrypt_pub_key(self.rpc_listener_epoch()?, app_id.to_vec())
+            .await
+    }
+
+    async fn cached_app_env_encrypt_pub_key(
+        &self,
+        epoch: u32,
+        app_id: Vec<u8>,
+    ) -> Result<PublicKeyResponse> {
+        let key = (epoch, app_id);
+        if let Some(cached) = self.env_encrypt_pubkeys.get(&key).await {
+            self.metrics.record_cache_lookup(true);
+            return Ok(cached);
+        }
+        self.metrics.record_cache_lookup(false);
+        let this = self.clone();
+        let app_id = key.1.clone();
+        self.env_encrypt_pubkeys
+            .try_get_with(key, async move {
+                this.build_app_env_encrypt_pub_key(epoch, &app_id).await
+            })
+            .await
+            .map_err(|err| anyhow!("{err:#}"))
+    }
+
+    async fn build_app_env_encrypt_pub_key(
+        &self,
+        epoch: u32,
+        app_id: &[u8],
+    ) -> Result<PublicKeyResponse> {
+        let app_epoch = self.app_epoch(app_id).await?;
+        if app_epoch != 0 {
+            bail!("epoch-aware applications must use GetSealedEnvPubKey");
+        }
+        let root = self.epoch_root(epoch)?;
+        let secret = kdf::derive_dh_secret(&root.ca.key, &[&app_id[..], b"env-encrypt-key"])
+            .context("Failed to derive env encrypt key")?;
+        let secret = x25519_dalek::StaticSecret::from(secret);
+        let pubkey = x25519_dalek::PublicKey::from(&secret);
+
+        let public_key = pubkey.to_bytes().to_vec();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("System time before UNIX epoch")?
+            .as_secs();
+
+        // Legacy signature (without timestamp) for backward compatibility
+        let signature = sign_message(
+            &root.k256,
+            b"dstack-env-encrypt-pubkey",
+            app_id,
+            &public_key,
+        )
+        .context("Failed to sign the public key")?;
+
+        // New signature with timestamp to prevent replay attacks
+        let signature_v1 = sign_message_with_timestamp(
+            &root.k256,
+            b"dstack-env-encrypt-pubkey",
+            app_id,
+            timestamp,
+            &public_key,
+        )
+        .context("Failed to sign the public key with timestamp")?;
+
+        Ok(PublicKeyResponse {
+            public_key,
+            signature,
+            timestamp,
+            signature_v1,
+        })
     }
 
     pub(crate) fn metrics(&self) -> &KmsMetrics {
@@ -403,7 +515,9 @@ impl KmsState {
             if snap.loaded_at.elapsed() < AUTH_INFO_MAX_STALE {
                 return Ok(snap.info);
             }
-            self.fetch_auth_info(true)
+            // MAX_STALE is past REFRESH, so the first waiter still live-fetches.
+            // Later waiters take the lock after that write and reuse the snapshot.
+            self.fetch_auth_info(false)
                 .await
                 .context("auth info is too stale to serve")
         } else {
@@ -414,11 +528,7 @@ impl KmsState {
     /// The root that issued the running TLS certificate. GetMeta's key material
     /// follows that listener, not a chain-read current epoch.
     fn rpc_listener_root(&self) -> Result<&RootKeys> {
-        self.keyring
-            .roots
-            .iter()
-            .find(|root| root.ca.key.public_key_der() == self.rpc_ca_pubkey)
-            .context("no root matches the running TLS listener")
+        self.epoch_root(self.rpc_listener_epoch()?)
     }
 
     pub(crate) fn spawn_auth_info_refresh(&self) {
@@ -1117,55 +1227,7 @@ impl KmsRpc for RpcHandler {
 
     async fn get_app_env_encrypt_pub_key(self, request: AppId) -> Result<PublicKeyResponse> {
         ensure_app_id_len(&request.app_id)?;
-        let result = async {
-            let epoch = self
-                .ensure_self_allowed(Operation::KmsServe)
-                .await
-                .context("KMS self authorization failed")?;
-            let root = self.state.epoch_root(epoch)?;
-            let app_epoch = self.state.app_epoch(&request.app_id).await?;
-            if app_epoch != 0 {
-                bail!("epoch-aware applications must use GetSealedEnvPubKey");
-            }
-            let secret =
-                kdf::derive_dh_secret(&root.ca.key, &[&request.app_id[..], b"env-encrypt-key"])
-                    .context("Failed to derive env encrypt key")?;
-            let secret = x25519_dalek::StaticSecret::from(secret);
-            let pubkey = x25519_dalek::PublicKey::from(&secret);
-
-            let public_key = pubkey.to_bytes().to_vec();
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .context("System time before UNIX epoch")?
-                .as_secs();
-
-            // Legacy signature (without timestamp) for backward compatibility
-            let signature = sign_message(
-                &root.k256,
-                b"dstack-env-encrypt-pubkey",
-                &request.app_id,
-                &public_key,
-            )
-            .context("Failed to sign the public key")?;
-
-            // New signature with timestamp to prevent replay attacks
-            let signature_v1 = sign_message_with_timestamp(
-                &root.k256,
-                b"dstack-env-encrypt-pubkey",
-                &request.app_id,
-                timestamp,
-                &public_key,
-            )
-            .context("Failed to sign the public key with timestamp")?;
-
-            Ok(PublicKeyResponse {
-                public_key,
-                signature,
-                timestamp,
-                signature_v1,
-            })
-        }
-        .await;
+        let result = self.state.app_env_encrypt_pub_key(&request.app_id).await;
         self.audit_env_pubkey("app_env_encrypt_pubkey", &request.app_id, &result);
         result
     }
@@ -2895,8 +2957,12 @@ mod tests {
     /// Fetch an env public key while the auth API answers the app epoch query
     /// with `status` and `body`.
     async fn env_pub_key(sealed: bool, status: u16, body: &'static str) -> Result<()> {
-        let (url, server) =
-            upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO), (status, body)]);
+        let responses = if sealed {
+            vec![(200, AUTH_API_INFO), (status, body)]
+        } else {
+            vec![(status, body)]
+        };
+        let (url, server) = upgrade_authority::tests::serve_with_status(responses);
         let dir = tempfile::tempdir().unwrap();
         let handler = RpcHandler {
             state: kms_state(dir.path(), &url),
@@ -2919,7 +2985,12 @@ mod tests {
                 .map(drop)
         };
         let requests = auth_requests(server);
-        assert_eq!(requests[1].0, format!("/app/0x{}", "11".repeat(20)));
+        let app_path = format!("/app/0x{}", "11".repeat(20));
+        if sealed {
+            assert_eq!(requests[1].0, app_path);
+        } else {
+            assert_eq!(requests[0].0, app_path);
+        }
         result
     }
 
@@ -3165,5 +3236,127 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("too stale"), "{err:#}");
+    }
+
+    #[rocket::async_test]
+    async fn concurrent_stale_get_meta_calls_share_one_live_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, upstream_requests) = serve_concurrent_auth_api(AUTH_API_INFO);
+        let state = kms_state(dir.path(), &url);
+
+        RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_meta()
+        .await
+        .unwrap();
+        assert_eq!(
+            upstream_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        state
+            .age_auth_info(AUTH_INFO_MAX_STALE + Duration::from_secs(1))
+            .await;
+
+        let burst: Vec<_> = (0..24)
+            .map(|_| {
+                let state = state.clone();
+                rocket::tokio::spawn(async move {
+                    RpcHandler {
+                        state,
+                        attestation: None,
+                        remote_endpoint: None,
+                    }
+                    .get_meta()
+                    .await
+                })
+            })
+            .collect();
+        for handle in burst {
+            let meta = handle.await.unwrap().unwrap();
+            assert_eq!(meta.chain_id, Some(1));
+        }
+        assert_eq!(
+            upstream_requests.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "N concurrent stale GetMeta must not each force a live fetch after the first succeeds"
+        );
+    }
+
+    fn cache_lookups(result: &str, count: u64) -> String {
+        format!(
+            "dstack_kms_cache_lookups_total{{cache=\"env_encrypt_pubkey\",result=\"{result}\"}} {count}\n"
+        )
+    }
+
+    #[rocket::async_test]
+    async fn get_app_env_encrypt_pub_key_is_cached_per_root_epoch_and_app() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (url, requests) = serve_concurrent_auth_api(r#"{"currentAppEpoch":0}"#);
+        let initial = kms_state(dir.path(), &url);
+        let rpc_ca = initial.epoch_root(0).unwrap().ca.pem_cert.clone();
+        let keyring = rotated_keyring(&initial.config);
+        let state = KmsState::new(initial.config.clone(), keyring, rpc_ca).unwrap();
+        let app_id = vec![0x11; 20];
+
+        let first = RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_app_env_encrypt_pub_key(AppId {
+            app_id: app_id.clone(),
+        })
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            let again = RpcHandler {
+                state: state.clone(),
+                attestation: None,
+                remote_endpoint: None,
+            }
+            .get_app_env_encrypt_pub_key(AppId {
+                app_id: app_id.clone(),
+            })
+            .await
+            .unwrap();
+            assert_eq!(again.public_key, first.public_key);
+            assert_eq!(again.signature, first.signature);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let metrics = state.metrics().render_prometheus();
+        assert!(metrics.contains(&cache_lookups("miss", 1)), "{metrics}");
+        assert!(metrics.contains(&cache_lookups("hit", 2)), "{metrics}");
+
+        tokio::time::sleep(AUTH_API_CACHE_TTL + Duration::from_millis(100)).await;
+        RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_app_env_encrypt_pub_key(AppId {
+            app_id: app_id.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "a cached env encrypt pubkey must not re-read the app epoch after AUTH_API_CACHE_TTL"
+        );
+
+        let other = state
+            .cached_app_env_encrypt_pub_key(1, app_id.clone())
+            .await
+            .unwrap();
+        assert_ne!(other.public_key, first.public_key);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let metrics = state.metrics().render_prometheus();
+        assert!(metrics.contains(&cache_lookups("miss", 2)), "{metrics}");
+        assert!(metrics.contains(&cache_lookups("hit", 3)), "{metrics}");
     }
 }
