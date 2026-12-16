@@ -260,7 +260,7 @@ async fn sev_snp_tcb_requirements(
         .get_or_init(|| short_lived_cache(1))
         .try_get_with(url.to_string(), fetch)
         .await
-        .map_err(|err: Arc<anyhow::Error>| anyhow!("{err:#}"))
+        .map_err(|err: Arc<anyhow::Error>| preserve_status(err.as_ref()))
 }
 
 async fn http_get<R: DeserializeOwned>(url: &str, timeout: Duration) -> Result<R> {
@@ -291,6 +291,14 @@ const MAX_QUOTED_BODY_BYTES: usize = 512;
 /// bound down to a boundary keeps it a byte bound, not a character count.
 fn quoted_body(body: &str) -> &str {
     &body[..body.floor_char_boundary(MAX_QUOTED_BODY_BYTES)]
+}
+
+pub(super) fn preserve_status(source: &anyhow::Error) -> anyhow::Error {
+    let wrapped = anyhow!("{source:#}");
+    match ra_rpc::code_of(source) {
+        Some(code) => wrapped.with_code(code),
+        None => wrapped,
+    }
 }
 
 async fn send_request<R: DeserializeOwned>(req: reqwest::RequestBuilder, url: &str) -> Result<R> {

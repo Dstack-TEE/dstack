@@ -407,7 +407,7 @@ impl KmsState {
         self.app_epochs
             .try_get_with(app_id.to_vec(), self.config.auth_api.app_epoch(app_id))
             .await
-            .map_err(|err| anyhow!("{err:#}"))
+            .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))
     }
 
     /// Legacy `signature` is epoch-stable. `signature_v1` is signed here so a
@@ -1022,7 +1022,7 @@ impl RpcHandler {
                 ),
             )
             .await
-            .map_err(|err| anyhow!("{err:#}"))
+            .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))
             .context("Failed to load cached self boot info")?;
         let response = self
             .state
@@ -1040,7 +1040,7 @@ impl RpcHandler {
                 Ok::<_, anyhow::Error>(response)
             })
             .await
-            .map_err(|err| anyhow!("{err:#}"))?;
+            .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))?;
         let epoch = self.state.authorized_epoch(&response, None)?;
         Ok(epoch)
     }
