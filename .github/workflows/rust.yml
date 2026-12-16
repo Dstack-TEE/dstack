@@ -76,9 +76,9 @@ jobs:
       with:
         workspaces: dstack
 
-    - name: Check offline SEV-SNP verification for WebAssembly
+    - name: Lint offline SEV-SNP verification for WebAssembly
       if: steps.changes.outputs.relevant == 'true'
-      run: cargo check --locked -p sev-snp-qvl --no-default-features --target wasm32-unknown-unknown
+      run: cargo clippy --locked -p sev-snp-qvl --no-default-features --target wasm32-unknown-unknown -- -D warnings
 
     - name: Run Clippy
       if: steps.changes.outputs.relevant == 'true'
