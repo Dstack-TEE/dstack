@@ -400,18 +400,12 @@ impl KmsState {
     async fn get_meta_auth_info(&self) -> Result<GetInfoResponse> {
         let snap = self.auth_info.read().await.clone();
         if let Some(snap) = snap {
-            if snap.loaded_at.elapsed() < AUTH_INFO_REFRESH {
+            if snap.loaded_at.elapsed() < AUTH_INFO_MAX_STALE {
                 return Ok(snap.info);
             }
-            let age = snap.loaded_at.elapsed();
-            match self.fetch_auth_info(false).await {
-                Ok(info) => Ok(info),
-                Err(err) if age < AUTH_INFO_MAX_STALE => {
-                    warn!("serving last auth info: {err:#}");
-                    Ok(snap.info)
-                }
-                Err(err) => Err(err).context("auth info is too stale to serve"),
-            }
+            self.fetch_auth_info(true)
+                .await
+                .context("auth info is too stale to serve")
         } else {
             self.fetch_auth_info(false).await
         }
@@ -3119,21 +3113,8 @@ mod tests {
     #[rocket::async_test]
     async fn get_meta_keeps_the_last_good_auth_info_while_the_backend_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let (url, server) =
-            upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO), (503, "down")]);
+        let (url, server) = upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO)]);
         let state = kms_state(dir.path(), &url);
-        let meta = RpcHandler {
-            state: state.clone(),
-            attestation: None,
-            remote_endpoint: None,
-        }
-        .get_meta()
-        .await
-        .unwrap();
-        assert_eq!(meta.chain_id, Some(1));
-        state
-            .age_auth_info(AUTH_INFO_REFRESH + Duration::from_secs(1))
-            .await;
         let meta = RpcHandler {
             state: state.clone(),
             attestation: None,
@@ -3144,13 +3125,24 @@ mod tests {
         .unwrap();
         assert_eq!(meta.chain_id, Some(1));
         let _ = server.join();
+        state
+            .age_auth_info(AUTH_INFO_REFRESH + Duration::from_secs(1))
+            .await;
+        let meta = RpcHandler {
+            state,
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_meta()
+        .await
+        .unwrap();
+        assert_eq!(meta.chain_id, Some(1));
     }
 
     #[rocket::async_test]
     async fn get_meta_refuses_auth_info_past_max_staleness() {
         let dir = tempfile::tempdir().unwrap();
-        let (url, server) =
-            upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO), (503, "down")]);
+        let (url, server) = upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO)]);
         let state = kms_state(dir.path(), &url);
         RpcHandler {
             state: state.clone(),
@@ -3160,6 +3152,7 @@ mod tests {
         .get_meta()
         .await
         .unwrap();
+        let _ = server.join();
         state
             .age_auth_info(AUTH_INFO_MAX_STALE + Duration::from_secs(1))
             .await;
@@ -3172,6 +3165,5 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("too stale"), "{err:#}");
-        let _ = server.join();
     }
 }
