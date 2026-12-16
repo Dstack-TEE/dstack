@@ -3007,7 +3007,8 @@ mod tests {
         let mut config = initial.config.clone();
         config.enforce_self_authorization = true;
         let rpc_ca = initial.rpc_listener_root().unwrap().ca.pem_cert.clone();
-        let state = KmsState::new(config, initial.keyring.clone(), rpc_ca).unwrap();
+        let keyring = Keyring::load(&config).unwrap();
+        let state = KmsState::new(config, keyring, rpc_ca).unwrap();
         let key = KeyPair::generate_for(&ra_tls::rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let dummy = ra_tls::attestation::Attestation {
             quote: ra_tls::attestation::AttestationQuote::DstackTdx(
