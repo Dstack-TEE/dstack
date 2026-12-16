@@ -1363,10 +1363,7 @@ impl KmsRpc for RpcHandler {
     }
 
     async fn sign_cert(self, request: SignCertRequest) -> Result<SignCertResponse> {
-        let cached = self.self_allowed_cached(Operation::KmsServe);
-        self.ensure_self_allowed(Operation::KmsServe)
-            .await
-            .context("KMS self authorization failed")?;
+        // reject an unauthenticated CSR before the self check reaches the backend
         let csr = match request.api_version {
             1 => {
                 let csr = CertSigningRequestV1::decode(&mut &request.csr[..])
@@ -1391,6 +1388,10 @@ impl KmsRpc for RpcHandler {
             .verify_with_ra_pubkey(&csr.pubkey, &self.state.attestation_verifier)
             .await
             .context("Quote verification failed")?;
+        let cached = self.self_allowed_cached(Operation::KmsServe);
+        self.ensure_self_allowed(Operation::KmsServe)
+            .await
+            .context("KMS self authorization failed")?;
         self.sign_attested_csr(&csr, &attestation, &request, cached)
             .await
     }
@@ -2998,6 +2999,39 @@ mod tests {
         assert_eq!(requests.len(), 1);
     }
 
+    #[rocket::async_test]
+    async fn sign_cert_rejects_a_bad_signature_before_the_auth_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, server) = rotated_kms(dir.path(), &[], |_| {}).await;
+        let key = KeyPair::generate_for(&ra_tls::rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let dummy = ra_tls::attestation::Attestation {
+            quote: ra_tls::attestation::AttestationQuote::DstackTdx(
+                ra_tls::attestation::TdxQuote {
+                    quote: vec![],
+                    event_log: vec![],
+                },
+            ),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let (_, mut request) = cert_request(&key, dummy, String::new());
+        request.signature[0] ^= 0xff;
+        let result = RpcHandler {
+            state,
+            attestation: None,
+            pending_attestation: None,
+            remote_endpoint: None,
+        }
+        .sign_cert(request)
+        .await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("Failed to verify csr signature"), "{err}");
+        assert!(auth_requests(server).is_empty());
+    }
+
     /// Fetch an env public key while the auth API answers the app epoch query
     /// with `status` and `body`.
     async fn env_pub_key(sealed: bool, status: u16, body: &'static str) -> Result<()> {
@@ -3294,6 +3328,7 @@ mod tests {
         RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_meta()
@@ -3315,6 +3350,7 @@ mod tests {
                     RpcHandler {
                         state,
                         attestation: None,
+                        pending_attestation: None,
                         remote_endpoint: None,
                     }
                     .get_meta()
@@ -3350,6 +3386,7 @@ mod tests {
         let first = RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_app_env_encrypt_pub_key(AppId {
@@ -3361,6 +3398,7 @@ mod tests {
             let again = RpcHandler {
                 state: state.clone(),
                 attestation: None,
+                pending_attestation: None,
                 remote_endpoint: None,
             }
             .get_app_env_encrypt_pub_key(AppId {
@@ -3381,6 +3419,7 @@ mod tests {
         RpcHandler {
             state: state.clone(),
             attestation: None,
+            pending_attestation: None,
             remote_endpoint: None,
         }
         .get_app_env_encrypt_pub_key(AppId {

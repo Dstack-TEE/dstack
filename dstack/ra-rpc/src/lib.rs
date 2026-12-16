@@ -487,7 +487,39 @@ mod coded_error_tests {
 
 #[cfg(test)]
 mod pending_attestation_tests {
-    use super::CallContext;
+    use super::{CallContext, PendingAttestation};
+    use ra_tls::attestation::{AppInfo, Attestation, AttestationQuote, TdxQuote};
+
+    fn pending_quote() -> PendingAttestation {
+        PendingAttestation::new(
+            Attestation {
+                quote: AttestationQuote::DstackTdx(TdxQuote {
+                    quote: vec![],
+                    event_log: vec![],
+                }),
+                runtime_events: vec![],
+                report_data: [0; 64],
+                config: String::new(),
+                report: (),
+            }
+            .into_versioned(),
+            vec![],
+        )
+    }
+
+    fn cert_app_info() -> AppInfo {
+        AppInfo {
+            app_id: vec![1, 2, 3],
+            compose_hash: vec![],
+            instance_id: vec![],
+            device_id: vec![],
+            mr_system: [0; 32],
+            mr_aggregated: [0; 32],
+            os_image_hash: vec![],
+            key_provider_info: vec![],
+            init_script_hashes: None,
+        }
+    }
 
     #[test]
     fn kms_issued_cert_app_id_is_visible_without_a_quote() {
@@ -500,5 +532,19 @@ mod pending_attestation_tests {
             cert_app_info: None,
         };
         assert_eq!(ctx.remote_app_id(), Some(&[1, 2, 3][..]));
+    }
+
+    #[test]
+    fn pending_quote_hides_cert_app_identity() {
+        let ctx = CallContext {
+            state: &(),
+            attestation: None,
+            pending_attestation: Some(pending_quote()),
+            remote_endpoint: None,
+            cert_app_id: Some(vec![1, 2, 3]),
+            cert_app_info: Some(cert_app_info()),
+        };
+        assert!(ctx.remote_app_id().is_none());
+        assert!(ctx.remote_app_info().is_none());
     }
 }
