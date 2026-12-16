@@ -3177,6 +3177,20 @@ mod tests {
     }
 
     #[test]
+    fn tdx_pccs_fetch_failure_is_not_a_quote_verdict() {
+        let err =
+            anyhow!("error sending request for url (pccs)").context("failed to verify TDX quote");
+        assert!(!quote_is_verdict(&err), "{err:#}");
+    }
+
+    #[test]
+    fn snp_kds_collateral_unavailable_is_not_a_quote_verdict() {
+        let err = anyhow!("kds fetch failed");
+        assert!(!sev_snp_qvl::collateral_unavailable(&err));
+        assert!(!quote_is_verdict(&map_snp_error(err)));
+    }
+
+    #[test]
     fn tdx_v2_preimage_failures_are_quote_verdicts() {
         let mut event = TdxEvent::from(RuntimeEvent::new(
             "app-id".into(),

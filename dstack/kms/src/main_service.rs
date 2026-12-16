@@ -994,6 +994,16 @@ fn ensure_key_release_allowed(boot_info: &BootInfo, policy: KeyReleasePolicy) ->
     }
 }
 
+/// 422 only for dstack-side quote content. PCCS/KDS/collateral stay 503.
+fn classify_quote_error(err: anyhow::Error) -> anyhow::Error {
+    if quote_is_verdict(&err) {
+        err.context("invalid quote").with_code(CODE_UNPROCESSABLE)
+    } else {
+        err.context("quote verification unavailable")
+            .with_code(CODE_UNAVAILABLE)
+    }
+}
+
 impl RpcHandler {
     async fn ensure_self_allowed(&self, operation: Operation) -> Result<u32> {
         if !self.state.config.enforce_self_authorization {
@@ -1382,14 +1392,7 @@ impl KmsRpc for RpcHandler {
             .await
         {
             Ok(verified) => verified,
-            Err(err) if quote_is_verdict(&err) => {
-                return Err(err.context("invalid quote").with_code(CODE_UNPROCESSABLE));
-            }
-            Err(err) => {
-                return Err(err
-                    .context("quote verification unavailable")
-                    .with_code(CODE_UNAVAILABLE));
-            }
+            Err(err) => return Err(classify_quote_error(err)),
         };
         let cached = self.self_allowed_cached(Operation::KmsServe);
         self.ensure_self_allowed(Operation::KmsServe)

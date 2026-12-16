@@ -14,6 +14,7 @@ use dstack_types::authorization;
 pub(crate) use dstack_types::authorization::AuthorizationOperation as Operation;
 use http_client::prpc::PrpcClient;
 use moka::future::Cache;
+use ra_rpc::{ErrorExt, CODE_UNAVAILABLE};
 use ra_tls::attestation::{AttestationVerifier, VerifiedAttestation, VersionedAttestation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -294,12 +295,30 @@ fn quoted_body(body: &str) -> &str {
 
 async fn send_request<R: DeserializeOwned>(req: reqwest::RequestBuilder, url: &str) -> Result<R> {
     static USER_AGENT: &str = concat!("dstack-kms/", env!("CARGO_PKG_VERSION"));
-    let response = req.header("User-Agent", USER_AGENT).send().await?;
+    let response = match req.header("User-Agent", USER_AGENT).send().await {
+        Ok(response) => response,
+        Err(err) => {
+            return Err(
+                anyhow!("auth api {url} request failed: {err:#}").with_code(CODE_UNAVAILABLE)
+            );
+        }
+    };
     let status = response.status();
-    let body = response.text().await?;
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(err) => {
+            return Err(
+                anyhow!("auth api {url} request failed: {err:#}").with_code(CODE_UNAVAILABLE)
+            );
+        }
+    };
     let short_body = quoted_body(&body);
     if !status.is_success() {
-        bail!("auth api {url} returned {status}: {short_body}");
+        let err = anyhow!("auth api {url} returned {status}: {short_body}");
+        if status.is_server_error() {
+            return Err(err.with_code(CODE_UNAVAILABLE));
+        }
+        return Err(err);
     }
     serde_json::from_str(&body).with_context(|| {
         format!("failed to decode response from {url}, status={status}, body={short_body}")
@@ -808,10 +827,21 @@ pub(crate) mod tests {
             "the auth API call was still running after 10s"
         );
         let error = outcome.unwrap().expect_err("a silent backend must fail");
+        let msg = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("timed out") || format!("{error:#}").contains("timeout"),
-            "unexpected error: {error:#}"
+            msg.contains("timed out") || msg.contains("timeout") || msg.contains("request failed"),
+            "unexpected error: {msg}"
         );
+        assert_eq!(ra_rpc::code_of(&error), Some(CODE_UNAVAILABLE));
+    }
+
+    #[rocket::async_test]
+    async fn auth_api_server_errors_are_unavailable() {
+        let (url, server) = serve_with_status(vec![(503, "down")]);
+        let auth = webhook(url);
+        let err = auth.get_info().await.expect_err("5xx must fail");
+        assert_eq!(ra_rpc::code_of(&err), Some(CODE_UNAVAILABLE), "{err:#}");
+        let _ = server.join();
     }
 
     #[test]
