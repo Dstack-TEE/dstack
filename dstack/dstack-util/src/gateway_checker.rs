@@ -876,12 +876,12 @@ mod tests {
 
         let frozen = Some(T0 - HANDSHAKE_TIMEOUT);
         assert_eq!(
-            checker.decide(obs(T0 + 190, true, frozen)),
+            checker.decide(obs(190, true, frozen)),
             None,
             "must not force 10s into a 30s quote cooldown"
         );
         assert_eq!(
-            checker.decide(obs(T0 + 210, true, frozen)),
+            checker.decide(obs(210, true, frozen)),
             Some(STALE_HANDSHAKE),
             "forced refresh is due once the quote delay elapses"
         );
