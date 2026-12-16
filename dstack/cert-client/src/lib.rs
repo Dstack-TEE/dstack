@@ -98,11 +98,15 @@ impl ErrorBackoff {
     pub fn check(&self) -> Result<()> {
         if let Some(until) = self.next_attempt {
             if Instant::now() < until {
+                let remaining = until.saturating_duration_since(Instant::now());
                 let reason = self
                     .last_error
                     .as_deref()
-                    .unwrap_or("kms request delayed after a deterministic error");
-                bail!("{reason}");
+                    .unwrap_or("a deterministic kms error");
+                bail!(
+                    "cached cooldown after a deterministic kms error ({}s remaining): {reason}",
+                    remaining.as_secs().max(1)
+                );
             }
         }
         Ok(())
@@ -1091,7 +1095,9 @@ mod tests {
         backoff.check().unwrap();
         backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
         let err = backoff.check().unwrap_err();
-        assert!(err.to_string().contains("status"));
+        let msg = err.to_string();
+        assert!(msg.contains("cached cooldown"), "{msg}");
+        assert!(msg.contains("remaining"), "{msg}");
         backoff.record_success();
         backoff.check().unwrap();
     }
