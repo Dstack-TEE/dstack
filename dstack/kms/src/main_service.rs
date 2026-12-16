@@ -971,12 +971,23 @@ fn ensure_ticket_presented(
             .rejection_reason
             .eq_ignore_ascii_case("invalid launch ticket")
     {
-        bail!(
+        return Err(anyhow!(
             "Authorization denied: {}: no launch ticket was presented; {hint}",
             response.rejection_reason
-        );
+        )
+        .with_code(CODE_FORBIDDEN));
     }
     Ok(())
+}
+
+/// A KMS self-check denial is server-side unavailability, not a guest-app 403.
+fn map_self_auth_denial(err: anyhow::Error) -> anyhow::Error {
+    if ra_rpc::code_of(&err) == Some(CODE_FORBIDDEN) {
+        err.context("KMS is not authorized to serve")
+            .with_code(CODE_UNAVAILABLE)
+    } else {
+        err
+    }
 }
 
 fn ensure_key_release_allowed(boot_info: &BootInfo, policy: KeyReleasePolicy) -> Result<()> {
@@ -1006,43 +1017,47 @@ fn classify_quote_error(err: anyhow::Error) -> anyhow::Error {
 
 impl RpcHandler {
     async fn ensure_self_allowed(&self, operation: Operation) -> Result<u32> {
-        if !self.state.config.enforce_self_authorization {
-            let epoch = self.state.current_epoch_from_info().await?;
-            self.state.ensure_rpc_ca(epoch)?;
-            return Ok(epoch);
-        }
-        let boot_info = self
-            .state
-            .self_boot_info
-            .try_get_with(
-                (),
-                local_kms_boot_info(
-                    &self.state.config.auth_api,
-                    &self.state.attestation_verifier,
-                ),
-            )
-            .await
-            .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))
-            .context("Failed to load cached self boot info")?;
-        let response = self
-            .state
-            .self_allowed
-            .try_get_with(operation, async {
-                let response = self
-                    .state
-                    .config
-                    .auth_api
-                    .authorize_kms(&boot_info, operation, None, "")
-                    .await
-                    .context("Failed to call self KMS auth check")?;
-                let epoch = self.state.authorized_epoch(&response, None)?;
+        async {
+            if !self.state.config.enforce_self_authorization {
+                let epoch = self.state.current_epoch_from_info().await?;
                 self.state.ensure_rpc_ca(epoch)?;
-                Ok::<_, anyhow::Error>(response)
-            })
-            .await
-            .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))?;
-        let epoch = self.state.authorized_epoch(&response, None)?;
-        Ok(epoch)
+                return Ok(epoch);
+            }
+            let boot_info = self
+                .state
+                .self_boot_info
+                .try_get_with(
+                    (),
+                    local_kms_boot_info(
+                        &self.state.config.auth_api,
+                        &self.state.attestation_verifier,
+                    ),
+                )
+                .await
+                .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))
+                .context("Failed to load cached self boot info")?;
+            let response = self
+                .state
+                .self_allowed
+                .try_get_with(operation, async {
+                    let response = self
+                        .state
+                        .config
+                        .auth_api
+                        .authorize_kms(&boot_info, operation, None, "")
+                        .await
+                        .context("Failed to call self KMS auth check")?;
+                    let epoch = self.state.authorized_epoch(&response, None)?;
+                    self.state.ensure_rpc_ca(epoch)?;
+                    Ok::<_, anyhow::Error>(response)
+                })
+                .await
+                .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))?;
+            let epoch = self.state.authorized_epoch(&response, None)?;
+            Ok(epoch)
+        }
+        .await
+        .map_err(map_self_auth_denial)
     }
 
     async fn ensure_attested(&self) -> Result<&VerifiedAttestation> {
@@ -1719,13 +1734,14 @@ mod tests {
             latest_root_epoch: 0,
             latest_root_epoch_hash: String::new(),
         };
-        let err = ensure_ticket_presented(&denied("Invalid launch ticket"), "", "hint")
-            .unwrap_err()
-            .to_string();
+        let err =
+            ensure_ticket_presented(&denied("Invalid launch ticket"), "", "hint").unwrap_err();
         assert!(
-            err.contains("no launch ticket was presented; hint"),
+            err.to_string()
+                .contains("no launch ticket was presented; hint"),
             "{err}"
         );
+        assert_eq!(ra_rpc::code_of(&err), Some(CODE_FORBIDDEN), "{err:#}");
         // A presented ticket, or another denial, keeps the backend's reason alone.
         assert!(ensure_ticket_presented(&denied("invalid launch ticket"), "t", "hint").is_ok());
         assert!(ensure_ticket_presented(&denied("Compose hash not allowed"), "", "hint").is_ok());
@@ -2403,10 +2419,15 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(handler
+        let denied = handler
             .ensure_self_allowed(Operation::KmsExportKeys)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(
+            ra_rpc::code_of(&denied),
+            Some(CODE_UNAVAILABLE),
+            "{denied:#}"
+        );
         assert_eq!(
             handler
                 .ensure_self_allowed(Operation::KmsServe)

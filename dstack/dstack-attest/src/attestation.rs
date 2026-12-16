@@ -13,32 +13,37 @@ pub const TDX_QUOTE_REPORT_DATA_RANGE: std::ops::Range<usize> = 568..632;
 ///
 /// Display is a fixed kind, never the attacker-controlled event name or quote
 /// bytes, so it is safe to return to a caller and to store in a cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `source` keeps the original causes so `{err:#}` and typed downcasts still
+/// see them after the wrap.
+#[derive(Debug)]
 pub struct QuoteVerdict {
     kind: &'static str,
+    source: Option<anyhow::Error>,
 }
 
 impl QuoteVerdict {
+    fn of(kind: &'static str) -> Self {
+        Self { kind, source: None }
+    }
+
     pub fn report_data() -> Self {
-        Self {
-            kind: "report-data",
-        }
+        Self::of("report-data")
     }
 
     pub fn event_log() -> Self {
-        Self { kind: "event-log" }
+        Self::of("event-log")
     }
 
     pub fn tcb() -> Self {
-        Self { kind: "tcb" }
+        Self::of("tcb")
     }
 
     pub fn rtmr() -> Self {
-        Self { kind: "rtmr" }
+        Self::of("rtmr")
     }
 
     pub fn host_data() -> Self {
-        Self { kind: "host-data" }
+        Self::of("host-data")
     }
 }
 
@@ -48,7 +53,10 @@ fn verdict(kind: QuoteVerdict, err: anyhow::Error) -> anyhow::Error {
     if quote_is_verdict(&err) {
         err
     } else {
-        anyhow!(kind).context(err)
+        anyhow::Error::new(QuoteVerdict {
+            kind: kind.kind,
+            source: Some(err),
+        })
     }
 }
 
@@ -72,7 +80,11 @@ impl fmt::Display for QuoteVerdict {
     }
 }
 
-impl std::error::Error for QuoteVerdict {}
+impl std::error::Error for QuoteVerdict {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_ref().map(|err| err.as_ref())
+    }
+}
 
 /// Whether `err` is a quote content/signature verdict rather than a collateral
 /// or transport failure. Default is retryable: unknown errors are not cached.
@@ -3174,6 +3186,24 @@ mod tests {
         assert!(quote_is_verdict(&err), "{err:#}");
         let err = map_snp_error(anyhow!("kds unavailable"));
         assert!(!quote_is_verdict(&err), "{err:#}");
+    }
+
+    #[test]
+    fn nested_snp_report_data_mismatch_survives_verdict_wrap() {
+        let nested = anyhow!(sev_snp_qvl::ReportDataMismatch).context("snp quote verify");
+        assert!(sev_snp_qvl::report_data_mismatch(&nested), "{nested:#}");
+        let wrapped = map_snp_error(nested);
+        assert!(quote_is_verdict(&wrapped), "{wrapped:#}");
+        assert!(
+            sev_snp_qvl::report_data_mismatch(&wrapped),
+            "typed ReportDataMismatch must remain in the chain after verdict wrap, got {wrapped:#}"
+        );
+        let rendered = format!("{wrapped:#}");
+        assert!(
+            rendered.contains("amd sev-snp report_data mismatch"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("snp quote verify"), "{rendered}");
     }
 
     #[test]
