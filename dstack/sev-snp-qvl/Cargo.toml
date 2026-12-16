@@ -10,17 +10,25 @@ edition.workspace = true
 license.workspace = true
 description = "AMD SEV-SNP Quote Verification Library"
 
+[features]
+default = ["kds"]
+kds = ["dep:hex", "dep:moka", "dep:reqwest", "dep:tokio"]
+
 [dependencies]
 anyhow.workspace = true
-hex.workspace = true
-moka = { workspace = true, features = ["future"] }
-reqwest.workspace = true
+hex = { workspace = true, optional = true }
+moka = { workspace = true, features = ["future"], optional = true }
+reqwest = { workspace = true, optional = true }
 sev.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
 x509-parser = { workspace = true, features = ["verify"] }
 rustls-pki-types.workspace = true
 rustls-webpki = { workspace = true, features = ["ring"] }
 pem.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# Verification uses no entropy. Let the final binary choose a backend if needed.
+getrandom = { version = "0.2", features = ["custom"] }
 
 [dev-dependencies]
 rcgen.workspace = true

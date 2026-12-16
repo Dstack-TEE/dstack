@@ -61,6 +61,7 @@ jobs:
       with:
         toolchain: 1.92.0
         components: clippy, rustfmt
+        targets: wasm32-unknown-unknown
 
     # The largest job in the repository was compiling the workspace from nothing
     # on every run. `simulator-release.yml` already caches this way; this brings
@@ -74,6 +75,10 @@ jobs:
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: dstack
+
+    - name: Lint offline SEV-SNP verification for WebAssembly
+      if: steps.changes.outputs.relevant == 'true'
+      run: cargo clippy --locked -p sev-snp-qvl --no-default-features --target wasm32-unknown-unknown -- -D warnings
 
     - name: Run Clippy
       if: steps.changes.outputs.relevant == 'true'

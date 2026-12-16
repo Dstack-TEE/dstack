@@ -12,7 +12,9 @@
 use dstack_attest::attestation::{AttestationQuote, VersionedAttestation};
 use dstack_mr::sev::{sev_os_image_measurement_from_input, verify_sev_launch, MeasurementInput};
 use dstack_types::{mr_config::MrConfigV3, KeyProviderKind};
-use sev_snp_qvl::{verify_amd_snp_attestation, AmdSnpAttestationInput, VerifiedAmdSnpReport};
+use sev_snp_qvl::{
+    verify_amd_snp_attestation, AmdSnpAttestationInput, QuoteVerifier, VerifiedAmdSnpReport,
+};
 use sha2::{Digest, Sha256};
 
 /// Real SEV-SNP attestation captured from a dstack CVM (VersionedAttestation, SCALE V0).
@@ -135,6 +137,21 @@ fn fixture_report() -> Vec<u8> {
         panic!("expected an AMD SEV-SNP quote");
     };
     quote.report.clone()
+}
+
+#[test]
+fn verify_sev_snp_with_supplied_crl() {
+    let verifier = QuoteVerifier::new_prod();
+    let report = fixture_report();
+    let chain = [SEV_ASK_PEM.to_vec(), SEV_VCEK_PEM.to_vec()];
+    let crl = include_bytes!("../../sev-snp-qvl/testdata/amd-milan.crl");
+    let verify =
+        |now| verifier.verify_with_collateral(&report, &chain, crl, &expected_report_data(), now);
+
+    verify(1_794_000_000).expect("current Milan CRL");
+    let err = verify(1_797_000_000).expect_err("expired Milan CRL");
+    assert!(sev_snp_qvl::collateral_unavailable(&err), "{err:#}");
+    assert!(format!("{err:#}").contains("not current"), "{err:#}");
 }
 
 fn upgrade_snp_config_for_split_measurement(config: &str) -> String {

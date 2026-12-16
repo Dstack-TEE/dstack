@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -127,4 +128,113 @@ async fn an_unusable_crl_is_unavailable_collateral_and_is_refetched() {
         assert!(collateral_unavailable(&err), "{err:#}");
     }
     server.await.unwrap();
+}
+
+/// `fetch_and_verify` takes the KDS branch whenever `cert_chain` is empty,
+/// and that branch reached `AttestationReport::from_bytes` with whatever
+/// the requester sent. `from_bytes` reads `bytes[0..4]` and, for an unknown
+/// version, `bytes[392]`, unguarded — so an empty report is an abort, not a
+/// rejected request. Both shapes come straight out of a `POST /verify`
+/// body.
+#[test]
+fn a_short_report_without_a_cert_chain_is_rejected_rather_than_parsed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build a test runtime");
+    let verifier = QuoteVerifier::new_prod();
+    let kds = AmdKdsClient::new().expect("failed to build a KDS client");
+
+    // Empty: `&bytes[0..4]` is out of range.
+    // Four bytes of version 3: `bytes[392]` is out of range.
+    for report in [vec![], vec![0x03, 0x00, 0x00, 0x00], vec![0u8; 1183]] {
+        let err = runtime
+            .block_on(verifier.fetch_and_verify(&kds, &report, &[], &[0u8; 64]))
+            .expect_err("a short report must be rejected");
+        assert!(
+            err.to_string()
+                .contains("invalid amd sev-snp report length"),
+            "unexpected error for a {}-byte report: {err:#}",
+            report.len()
+        );
+    }
+}
+
+#[test]
+fn amd_kds_vcek_url_binds_chip_id_and_reported_tcb() {
+    let chip_id = [0xab; 64];
+    let tcb = AmdSnpTcbVersion {
+        fmc: None,
+        bootloader: 1,
+        tee: 2,
+        snp: 3,
+        microcode: 4,
+    };
+
+    let url = amd_kds_vcek_url_with_base(
+        AMD_KDS_DEFAULT_BASE_URL,
+        AmdSnpProduct::Genoa,
+        &chip_id,
+        tcb,
+    )
+    .unwrap();
+
+    assert_eq!(
+        url,
+        format!(
+            "https://kdsintf.amd.com/vcek/v1/Genoa/{}?blSPL=1&teeSPL=2&snpSPL=3&ucodeSPL=4",
+            hex::encode(chip_id)
+        )
+    );
+}
+
+#[test]
+fn amd_kds_vcek_url_for_turin_uses_short_chip_id_and_fmc() {
+    let chip_id = [0xab; 64];
+    let tcb = AmdSnpTcbVersion {
+        fmc: Some(5),
+        bootloader: 1,
+        tee: 2,
+        snp: 3,
+        microcode: 4,
+    };
+
+    let url = amd_kds_vcek_url_with_base(
+        AMD_KDS_DEFAULT_BASE_URL,
+        AmdSnpProduct::Turin,
+        &chip_id,
+        tcb,
+    )
+    .unwrap();
+
+    assert_eq!(
+        url,
+        "https://kdsintf.amd.com/vcek/v1/Turin/abababababababab?fmcSPL=5&blSPL=1&teeSPL=2&snpSPL=3&ucodeSPL=4"
+    );
+}
+
+#[test]
+fn amd_kds_endpoint_joins_base_url_and_relative_path() {
+    assert_eq!(
+        join_amd_kds_url("https://mirror.example.com/vcek/v1/", "/Genoa/cert_chain"),
+        "https://mirror.example.com/vcek/v1/Genoa/cert_chain"
+    );
+}
+
+#[test]
+fn amd_kds_cert_chain_extracts_ask_pem_and_ark_pem() {
+    let chain = b"-----BEGIN CERTIFICATE-----\nASK\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nARK\n-----END CERTIFICATE-----\n";
+
+    let (ark_cert, ask_cert) = extract_ark_ask_from_amd_kds_cert_chain(chain).unwrap();
+
+    assert_eq!(
+        ask_cert.bytes,
+        b"-----BEGIN CERTIFICATE-----\nASK\n-----END CERTIFICATE-----\n".to_vec()
+    );
+    assert_eq!(ask_cert.encoding, CertEncoding::Pem);
+    assert_eq!(
+        ark_cert.bytes,
+        b"-----BEGIN CERTIFICATE-----\nARK\n-----END CERTIFICATE-----\n".to_vec()
+    );
+    assert_eq!(ark_cert.encoding, CertEncoding::Pem);
 }
