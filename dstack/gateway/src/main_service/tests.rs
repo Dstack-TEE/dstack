@@ -3109,6 +3109,7 @@ mod wg_key_proof_policy {
             .subject("gateway-peer")
             .key(&cert_key)
             .attestation(&bad_att)
+            .app_id(&state.proxy.my_app_id)
             .build()
             .self_signed()
             .unwrap();
@@ -3122,7 +3123,7 @@ mod wg_key_proof_policy {
             CallContext::builder()
                 .state(&state.proxy)
                 .attestation(client_att)
-                .remote_app_id(state.proxy.my_app_id.clone())
+                .client_cert(ra_rpc::ClientCert::new(cert.der().to_vec()))
                 .build(),
         )
         .unwrap();

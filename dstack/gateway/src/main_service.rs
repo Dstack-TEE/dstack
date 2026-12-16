@@ -22,8 +22,8 @@ use dstack_gateway_rpc::{
     WireGuardConfig, WireGuardPeer,
 };
 use or_panic::ResultOrPanic;
-use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
-use ra_tls::attestation::AppInfo;
+use ra_rpc::{CallContext, ClientCert, RemoteEndpoint, RpcCall};
+use ra_tls::{attestation::AppInfo, traits::CertExt};
 use rand::seq::IteratorRandom;
 use rinja::Template as _;
 use safe_write::safe_write_with_mode;
@@ -2921,18 +2921,21 @@ fn ensure_wg_key_proof(
 
 pub struct RpcHandler {
     remote_endpoint: Option<RemoteEndpoint>,
-    remote_app_id: Option<Vec<u8>>,
-    remote_app_info: Option<AppInfo>,
+    client_cert: Option<ClientCert>,
     attestation: ra_rpc::ClientAttestation,
     state: Proxy,
 }
 
 impl RpcHandler {
     fn ensure_from_gateway(&self) -> Result<()> {
-        if self.remote_app_id.is_none() {
+        let remote_app_id = self
+            .client_cert
+            .as_ref()
+            .map_or(Ok(None), CertExt::get_app_id)?;
+        let Some(remote_app_id) = remote_app_id else {
             bail!("Client authentication is required");
-        }
-        if Some(&self.state.my_app_id) != self.remote_app_id.as_ref() {
+        };
+        if remote_app_id != self.state.my_app_id {
             bail!("Remote app id is not from dstack-gateway");
         }
         Ok(())
@@ -2941,7 +2944,11 @@ impl RpcHandler {
 
 impl GatewayRpc for RpcHandler {
     async fn register_cvm(self, request: RegisterCvmRequest) -> Result<RegisterCvmResponse> {
-        let app_info = match self.remote_app_info {
+        let cert_app_info = self
+            .client_cert
+            .as_ref()
+            .map_or(Ok(None), CertExt::get_app_info)?;
+        let app_info = match cert_app_info {
             Some(app_info) => app_info,
             None => {
                 let Some(ra) = self.attestation.resolve().await? else {
@@ -3072,8 +3079,7 @@ impl RpcCall<Proxy> for RpcHandler {
     fn construct(context: CallContext<'_, Proxy>) -> Result<Self> {
         Ok(RpcHandler {
             remote_endpoint: context.remote_endpoint,
-            remote_app_id: context.remote_app_id,
-            remote_app_info: context.remote_app_info,
+            client_cert: context.client_cert,
             attestation: context.attestation,
             state: context.state.clone(),
         })
