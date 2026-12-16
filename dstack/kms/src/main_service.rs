@@ -408,6 +408,7 @@ impl KmsState {
             .context("no root matches the running TLS listener")
     }
 
+    #[cfg(test)]
     async fn cached_app_env_encrypt_pub_key(
         &self,
         epoch: u32,
