@@ -4,12 +4,13 @@
 # Assert that a built kernel .config actually contains what a dstack kconfig
 # fragment asked for. Kconfig silently drops a request whose dependencies are
 # not met and silently clamps a tristate to the value of what it depends on, so
-# a fragment line is a wish, not a guarantee: os/yocto's dstack-docker.cfg
-# carried four such lines for a long time -- CONFIG_BRIDGE_NF_EBTABLES=y under
-# CONFIG_BRIDGE=m, two xtables matches clamped to =m and a symbol deleted
-# upstream -- and the builds kept succeeding. CONFIG_SECURITY_SELINUX=y on a
+# a fragment line is a wish, not a guarantee: the former Yocto backend's
+# dstack-docker.cfg carried four such lines for a long time --
+# CONFIG_BRIDGE_NF_EBTABLES=y under CONFIG_BRIDGE=m, two xtables matches
+# clamped to =m and a symbol deleted upstream -- and the builds kept
+# succeeding. CONFIG_SECURITY_SELINUX=y on a
 # tree with CONFIG_SECURITY=n was a fifth, fixed separately by the SELinux
-# parity work. Both OS backends run this so neither can drift again.
+# parity work. The kernel build runs this so it cannot drift again.
 #
 # Usage: check-kernel-config.sh <built .config> [fragment ...]
 set -euo pipefail
@@ -22,8 +23,7 @@ fi
 failed=0
 # A fragment that was truncated, moved or emptied would otherwise pass by
 # asserting nothing. The floor is per fragment rather than a total, so it stays
-# meaningful no matter how many fragments a backend passes: the smallest one
-# checked today (dstack-docker.cfg) carries 77 assertions.
+# meaningful no matter how many fragments a backend passes.
 MIN_ASSERTIONS_PER_FRAGMENT=10
 for fragment in "$@"; do
     [[ -r "$fragment" ]] || { printf 'unreadable kernel fragment: %s\n' "$fragment" >&2; exit 1; }

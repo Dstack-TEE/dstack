@@ -10,7 +10,7 @@ component_cache_key() {
     key_value "$NVIDIA_VERSION" "$NVIDIA_RUN_SHA256" \
       "$NVIDIA_FABRICMANAGER_SHA256" "$NVIDIA_NSCQ_SHA256" "$NVIDIA_OPEN_REVISION"
     key_file "$COMPONENT_PATH/nvidia-build.sh"
-    key_tree os/yocto/layers/meta-nvidia/recipes-graphics/nvidia
+    key_tree os/common/nvidia
     key_tools gcc make
 }
 

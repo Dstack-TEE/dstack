@@ -63,7 +63,7 @@ Run the hardening audit against the release kernel config and rootfs; it must
 exit zero with `failures=0`:
 
 ```bash
-os/yocto/tools/aws/audit-aws-ec2-image-hardening.sh \
+os/common/scripts/audit-aws-ec2-image-hardening.sh \
   --kernel-config <kernel .config> \
   --rootfs-manifest <rootfs package manifest> \
   --rootfs-squashfs <rootfs squashfs>

@@ -6,36 +6,17 @@ produce it.
 ```text
 os/
 ├── build.sh                  # backend selector
-├── common/rootfs/            # backend-independent guest payload
-├── common/scripts/           # checks both backends run
+├── common/                   # backend-independent guest payload, patches and checks
 ├── image/                    # backend-independent release assembler
 ├── spec/                     # versioned backend artifact contract
-├── mkosi/                    # default, recommended Debian/mkosi backend
-└── yocto/                    # DEPRECATED backend; do not use for new work
-    ├── deps/                 # external Yocto layers (git submodules)
-    ├── layers/               # dstack-owned Yocto layers
-    └── tools/                # Yocto-specific host workarounds
+└── mkosi/                    # Debian/mkosi backend
 ```
 
-> [!IMPORTANT]
-> **mkosi is the default and recommended backend.** The Yocto backend is
-> **deprecated**: it is kept only so existing Yocto images can still be rebuilt,
-> and it will be removed. Do not build new images with it, add features to it,
-> or port changes to it unless you are maintaining a legacy image.
-
-> [!CAUTION]
-> **Do not delete `os/yocto/` yet.** The mkosi backend
-> still reads files from `os/yocto/layers/` and `os/yocto/tools/` as live build
-> inputs: kernel, OVMF and ZFS patches, the initramfs `init` script, several
-> systemd units and configuration files, the AWS hardening audit script, and
-> the version and parity references checked by `os/mkosi/tests/acceptance.sh`.
-> A change to one of those files changes the default mkosi image, and removing
-> them breaks it. Move a file into `os/common/` or `os/mkosi/` before retiring
-> it from the Yocto tree. `grep -rn yocto os/mkosi` lists the current uses.
+See [`common/README.md`](common/README.md) for what lives in `common/`.
 
 A backend can be added at `os/<backend>/` without moving shared payload or
-duplicating release packaging. Both backends implement the same
-artifact-manifest and common release-assembly contract; see
+duplicating release packaging. Every backend implements the artifact-manifest and
+common release-assembly contract; see
 [`mkosi/README.md`](mkosi/README.md) for the mkosi backend's scope and
 acceptance criteria.
 
@@ -53,8 +34,7 @@ submodules are needed. See [Build the dstack guest OS](../docs/building-guest-os
 for prerequisites, output verification, flavor selection, reproducibility
 checking, incremental development, and troubleshooting.
 
-The lower-level native backend interface remains available and defaults to
-mkosi:
+The lower-level native backend interface remains available:
 
 ```bash
 ./os/build.sh --build-dir "$PWD/os/mkosi/build"
@@ -62,10 +42,6 @@ mkosi:
 
 `--flavors "prod dev"` selects image flavors. Native builds require the pinned
 mkosi version and its host dependencies; see [`mkosi/README.md`](mkosi/README.md).
-
-The deprecated Yocto backend is reachable only through explicitly named
-entrypoints (`make os-image-yocto`, `./os/build.sh --backend yocto`), each of
-which prints a deprecation warning.
 
 ## Backend contract
 
@@ -80,21 +56,15 @@ owns partitioned disk creation, release metadata, TDX/SNP/GCP measurement
 material, checksums, and tarballs. Backends own how the kernel, initramfs,
 firmware, dm-verity rootfs, and optional UKI are built.
 
-The mkosi backend exports its manifest from `mkosi.postoutput`; the deprecated
-Yocto backend does so in `os/yocto/scripts/export-artifacts.sh`. Both hand the
-manifest to `../image/assemble.sh` for backend-independent packaging.
+The mkosi backend exports its manifest from `mkosi.postoutput` and hands it to
+`../image/assemble.sh` for backend-independent packaging.
 
 ## Source boundaries
 
-Neither backend depends on a nested dstack submodule. The mkosi backend mounts
-the repository as an ephemeral mkosi build source, so build scripts cannot
-mutate the checkout; its component descriptors declare which paths feed each
-component's cache key. The deprecated Yocto guest recipe stages only the inputs
-it needs:
-
-- `dstack/` for core Rust services,
-- `sdk/rust/` for public Rust SDK workspace members,
-- `os/common/rootfs/` for OS-owned payload.
+The mkosi backend does not depend on any submodule. It mounts the repository
+as an ephemeral mkosi build source, so build scripts cannot mutate the
+checkout; its component descriptors declare which paths feed each component's
+cache key.
 
 ## Licensing
 

@@ -9,6 +9,16 @@ for component in dstack-rust image-tools container-stack sysbox nvattest kernel 
   test -f "$D/components/$component/$component.sh"
   test -x "$D/components/$component/$component-build.sh"
 done
+# Every literal os/common path the build names must exist, so a stale path
+# fails here instead of 40 minutes into an image build. Paths that contain a
+# shell expansion are skipped.
+# shellcheck disable=SC2016
+while read -r path; do
+  path=${path%.}; path=${path%/}
+  [[ -e "$D/../../$path" ]] || { echo "missing build input: $path" >&2; exit 1; }
+done < <(grep -d skip -hoE 'os/common/[A-Za-z0-9._/${}-]+' "$D"/build.sh \
+  "$D"/mkosi.{build,clean,conf,finalize,postinst,postoutput} \
+  "$D"/components/*/* "$D"/scripts/* | grep -v '\$' | sort -u)
 # shellcheck source=/dev/null
 source "$D/versions.env"
 [[ $KERNEL_VERSION != *-rc* ]]
@@ -28,15 +38,6 @@ grep -qx "PRETTY_NAME=\"dstack $DSTACK_VERSION ($DSTACK_CODENAME)\"" \
 [[ $(readlink "$release_root/etc/os-release") == ../usr/lib/os-release ]]
 rm -rf "$release_root"
 
-grep -qx 'DISTRO_NAME = "dstack"' \
-  "$D/../yocto/layers/meta-dstack/conf/distro/dstack.conf"
-# The guest kernel must track the same series as the production Yocto backend.
-# A different major/minor reintroduces the out-of-tree NVIDIA and ZFS
-# compatibility patches that parity with Yocto exists to avoid.
-yocto_series=$(sed -n 's/^PREFERRED_VERSION_linux-yocto ?= "\([0-9.]*\)%".*/\1/p' \
-  "$D/../yocto/layers/meta-dstack/conf/distro/dstack.conf")
-[[ -n $yocto_series ]]
-[[ $KERNEL_VERSION == "$yocto_series".* ]]
 grep -q "^Snapshot=$DEBIAN_SNAPSHOT" "$D/mkosi.conf"
 grep -q '^Format=tar$' "$D/mkosi.conf"
 # mkosi's own tar must not share the release name: sharing it made mkosi
@@ -79,7 +80,7 @@ done
 # The hardening baseline is owned by the production audit script; read the
 # requirements from it so the two cannot drift. x86_64_defconfig enables
 # several of these, so the fragment must pin every one of them explicitly.
-audit="$D/../yocto/tools/aws/audit-aws-ec2-image-hardening.sh"
+audit="$D/../common/scripts/audit-aws-ec2-image-hardening.sh"
 test -f "$audit"
 required=0
 while read -r key want; do
@@ -124,8 +125,8 @@ test ! -e "$D/../common/rootfs/wg-checker.service"
 # systemd-tpm2-setup writes the SRK public key to /var/lib/systemd before the
 # /var overlays exist, so on a measured-UKI boot it fails on the read-only root
 # and leaves the system degraded. Nothing in dstack uses systemd's SRK (the TPM
-# key provider has its own primary key), and the Yocto systemd has no TPM
-# support, so both SRK units are masked instead of given a writable path.
+# key provider has its own primary key), so both SRK units are masked instead
+# of given a writable path.
 for unit in systemd-tpm2-setup.service systemd-tpm2-setup-early.service; do
   [[ $(readlink "$D/mkosi.skeleton/etc/systemd/system/$unit") == /dev/null ]] || {
     echo "$unit must be masked in the image skeleton"; exit 1; }
@@ -146,8 +147,8 @@ if grep -rq 'dstack-tee-simulator' "$D/mkosi.skeleton/"; then
 fi
 grep -q '^enable dstack-tee-simulator\.service$' \
   "$D/mkosi.profiles/dev/mkosi.skeleton/usr/lib/systemd/system-preset/85-dstack-dev.preset"
-# Production must not retain the login stack that meta-dstack's disable_login()
-# deletes; /etc masks alone are runtime-mutable via the dstack-prepare overlay.
+# Production must not retain the login stack; /etc masks alone are
+# runtime-mutable via the dstack-prepare overlay.
 for path in /usr/bin/login /usr/sbin/agetty /usr/lib/systemd/system/getty@.service \
   /usr/lib/systemd/system-generators/systemd-getty-generator; do
   grep -qF "        $path" "$D/mkosi.profiles/prod/mkosi.conf" || {
@@ -174,13 +175,9 @@ grep -q -- '--mode=g-s' "$D/scripts/make-release-artifacts.sh"
 grep -q 'mksquashfs -.*-tar' "$D/scripts/make-release-artifacts.sh"
 grep -q 'image/assemble.sh' "$D/mkosi.postoutput"
 grep -q 'ovmf-build.sh' "$D/components/ovmf/ovmf.sh"
-# A generic OVMF produces measurement material dstack-mr cannot parse, so the
-# revision must track meta-dstack's SRCREV. Read it from the recipe rather
-# than restating the hash, which would happily pin a stale value.
-ovmf_recipe="$D/../yocto/layers/meta-dstack/recipes-core/dstack-ovmf/dstack-ovmf_git.bb"
-yocto_srcrev=$(sed -n 's/^SRCREV = "\([0-9a-f]\{40\}\)"/\1/p' "$ovmf_recipe")
-[[ $yocto_srcrev =~ ^[0-9a-f]{40}$ ]]
-grep -q "^OVMF_REVISION=$yocto_srcrev\$" "$D/versions.env"
+# The RTMR[0] layout dstack-mr computes depends on this exact edk2 revision
+# (see versions.env), so changing it must also be a deliberate edit here.
+grep -qx 'OVMF_REVISION=fbe0805b2091393406952e84724188f8c1941837' "$D/versions.env"
 # 0003 and 0005 are what make the prefix map reach the compiler and let
 # stable202502 assemble with NASM 3.x; both were previously dropped.
 # 0007 is half of the setup-header normalization; without it in the firmware
@@ -227,7 +224,7 @@ grep -q '^[[:space:]]*docker-cli$' "$D/mkosi.conf"
 grep -q '^SYSBOX_VERSION=0.7.2$' "$D/versions.env"
 grep -q 'idmapped-overlayfs.patch' "$D/components/sysbox/sysbox-build.sh"
 if grep -q -- '--disable-ovfs-on-idmapped-mount' \
-  "$D/../yocto/layers/meta-dstack/recipes-core/dstack-sysbox/files/sysbox-mgr.service"; then
+  "$D/../common/sysbox/sysbox-mgr.service"; then
   echo "sysbox-mgr must not disable ID-mapped overlayfs" >&2
   exit 1
 fi
@@ -290,8 +287,7 @@ grep -q 'clean -f' "$D/build.sh"
 grep -q 'install-toolchains.sh' "$D/mkosi.build"
 grep -q '^RUST_TOOLCHAIN_VERSION=1.92.0$' "$D/versions.env"
 # Go 1.26.10 carries the CVE-2026-111943 fix (crypto/x509 rejects chains with
-# the compromised eMudhra/emSign intermediate CA keys), so this is ahead of the
-# Go that oe-core pins for the production Yocto backend. It must also stay >=
+# the compromised eMudhra/emSign intermediate CA keys). It must also stay >=
 # the highest 'go' directive among the Go components (nvidia-container-toolkit
 # currently declares go 1.25.0); GOTOOLCHAIN=local turns a violation into a
 # build failure rather than a silent download.

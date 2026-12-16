@@ -21,7 +21,7 @@ git -C "$src" fetch -q --depth=1 origin "$ZFS_REVISION"
 git -C "$src" checkout -q --detach FETCH_HEAD
 git -C "$src" reset -q --hard "$ZFS_REVISION"
 git -C "$src" clean -qfdx
-patch -d "$src" -p1 --fuzz=0 < "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-zfs/dstack-zfs/0001-Define-strndupa-if-it-does-not-exist.patch"
+patch -d "$src" -p1 --fuzz=0 < "$ROOT/os/common/zfs/patches/0001-Define-strndupa-if-it-does-not-exist.patch"
 (cd "$src" && ./autogen.sh)
 mkdir -p "$B/build"
 (cd "$B/build" && "$src/configure" --prefix=/usr --with-linux="$KERNEL_SRC" \

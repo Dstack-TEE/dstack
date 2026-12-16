@@ -16,7 +16,7 @@ config=${1:?kernel .config required}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # Backwards-compat aliases that only `select NETFILTER_XT_TARGET_MASQUERADE`,
-# the module every frontend has used since 5.2 and which both kernels build.
+# the module every frontend has used since 5.2 and which the kernel builds.
 # The IPv6 one is also unreachable on the mkosi kernel: it depends on
 # IP6_NF_NAT, which needs the legacy ip6tables that image does not have (see
 # docs/guest-netfilter-capabilities.md).

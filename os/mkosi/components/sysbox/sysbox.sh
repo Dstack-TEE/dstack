@@ -10,7 +10,7 @@ component_cache_key() {
       "$SYSBOX_FS_REVISION" "$SYSBOX_MGR_REVISION" "$SYSBOX_IPC_REVISION" \
       "$SYSBOX_LIBS_REVISION" "$SYSBOX_FUSE_REVISION" "$SYSBOX_GRPC_VERSION"
     key_file "$COMPONENT_PATH/sysbox-build.sh"
-    key_tree os/yocto/layers/meta-dstack/recipes-core/dstack-sysbox
+    key_tree os/common/sysbox
     key_tools go
     key_packages libseccomp-dev
 }
