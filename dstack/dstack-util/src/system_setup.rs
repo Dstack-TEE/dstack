@@ -60,9 +60,11 @@ use cert_client::{request_app_keys, CertRequestClient};
 use cmd_lib::run_fun as cmd;
 use dstack_api_auth::jwt;
 use dstack_gateway_rpc::{
-    gateway_client::GatewayClient, wg_key_proof, InfoResponse, PortAttrs as RpcPortAttrs,
-    PortPolicy as RpcPortPolicy, RegisterCvmRequest, RegisterCvmResponse, WgKeyProof,
-    WireGuardPeer,
+    gateway_client::GatewayClient,
+    wg_key_proof,
+    wg_preshared_key::{WgPresharedKey, WG_PRESHARED_KEY_LEN},
+    InfoResponse, PortAttrs as RpcPortAttrs, PortPolicy as RpcPortPolicy, RegisterCvmRequest,
+    RegisterCvmResponse, WgKeyProof, WireGuardConfig, WireGuardPeer,
 };
 use ra_tls::rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use serde_json::Value;
@@ -384,6 +386,14 @@ struct GatewayKeyStore {
     wg_sk: String,
     /// WireGuard public key
     wg_pk: String,
+    /// WireGuard pre-shared key sent with every registration to this cluster,
+    /// and set on its peers once the gateway says it uses it. Kept with the
+    /// WireGuard key, so it changes only when that does.
+    ///
+    /// `Option` only so a cache without one still loads; every store this
+    /// build makes has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wg_psk: Option<WgPresharedKey>,
     /// The gateway URL that last accepted a registration for this cluster.
     ///
     /// Tried first on the next refresh. Without it the list is walked in
@@ -422,15 +432,19 @@ impl GatewayKeyStore {
         generate_wg: impl FnOnce() -> Result<(String, String)>,
         certs: IssuedClientCerts,
     ) -> Result<Self> {
-        let (wg_sk, wg_pk, last_url) = match cache {
+        let (wg_sk, wg_pk, wg_psk, last_url) = match cache {
             Some(cache) => {
                 info!("reusing cached WireGuard keys");
-                (cache.wg_sk, cache.wg_pk, cache.last_url)
+                (cache.wg_sk, cache.wg_pk, cache.wg_psk, cache.last_url)
             }
             None => {
                 let (wg_sk, wg_pk) = generate_wg()?;
-                (wg_sk, wg_pk, None)
+                (wg_sk, wg_pk, None, None)
             }
+        };
+        let wg_psk = match wg_psk {
+            Some(psk) => psk,
+            None => generate_wg_psk()?,
         };
         Ok(Self {
             client_cert: certs.client_cert,
@@ -439,6 +453,7 @@ impl GatewayKeyStore {
             cert_not_after: certs.cert_not_after,
             wg_sk,
             wg_pk,
+            wg_psk: Some(wg_psk),
             last_url,
         })
     }
@@ -526,6 +541,53 @@ fn wireguard_endpoint_hosts(config: &str) -> Result<Vec<String>> {
 fn parse_wg_ip(ip: &str) -> Result<Ipv4Addr> {
     ip.parse()
         .with_context(|| format!("invalid WireGuard address: {ip:?}"))
+}
+
+/// Generate a fresh WireGuard pre-shared key.
+fn generate_wg_psk() -> Result<WgPresharedKey> {
+    let mut bytes = [0u8; WG_PRESHARED_KEY_LEN];
+    getrandom::fill(&mut bytes).context("failed to generate the WireGuard preshared key")?;
+    WgPresharedKey::from_bytes(&bytes)
+}
+
+/// The `wg-quick` config for one cluster, from its key store and the
+/// registration's answer.
+///
+/// The pre-shared key is set exactly when the gateway says it stored it: every
+/// node of the cluster then expects it, and every node expects none otherwise.
+fn render_wireguard_config(
+    key_store: &GatewayKeyStore,
+    listen_port: u16,
+    mut wg_info: WireGuardConfig,
+) -> Result<String> {
+    let preshared_key = if wg_info.use_preshared_key {
+        let psk = key_store
+            .wg_psk
+            .as_ref()
+            .context("the gateway uses a WireGuard preshared key this CVM did not send")?;
+        Some(psk.to_base64())
+    } else {
+        None
+    };
+    wg_info.servers.sort_by(|a, b| a.pk.cmp(&b.pk));
+    let client_ip = parse_wg_ip(&wg_info.client_ip)?;
+    let mut config = format!(
+        "[Interface]\nPrivateKey = {}\nListenPort = {listen_port}\nAddress = {client_ip}/32\n\n",
+        key_store.wg_sk
+    );
+    for WireGuardPeer { pk, ip, endpoint } in &wg_info.servers {
+        let pk = parse_wg_public_key(pk)?;
+        let ip = parse_wg_ip(ip.split('/').next().unwrap_or_default())?;
+        let endpoint = validate_wg_endpoint(endpoint)?;
+        config.push_str(&format!("[Peer]\nPublicKey = {pk}\n"));
+        if let Some(psk) = &preshared_key {
+            config.push_str(&format!("PresharedKey = {psk}\n"));
+        }
+        config.push_str(&format!(
+            "AllowedIPs = {ip}/32\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n"
+        ));
+    }
+    Ok(config)
 }
 
 fn parse_wg_public_key(key: &str) -> Result<String> {
@@ -720,6 +782,11 @@ impl<'a> GatewayContext<'a> {
             &key_store.wg_sk,
             || client_cert_identity(&key_store.client_cert),
         );
+        let wg_preshared_key = key_store
+            .wg_psk
+            .as_ref()
+            .map(|psk| psk.as_bytes().to_vec())
+            .unwrap_or_default();
         let result = client
             .register_cvm(RegisterCvmRequest {
                 client_public_key: key_store.wg_pk.clone(),
@@ -727,6 +794,7 @@ impl<'a> GatewayContext<'a> {
                 health_check,
                 agent_token: agent_token.clone(),
                 wg_key_proof: wg_key_proof.clone(),
+                wg_preshared_key: wg_preshared_key.clone(),
             })
             .await
             .context("Failed to register CVM");
@@ -752,6 +820,7 @@ impl<'a> GatewayContext<'a> {
                 health_check,
                 agent_token,
                 wg_key_proof,
+                wg_preshared_key,
             })
             .await
             .context("Failed to register CVM")
@@ -850,17 +919,23 @@ impl<'a> GatewayContext<'a> {
             }
         }
         let old = GatewayKeyStore::load_from(&path);
-        let (wg_sk, wg_pk) = if let Some(old) = old {
-            (old.wg_sk, old.wg_pk)
+        let (wg_sk, wg_pk, wg_psk) = if let Some(old) = old {
+            (old.wg_sk, old.wg_pk, old.wg_psk)
         } else {
             let sk = cmd!(wg genkey)?;
             let pk =
                 cmd!(echo $sk | wg pubkey).or(Err(anyhow!("Failed to generate public key")))?;
-            (sk, pk)
+            (sk, pk, None)
+        };
+        // Never the primary cluster's key: each cluster gets its own.
+        let wg_psk = match wg_psk {
+            Some(psk) => psk,
+            None => generate_wg_psk()?,
         };
         let mut key_store = certificate_source.clone();
         key_store.wg_sk = wg_sk;
         key_store.wg_pk = wg_pk;
+        key_store.wg_psk = Some(wg_psk);
         Ok((key_store, path))
     }
 
@@ -1003,21 +1078,8 @@ impl<'a> GatewayContext<'a> {
                     .context("too many gateway clusters")?,
             )
             .context("too many gateway clusters")?;
-        let mut wg_info = cluster.response.wg.take().context("missing wg info")?;
-        wg_info.servers.sort_by(|a, b| a.pk.cmp(&b.pk));
-        let client_ip = parse_wg_ip(&wg_info.client_ip)?;
-        let mut new_config = format!(
-            "[Interface]\nPrivateKey = {}\nListenPort = {listen_port}\nAddress = {client_ip}/32\n\n",
-            cluster.key_store.wg_sk
-        );
-        for WireGuardPeer { pk, ip, endpoint } in &wg_info.servers {
-            let pk = parse_wg_public_key(pk)?;
-            let ip = parse_wg_ip(ip.split('/').next().unwrap_or_default())?;
-            let endpoint = validate_wg_endpoint(endpoint)?;
-            new_config.push_str(&format!(
-                "[Peer]\nPublicKey = {pk}\nAllowedIPs = {ip}/32\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n"
-            ));
-        }
+        let wg_info = cluster.response.wg.take().context("missing wg info")?;
+        let new_config = render_wireguard_config(&cluster.key_store, listen_port, wg_info)?;
         let old_config = fs::read_to_string(&config_path).ok();
         if !force && old_config.as_ref() == Some(&new_config) {
             info!(cluster = %cluster.name, "WireGuard config unchanged");
@@ -4170,8 +4232,9 @@ mod wg_key_proof_tests {
 mod gateway_registration_refresh_tests {
     use super::{
         carry_cluster_preference, gateway_rpc_url, order_by_stickiness, parse_wg_ip,
-        parse_wg_public_key, record_accepting_url, validate_wg_endpoint, wireguard_endpoint_hosts,
-        GatewayKeyStore, IssuedClientCerts,
+        parse_wg_public_key, record_accepting_url, render_wireguard_config, validate_wg_endpoint,
+        wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts, WgPresharedKey,
+        WireGuardConfig, WireGuardPeer,
     };
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -4183,6 +4246,7 @@ mod gateway_registration_refresh_tests {
             cert_not_after,
             wg_sk: "sentinel-wg-private".into(),
             wg_pk: "sentinel-wg-public".into(),
+            wg_psk: Some(WgPresharedKey::from_bytes(&[0x5a; 32]).unwrap()),
             last_url: None,
         }
     }
@@ -4322,6 +4386,78 @@ mod gateway_registration_refresh_tests {
         assert_eq!(renewed.wg_sk, "fresh-wg-private");
         assert_eq!(renewed.wg_pk, "fresh-wg-public");
         assert_eq!(renewed.last_url, None);
+        assert!(
+            renewed.wg_psk.is_some(),
+            "a fresh store has a preshared key"
+        );
+    }
+
+    /// The gateway renders the key it stored on every node, so a renewal must
+    /// keep sending the same one; a cache that predates the field gets one.
+    #[test]
+    fn a_certificate_renewal_keeps_the_preshared_key() {
+        let cached = key_store(0);
+        let psk = cached.wg_psk.clone();
+        let renewed = GatewayKeyStore::renewed(
+            Some(cached),
+            || panic!("a cached WireGuard identity must be reused, not regenerated"),
+            issued_certs(u64::MAX),
+        )
+        .expect("renew");
+        assert_eq!(renewed.wg_psk, psk);
+
+        let mut legacy = key_store(0);
+        legacy.wg_psk = None;
+        let renewed = GatewayKeyStore::renewed(
+            Some(legacy),
+            || panic!("a cached WireGuard identity must be reused, not regenerated"),
+            issued_certs(u64::MAX),
+        )
+        .expect("renew");
+        assert!(renewed.wg_psk.is_some());
+    }
+
+    fn wg_info(use_preshared_key: bool) -> WireGuardConfig {
+        WireGuardConfig {
+            client_ip: "10.4.0.2".into(),
+            servers: vec![
+                WireGuardPeer {
+                    pk: "yZccXHB08kzYxfvKq/OXUiGSOwpSTrvZuQ05XmxA5wI=".into(),
+                    ip: "10.4.0.1/16".into(),
+                    endpoint: "gw1.test:51820".into(),
+                },
+                WireGuardPeer {
+                    pk: "un2Su94T3QglHE4DiL4ZrZ2iCIDhZlF2cS71h1pXUlo=".into(),
+                    ip: "10.4.0.3".into(),
+                    endpoint: "gw2.test:51820".into(),
+                },
+            ],
+            use_preshared_key,
+        }
+    }
+
+    /// Set on every gateway peer exactly when the gateway stored it: one side
+    /// with a key and the other without fails every handshake.
+    #[test]
+    fn the_preshared_key_is_set_only_when_the_gateway_uses_it() {
+        let store = key_store(0);
+        let psk = format!(
+            "PresharedKey = {}\n",
+            store.wg_psk.as_ref().unwrap().to_base64()
+        );
+
+        let with = render_wireguard_config(&store, 9182, wg_info(true)).unwrap();
+        assert_eq!(with.matches(&psk).count(), 2, "{with}");
+        assert_eq!(with.matches("[Peer]").count(), 2, "{with}");
+
+        let without = render_wireguard_config(&store, 9182, wg_info(false)).unwrap();
+        assert!(!without.contains("PresharedKey"), "{without}");
+        assert_eq!(without, with.replace(&psk, ""));
+
+        let mut no_key = key_store(0);
+        no_key.wg_psk = None;
+        assert!(render_wireguard_config(&no_key, 9182, wg_info(true)).is_err());
+        assert!(render_wireguard_config(&no_key, 9182, wg_info(false)).is_ok());
     }
 
     /// The sequence a refresh tick runs for the default cluster when the
@@ -4485,6 +4621,7 @@ mod gateway_registration_refresh_tests {
         let loaded = GatewayKeyStore::load_from(&path).unwrap();
         assert_eq!(loaded.wg_sk, original.wg_sk);
         assert_eq!(loaded.wg_pk, original.wg_pk);
+        assert_eq!(loaded.wg_psk, original.wg_psk);
         assert_eq!(loaded.client_key, original.client_key);
     }
 
