@@ -538,7 +538,7 @@ fn validate_runtime_events(runtime_events: &[RuntimeEvent]) -> Result<()> {
     runtime_events
         .iter()
         .try_for_each(RuntimeEvent::validate)
-        .map_err(verdict)
+        .map_err(|err| verdict(err.context("invalid runtime event")))
 }
 
 fn find_event(runtime_events: &[RuntimeEvent], name: &str) -> Result<RuntimeEvent> {

@@ -490,7 +490,7 @@ impl KmsState {
                 Ok::<_, anyhow::Error>(info)
             })
             .await
-            .map_err(|err| anyhow!("{err:#}"))
+            .map_err(ra_rpc::from_shared)
     }
 
     /// GetMeta path: serve a recent snapshot, refresh when stale, keep the last
