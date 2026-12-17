@@ -208,6 +208,7 @@ type VmFormState = {
   annotations: string;
   launch_ticket: string;
   app_epoch: string;
+  sealed_env_v1: boolean;
   kms_urls: string[];
   gateway_urls: string[];
   stopped: boolean;
@@ -241,6 +242,7 @@ type UpdateDialogState = {
   user_config: string;
   launch_ticket: string;
   app_epoch: string;
+  sealed_env_v1: boolean;
 };
 
 type CloneConfigDialogState = {
@@ -305,6 +307,7 @@ function createVmFormState(preLaunchScript: string): VmFormState {
     annotations: '',
     launch_ticket: '',
     app_epoch: '',
+    sealed_env_v1: false,
     kms_urls: [],
     gateway_urls: [],
     stopped: false,
@@ -340,6 +343,7 @@ function createUpdateDialogState(): UpdateDialogState {
     user_config: '',
     launch_ticket: '',
     app_epoch: '',
+    sealed_env_v1: false,
   };
 }
 
@@ -403,7 +407,7 @@ fi
   const vmForm: Ref<VmFormState> = ref(createVmFormState(preLaunchScript));
 
   const availableImages = ref([] as Array<{
-    name: string; version?: string; sealed_env?: boolean; sealed_env_versions?: number[]; app_epoch_pin?: boolean;
+    name: string; version?: string; description?: string; sealed_env?: boolean; app_epoch_pin?: boolean;
   }>);
   const availableGpus = ref([] as Array<any>);
   const availableGpuProducts = ref([] as Array<any>);
@@ -903,8 +907,8 @@ type CreateVmPayloadSource = {
     return image?.version;
   };
 
-  const sealedEnvVersion = (imageName: string) =>
-    sealedEnvVersionOf(availableImages.value.find((img) => img.name === imageName));
+  const sealedEnvVersion = (imageName: string, v1: boolean) =>
+    sealedEnvVersionOf(availableImages.value.find((img) => img.name === imageName), v1 ? 1 : undefined);
 
   // A VMM predating pins reports no image supporting them, so it is never sent one it would drop.
   const supportsAppEpochPin = (imageName: string) =>
@@ -1248,6 +1252,7 @@ type CreateVmPayloadSource = {
       user_config: config.user_config || '',
       launch_ticket: '',
       app_epoch: appEpochText(config.app_epoch),
+      sealed_env_v1: false,
     };
   }
 
@@ -1288,7 +1293,7 @@ type CreateVmPayloadSource = {
     }
     const keyBytes = hexToBytes(appIdToUse);
     return encryptEnvPayload(
-      vmmRpc, envs, keyBytes, encryptEnvWithKey, sealedEnvVersion(vmForm.value.image), appEpoch,
+      vmmRpc, envs, keyBytes, encryptEnvWithKey, sealedEnvVersion(vmForm.value.image, vmForm.value.sealed_env_v1), appEpoch,
     );
   }
 
@@ -1438,7 +1443,7 @@ type CreateVmPayloadSource = {
       if (updateDialog.value.resetSecrets) {
         encryptedEnvPayload = await encryptEnvPayload(
           vmmRpc, updateDialog.value.encryptedEnvs, hexToBytes(vm.app_id || ''), encryptEnvWithKey,
-          sealedEnvVersion(updated.image), appEpoch,
+          sealedEnvVersion(updated.image, updated.sealed_env_v1), appEpoch,
         );
         composeNeedsUpdate = true;
       }
@@ -1532,6 +1537,7 @@ type CreateVmPayloadSource = {
       // A clone is a new deployment and needs its own ticket.
       launch_ticket: '',
       app_epoch: appEpochText(config.app_epoch),
+      sealed_env_v1: false,
       stopped: !!config.stopped,
       event_log_version: theVm.appCompose?.event_log_version || 1,
     };

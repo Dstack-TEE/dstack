@@ -337,6 +337,7 @@ const CreateVmDialogComponent = {
 
             <div class="form-group full-width" v-if="form.key_provider === 'kms'">
               <encrypted-env-editor :env-vars="form.encryptedEnvs" />
+              <label><input type="checkbox" v-model="form.sealed_env_v1"> Seal without post-quantum protection (SealedEnv v1, only for an image or KMS without v2)</label>
             </div>
 
             <div class="form-group full-width" v-if="portMappingEnabled">

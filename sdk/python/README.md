@@ -673,11 +673,12 @@ envelope names. Send the JSON's UTF-8 bytes in VMM's
 
 `seal_env_v2(envs, xwing_public_key_hex, root_epoch, app_epoch)` returns a
 version 2 envelope encrypted with the post-quantum hybrid X-Wing KEM
-(ML-KEM-768 + X25519). Use it when the target image lists 2 in
-`sealed_env_versions`: check the response's `xwing_public_key` and
+(ML-KEM-768 + X25519). Check the response's `xwing_public_key` and
 `xwing_signature` with `verify_sealed_env_public_key_v2(...)`, which takes the
-same arguments as `verify_sealed_env_public_key`, and never fall back to
-version 1 if they are missing.
+same arguments as `verify_sealed_env_public_key`. Use it by default. Seal
+version 1 only when the user asks for it, for an image or KMS without version
+2: the image's `sealed_env_versions` comes from the host, so it must not select
+version 1, nor may missing X-Wing fields.
 
 See [the SealedEnv protocol](../../docs/sealed-env.md) for file precedence,
 automatic migration, and the old-OS rollback requirement.

@@ -300,6 +300,7 @@ message ImageListResponse {
 // Metadata describing an OCI image published to the cluster.
 message ImageInfo {
   string name = 1;
+  // Raw metadata.json of the image, for guest capabilities the VMM does not interpret.
   string description = 2;
   string version = 3;
   bool is_dev = 4;
@@ -307,8 +308,6 @@ message ImageInfo {
   bool sealed_env = 5;
   // Whether this guest honors an app epoch pin.
   bool app_epoch_pin = 6;
-  // SealedEnv envelope versions this guest opens; empty means none.
-  repeated uint32 sealed_env_versions = 7;
 }
 
 // App identifier used for encrypting env vars and routing telemetry.

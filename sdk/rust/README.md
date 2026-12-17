@@ -445,6 +445,7 @@ signer; it does not establish trust or freshness.
 `seal_env_v2`, `SealedEnvPublicKeyV2` and `verify_sealed_env_public_key_v2` are
 the version-2 counterparts for the response's `xwing_public_key` and
 `xwing_signature`: the envelope uses the post-quantum hybrid X-Wing KEM
-(ML-KEM-768 + X25519) with a 1216-byte public key. Use them when the target
-image lists 2 in `sealed_env_versions`, and fail rather than fall back to
-version 1 if the X-Wing fields are missing.
+(ML-KEM-768 + X25519) with a 1216-byte public key. Use them by default. Seal version 1 only when the user asks
+for it, for an image or KMS without version 2: the image's `sealed_env_versions`
+comes from the host, so it must not select version 1, nor may missing X-Wing
+fields.

@@ -70,6 +70,19 @@ def xwing_public_key(seed: bytes) -> bytes:
     return pk_m.public_bytes_raw() + pk_x.public_bytes_raw()
 
 
+def listed_image(name, metadata):
+    """Return a ListImages entry with the raw metadata.json as its description."""
+    return {
+        "name": name,
+        "description": json.dumps(metadata),
+        **{
+            key: metadata[key]
+            for key in ("sealed_env", "app_epoch_pin")
+            if key in metadata
+        },
+    }
+
+
 class UpdateVmTests(unittest.TestCase):
     """Verify update flags are not silently discarded by the CLI."""
 
@@ -439,32 +452,36 @@ class SealedEnvTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not pinned"):
             self.cli.encrypt_env_payload(self.envs, self.app_id, None, 2, 2)
 
-    def test_image_selects_sealed_env_version(self):
-        """Seal the highest version the image lists; images without a list get 1."""
-        for info, version in [
-            ({}, None),
-            ({"sealed_env": False, "sealed_env_versions": [1, 2]}, None),
-            ({"sealed_env": True}, 1),
-            ({"sealed_env": True, "sealed_env_versions": []}, 1),
-            ({"sealed_env": True, "sealed_env_versions": [1]}, 1),
-            ({"sealed_env": True, "sealed_env_versions": [1, 2]}, 2),
-            ({"sealed_env": True, "sealed_env_versions": [2]}, 2),
+    def test_image_metadata_never_selects_version_1(self):
+        """Seal version 2 unless version 1 is requested; metadata can only refuse."""
+        for metadata, requested, version in [
+            ({}, None, None),
+            ({"sealed_env": False, "sealed_env_versions": [1, 2]}, None, None),
+            ({"sealed_env": True, "sealed_env_versions": [1, 2]}, None, 2),
+            ({"sealed_env": True, "sealed_env_versions": [2]}, None, 2),
+            ({"sealed_env": True, "sealed_env_versions": [1, 2]}, 1, 1),
+            ({"sealed_env": True}, 1, 1),
+            ({"sealed_env": True, "sealed_env_versions": []}, 1, 1),
+            ({"sealed_env": True}, None, "upgrade the image"),
+            (
+                {"sealed_env": True, "sealed_env_versions": [1]},
+                None,
+                "upgrade the image",
+            ),
+            ({"sealed_env": True, "sealed_env_versions": [2]}, 1, "version 1$"),
         ]:
-            with self.subTest(info=info):
+            with self.subTest(metadata=metadata, requested=requested):
                 self.cli.rpc_call = Mock(
-                    return_value={"images": [{"name": "image", **info}]}
+                    return_value={"images": [listed_image("image", metadata)]}
                 )
-                self.assertEqual(self.cli.sealed_env_version("image"), version)
-                self.assertIsNone(self.cli.sealed_env_version("other"))
-        self.cli.rpc_call = Mock(
-            return_value={
-                "images": [
-                    {"name": "image", "sealed_env": True, "sealed_env_versions": [3]}
-                ]
-            }
-        )
-        with self.assertRaisesRegex(Exception, "no known SealedEnv version"):
-            self.cli.sealed_env_version("image")
+                if isinstance(version, str):
+                    with self.assertRaisesRegex(Exception, version):
+                        self.cli.sealed_env_version("image", requested)
+                else:
+                    self.assertEqual(
+                        self.cli.sealed_env_version("image", requested), version
+                    )
+                self.assertIsNone(self.cli.sealed_env_version("other", requested))
 
     def decrypt(self, payload):
         """Check plaintext recovery and rejection under a different epoch context."""
@@ -778,11 +795,12 @@ class SealedEnvTests(unittest.TestCase):
             net=None,
             net_vhost=None,
             kms_encrypt_url=None,
+            sealed_env_version=None,
         )
 
         def rpc(method, params=None):
             if method == "ListImages":
-                return {"images": [{"name": "image", **capability}]}
+                return {"images": [listed_image("image", capability)]}
             if method == "GetInfo":
                 return {
                     "found": True,
@@ -805,17 +823,20 @@ class SealedEnvTests(unittest.TestCase):
             patch.object(VMM_CLI, "VmmClient") as client,
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            for capability in [
-                {"sealed_env": True, "sealed_env_versions": [1, 2]},
-                {"sealed_env": True},
-                {"sealed_env": False},
-                {},
+            for capability, args.sealed_env_version in [
+                ({"sealed_env": True, "sealed_env_versions": [1, 2]}, None),
+                ({"sealed_env": True}, 1),
+                ({"sealed_env": False}, None),
+                ({}, None),
             ]:
                 client.return_value.request.return_value = (200, self.response)
                 for action in [
                     lambda: self.cli.create_vm(args),
                     lambda: self.cli.update_vm(
-                        "vm", env_file="env", kms_urls=args.kms_url
+                        "vm",
+                        env_file="env",
+                        kms_urls=args.kms_url,
+                        sealed_env_version=args.sealed_env_version,
                     ),
                 ]:
                     with self.subTest(capability=capability, action=action):
@@ -823,7 +844,9 @@ class SealedEnvTests(unittest.TestCase):
                         action()
                         method, payload = self.cli.rpc_call.call_args.args
                         self.assertIn(method, ["CreateVm", "UpgradeApp"])
-                        if capability.get("sealed_env_versions"):
+                        if args.sealed_env_version is None and capability.get(
+                            "sealed_env"
+                        ):
                             self.decrypt_v2(payload)
                         elif capability.get("sealed_env"):
                             self.decrypt(payload)
@@ -847,6 +870,7 @@ class SealedEnvTests(unittest.TestCase):
 
             # --env-file with --kms-encrypt-url works without overriding manifest kms_urls.
             capability = {"sealed_env": True}
+            args.sealed_env_version = 1
             args.env_file = "env"
             args.app_epoch = None
             args.kms_url = None
