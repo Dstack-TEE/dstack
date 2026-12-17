@@ -864,6 +864,7 @@ async fn cmd_get_keys(args: GetKeysArgs) -> Result<()> {
         disk_crypt_key: response.disk_crypt_key,
         env_crypt_key: response.env_crypt_key,
         sealed_env_key: response.sealed_env_key,
+        sealed_env_xwing_key: response.sealed_env_xwing_key,
         k256_key: response.k256_key,
         k256_signature: response.k256_signature,
         gateway_app_id: response.gateway_app_id,
@@ -914,7 +915,7 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
         .with_context(|| format!("failed to load app keys from {}", key_file.display()))?;
     let secrets = crypto::StreamSecrets {
         env_crypt_key: &keys.env_crypt_key,
-        sealed_env_key: &keys.sealed_env_key,
+        sealed_env_xwing_key: &keys.sealed_env_xwing_key,
         root_epoch: keys.root_epoch(),
         app_epoch: keys.app_epoch(),
     };
@@ -1459,6 +1460,7 @@ fn make_app_keys(
         disk_crypt_key: sha256(&disk_key.serialize_der()).to_vec(),
         env_crypt_key: vec![],
         sealed_env_key: vec![],
+        sealed_env_xwing_key: vec![],
         k256_key: k256_key.to_bytes().to_vec(),
         k256_signature: vec![],
         gateway_app_id: "".to_string(),
@@ -2025,7 +2027,7 @@ mod tests {
         fn secrets(key: &[u8; 32]) -> crypto::StreamSecrets<'_> {
             crypto::StreamSecrets {
                 env_crypt_key: key,
-                sealed_env_key: &[],
+                sealed_env_xwing_key: &[],
                 root_epoch: 0,
                 app_epoch: 0,
             }

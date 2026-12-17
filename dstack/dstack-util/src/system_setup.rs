@@ -2455,6 +2455,7 @@ impl HostShared {
             disk_crypt_key: response.disk_crypt_key,
             env_crypt_key: response.env_crypt_key,
             sealed_env_key: response.sealed_env_key,
+            sealed_env_xwing_key: response.sealed_env_xwing_key,
             k256_key: response.k256_key,
             k256_signature: response.k256_signature,
             gateway_app_id: response.gateway_app_id,
@@ -3432,7 +3433,14 @@ impl Stage1<'_> {
         &self,
         historical_keys: impl AsyncFn(u32, u32) -> Result<AppKeys>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let current_secret = self.keys.sealed_env_key.as_slice();
+        // A KMS that predates SealedEnv version 2 serves no X-Wing key, nor
+        // does it give clients one to seal to, so the env stays version 1.
+        let seal_version = if self.keys.sealed_env_xwing_key.is_empty() {
+            1
+        } else {
+            SEAL_VERSION
+        };
+        let seal_secret = self.keys.sealed_env_secret(seal_version);
         if let Some(sealed_env) = &self.shared.sealed_env {
             let envelope: SealedEnv =
                 serde_json::from_slice(sealed_env).context("failed to parse sealed env")?;
@@ -3448,20 +3456,26 @@ impl Stage1<'_> {
                 );
             }
             let historical;
-            let secret = if envelope.root_epoch == current_root && envelope.app_epoch == current_app
-            {
-                current_secret
+            let keys = if envelope.root_epoch == current_root && envelope.app_epoch == current_app {
+                &self.keys
             } else {
                 historical = historical_keys(envelope.root_epoch, envelope.app_epoch).await?;
-                historical.sealed_env_key.as_slice()
+                &historical
             };
+            let secret = keys.sealed_env_secret(envelope.version);
+            if secret.is_empty() {
+                bail!(
+                    "the KMS gave no SealedEnv version {} key; upgrade it",
+                    envelope.version
+                );
+            }
             let plaintext = envelope.open(secret)?;
             if envelope.root_epoch == current_root && envelope.app_epoch == current_app {
                 return Ok((plaintext, Vec::new()));
             }
             let sealed = seal_env_at_epochs(
-                SEAL_VERSION,
-                current_secret,
+                seal_version,
+                seal_secret,
                 current_root,
                 current_app,
                 &plaintext,
@@ -3485,8 +3499,8 @@ impl Stage1<'_> {
             }
         };
         let sealed = seal_env_at_epochs(
-            SEAL_VERSION,
-            current_secret,
+            seal_version,
+            seal_secret,
             self.keys.root_epoch(),
             self.keys.app_epoch(),
             &plaintext,
@@ -4573,6 +4587,7 @@ mod sealed_env_file_tests {
                 disk_crypt_key: vec![],
                 env_crypt_key: vec![9; 32],
                 sealed_env_key: vec![7; 32],
+                sealed_env_xwing_key: vec![8; 32],
                 k256_key: vec![],
                 k256_signature: vec![],
                 gateway_app_id: String::new(),
@@ -4711,7 +4726,7 @@ mod sealed_env_file_tests {
             mount_point: "unused".into(),
         };
         let plaintext = br#"{"env":[{"key":"VALUE","value":"epoch-test"}]}"#;
-        let sealed = seal_env_at_epochs(SEAL_VERSION, &[7; 32], 3, 2, plaintext).unwrap();
+        let sealed = seal_env_at_epochs(SEAL_VERSION, &[8; 32], 3, 2, plaintext).unwrap();
         let mut current = stage(&args, Some(sealed.clone()), vec![]);
         if let KeyProvider::Kms { app_epoch, .. } = &mut current.keys.key_provider {
             *app_epoch = 2;
@@ -4719,6 +4734,10 @@ mod sealed_env_file_tests {
         let (opened, update) = current.decrypt_env().await.unwrap();
         assert_eq!(opened, plaintext);
         assert!(update.is_empty());
+        // Version 2 is opened with the X-Wing key only, never the version 1 key.
+        current.shared.sealed_env =
+            Some(seal_env_at_epochs(SEAL_VERSION, &[7; 32], 3, 2, plaintext).unwrap());
+        assert!(current.decrypt_env().await.is_err());
         let mut tampered: Value = serde_json::from_slice(&sealed).unwrap();
         tampered["version"] = 3.into();
         current.shared.sealed_env = Some(serde_json::to_vec(&tampered).unwrap());
@@ -4730,9 +4749,9 @@ mod sealed_env_file_tests {
         let mut envelope: SealedEnv = serde_json::from_slice(&sealed).unwrap();
         assert_eq!(envelope.version, 2);
         envelope.app_epoch = 1;
-        assert!(envelope.open(&[7; 32]).is_err());
+        assert!(envelope.open(&[8; 32]).is_err());
         (envelope.root_epoch, envelope.app_epoch) = (2, 2);
-        assert!(envelope.open(&[7; 32]).is_err());
+        assert!(envelope.open(&[8; 32]).is_err());
     }
 
     #[tokio::test]
@@ -4747,6 +4766,7 @@ mod sealed_env_file_tests {
         let historical = |root, app| {
             let mut keys = stage(&args, None, vec![]).keys;
             keys.sealed_env_key = vec![5; 32];
+            keys.sealed_env_xwing_key = vec![4; 32];
             keys.env_crypt_key = vec![6; 32];
             assert_eq!((root, app), (2, 0));
             async { Ok(keys) }
@@ -4760,10 +4780,10 @@ mod sealed_env_file_tests {
                 vec![],
             ),
             (
-                Some(seal_env_at_epochs(2, &[5; 32], 2, 0, plaintext).unwrap()),
+                Some(seal_env_at_epochs(2, &[4; 32], 2, 0, plaintext).unwrap()),
                 vec![],
             ),
-            (None, legacy),
+            (None, legacy.clone()),
         ] {
             let stage = stage(&args, sealed, encrypted);
             let (opened, update) = stage.decrypt_env_with(historical).await.unwrap();
@@ -4773,8 +4793,27 @@ mod sealed_env_file_tests {
                 (envelope.version, envelope.root_epoch, envelope.app_epoch),
                 (2, 3, 0)
             );
-            assert_eq!(envelope.open(&[7; 32]).unwrap(), plaintext);
+            assert_eq!(envelope.open(&[8; 32]).unwrap(), plaintext);
         }
+
+        // A KMS without X-Wing keys keeps the env at version 1.
+        let mut old_kms = stage(&args, None, legacy);
+        old_kms.keys.sealed_env_xwing_key.clear();
+        let (_, update) = old_kms.decrypt_env_with(historical).await.unwrap();
+        let envelope: SealedEnv = serde_json::from_slice(&update).unwrap();
+        assert_eq!(envelope.version, 1);
+        assert_eq!(envelope.open(&[7; 32]).unwrap(), plaintext);
+        old_kms.shared.sealed_env = Some(seal_env_at_epochs(2, &[4; 32], 2, 0, plaintext).unwrap());
+        let historical_v1 = |_, _| {
+            let mut keys = stage(&args, None, vec![]).keys;
+            keys.sealed_env_xwing_key.clear();
+            async { Ok(keys) }
+        };
+        let err = old_kms.decrypt_env_with(historical_v1).await.unwrap_err();
+        assert!(
+            err.to_string().contains("no SealedEnv version 2 key"),
+            "{err}"
+        );
     }
 
     #[test]

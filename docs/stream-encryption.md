@@ -27,7 +27,7 @@ AES-256-GCM key, matching the encrypted environment variable protocol.
 
 Version 1 carries the KMS root epoch (4 bytes), the app epoch (4 bytes) and a
 1120-byte X-Wing encapsulated key. The sender sets up an RFC 9180 Base-mode
-HPKE context with X-Wing, HKDF-SHA256 and AES-256-GCM to the app's SealedEnv
+HPKE context with X-Wing, HKDF-SHA256 and AES-256-GCM to the app's SealedEnv version 2
 receiver key of those epochs, with `info` set to UTF-8
 `dstack-encrypted-stream-v1:R:A` (decimal epochs, as in SealedEnv). The
 AES-256-GCM key is the 32-byte HPKE export with exporter context
