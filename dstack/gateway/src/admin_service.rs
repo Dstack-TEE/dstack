@@ -955,6 +955,14 @@ impl AdminRpc for AdminRpcHandler {
     async fn set_wg_preshared_key_config(self, request: WgPresharedKeyConfig) -> Result<()> {
         let subject = format!("use_preshared_keys {}", request.use_preshared_keys);
         let result = async {
+            if request.use_preshared_keys {
+                let unsupported = self.state.kv_store().nodes_without_wg_preshared_keys();
+                ensure!(
+                    unsupported.is_empty(),
+                    "gateway nodes {unsupported:?} do not support WireGuard preshared keys, \
+                     upgrade or remove them first"
+                );
+            }
             let config = GlobalWgPresharedKeyConfig {
                 use_preshared_keys: request.use_preshared_keys,
             };

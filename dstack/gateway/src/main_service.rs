@@ -42,7 +42,7 @@ use crate::{
     config::{Config, TlsConfig, WgConfig},
     kv::{
         fetch_peers_from_bootnode, import, AppIdValidator, HttpsClientConfig, InstanceRecord,
-        KvStore, LegacyOverrides, LoadedInstances, NodeData, NodeStatus, PortPolicy,
+        KvStore, LegacyOverrides, LoadedInstances, NodeData, NodeFeatures, NodeStatus, PortPolicy,
         PortPolicyOverride, ReplicatedWrites, WaveKvSyncService,
     },
     models::{InstanceInfo, PortPolicyView, ReportedCapabilities, WgConf, WgPeer},
@@ -674,6 +674,9 @@ impl ProxyInner {
         // whatever the peers already know we have spent (see the note above).
         if let Err(err) = kv_store.sync_node(config.sync.node_id, &node_data) {
             error!("Failed to sync this node to KvStore: {err:?}");
+        }
+        if let Err(err) = kv_store.sync_node_features(&NodeFeatures::CURRENT) {
+            error!("failed to publish this node's features: {err:?}");
         }
         // Set this node's status to Online
         if let Err(err) = kv_store.set_node_status(config.sync.node_id, NodeStatus::Up) {

@@ -285,6 +285,26 @@ pub struct NodeData {
     pub wg_ip: String,
 }
 
+/// Features this node's build supports, at `node/features/<id>`.
+///
+/// Written at startup right after [`NodeData`], so it is only current while it
+/// is newer than that record: a node rolled back to a build that predates it
+/// rewrites `node/info` and leaves this one behind, and reads as supporting
+/// nothing. See [`KvStore::nodes_without_wg_preshared_keys`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeFeatures {
+    /// Renders the WireGuard pre-shared keys stored in instance records.
+    #[serde(default)]
+    pub wg_preshared_key: bool,
+}
+
+impl NodeFeatures {
+    /// What this build supports.
+    pub const CURRENT: Self = Self {
+        wg_preshared_key: true,
+    };
+}
+
 /// Certificate credentials (ACME account)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CertCredentials {
@@ -517,6 +537,7 @@ pub mod keys {
     pub const NODE_PREFIX: &str = "node/";
     pub const NODE_INFO_PREFIX: &str = "node/info/";
     pub const NODE_STATUS_PREFIX: &str = "node/status/";
+    pub const NODE_FEATURES_PREFIX: &str = "node/features/";
     pub const CONN_PREFIX: &str = "conn/";
     pub const HANDSHAKE_PREFIX: &str = "handshake/";
     pub const LAST_SEEN_NODE_PREFIX: &str = "last_seen/node/";
@@ -562,6 +583,10 @@ pub mod keys {
 
     pub fn node_status(node_id: NodeId) -> String {
         format!("{NODE_STATUS_PREFIX}{node_id}")
+    }
+
+    pub fn node_features(node_id: NodeId) -> String {
+        format!("{NODE_FEATURES_PREFIX}{node_id}")
     }
 
     pub fn conn(instance_id: &str, node_id: NodeId) -> String {
@@ -1401,6 +1426,32 @@ impl KvStore {
             .put_encoded(keys::node_info(node_id), data, true)
     }
 
+    /// Publish what this node's build supports. Call after [`Self::sync_node`].
+    pub fn sync_node_features(&self, features: &NodeFeatures) -> Result<()> {
+        self.persistent
+            .write()
+            .put_encoded(keys::node_features(self.my_node_id), features, false)
+    }
+
+    /// Nodes that would not render a WireGuard pre-shared key: those without a
+    /// [`NodeFeatures`] record newer than their `node/info`, written by the
+    /// same node, that says they do.
+    pub fn nodes_without_wg_preshared_keys(&self) -> Vec<NodeId> {
+        let state = self.persistent.read();
+        state
+            .iter_by_prefix(keys::NODE_INFO_PREFIX)
+            .filter_map(|(key, info)| {
+                let node_id = keys::parse_node_info_key(key)?;
+                let supported = state
+                    .get(&keys::node_features(node_id))
+                    .filter(|f| f.meta.node == info.meta.node && f.meta.seq > info.meta.seq)
+                    .and_then(|f| decode::<NodeFeatures>(f.value.as_ref()?).ok())
+                    .is_some_and(|f| f.wg_preshared_key);
+                (!supported).then_some(node_id)
+            })
+            .collect()
+    }
+
     /// Load all nodes from sync store
     pub fn load_all_nodes(&self) -> BTreeMap<NodeId, NodeData> {
         self.persistent
@@ -1424,11 +1475,11 @@ impl KvStore {
 
     /// Remove a gateway node from replicated state.
     ///
-    /// Writes tombstones for the node's info, status, and sync address, and
-    /// drops this node's own last_seen observation of it. The `__peer_addr`
-    /// tombstone doubles as the cluster-wide removal signal: every gateway
-    /// prunes its sync peer set when it observes the deletion (see
-    /// [`Self::prune_removed_peers`]).
+    /// Writes tombstones for the node's info, features, status, and sync
+    /// address, and drops this node's own last_seen observation of it. The
+    /// `__peer_addr` tombstone doubles as the cluster-wide removal signal:
+    /// every gateway prunes its sync peer set when it observes the deletion
+    /// (see [`Self::prune_removed_peers`]).
     ///
     /// Returns whether any of the node's persistent records was live before
     /// the tombstones were written, so a node known only by its sync address
@@ -1440,6 +1491,7 @@ impl KvStore {
             [
                 persistent.delete(keys::node_info(node_id))?,
                 persistent.delete(keys::node_status(node_id))?,
+                persistent.delete(keys::node_features(node_id))?,
                 persistent.delete(keys::peer_addr(node_id))?,
             ]
         };

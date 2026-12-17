@@ -235,11 +235,18 @@ CVMs send no key and keep working without one.
 
 The switch is read only at registration, so each CVM picks up a change at its
 next registration (within three minutes). Its tunnels to other nodes fail
-handshakes until the updated record reaches them through sync. Turn it
-on only after every node is upgraded. A node that predates the switch does not
-tell the CVM to use the key, but it carries a stored key forward, so its peers
-keep rendering a key the CVM no longer sets. If the stored policy cannot be
-decoded, nodes use keys until it is overwritten.
+handshakes until the updated record reaches them through sync. If the stored
+policy cannot be decoded, nodes use keys until it is overwritten.
+
+Every node needs a build that supports the key before the switch goes on. A
+node that predates it does not tell the CVM to use the key, but it carries a
+stored key forward, so its peers keep rendering a key the CVM no longer sets.
+Each node therefore publishes its supported features at startup, and
+`SetWgPresharedKeyConfig` refuses to turn the switch on while any node in the
+cluster has not published support, naming those nodes. A node rolled back to
+an older build reads as unsupported again. The check runs only when the switch
+is turned on: before rolling a node back, or adding one on an older build,
+turn the switch off and let every CVM re-register.
 
 The key is kept out of logs, the dashboard and the status, peer and debug
 RPCs. It is stored in the instance record in the replicated KV and in each
