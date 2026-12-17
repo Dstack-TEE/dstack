@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cert_client::{kms_failure_kind, CertRequestClient, ErrorBackoff};
+use cert_client::{kms_failure_kind, CertRequestClient};
 use dstack_attest::default_verifier;
 use dstack_guest_agent_rpc::v0::{
     dstack_guest_server::{DstackGuestRpc, DstackGuestServer},
@@ -181,26 +181,29 @@ pub(crate) struct AppIdentity {
     pub(crate) key_provider_info: String,
 }
 
+/// Throttles the background demo-cert request: doubles up to the KMS failure
+/// cap on deterministic rejections, otherwise waits [`DEMO_CERT_RETRY_INTERVAL`].
 #[derive(Default)]
 struct DemoCertBackoff {
-    deterministic: ErrorBackoff,
-    other_retry_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    delay: Duration,
 }
 
 impl DemoCertBackoff {
     fn is_cooling_down(&self) -> bool {
-        self.deterministic.check().is_err()
-            || self
-                .other_retry_at
-                .is_some_and(|until| Instant::now() < until)
+        self.retry_at.is_some_and(|until| Instant::now() < until)
     }
 
     fn record_failure(&mut self, err: &anyhow::Error) {
-        if kms_failure_kind(err).is_some() {
-            self.deterministic.record_failure(err);
-        } else {
-            self.other_retry_at = Some(Instant::now() + DEMO_CERT_RETRY_INTERVAL);
-        }
+        let delay = match kms_failure_kind(err) {
+            Some(kind) => {
+                let delay = self.delay.max(DEMO_CERT_RETRY_INTERVAL).min(kind.cap());
+                self.delay = delay.saturating_mul(2);
+                delay
+            }
+            None => DEMO_CERT_RETRY_INTERVAL,
+        };
+        self.retry_at = Some(Instant::now() + delay);
     }
 }
 
@@ -318,10 +321,7 @@ impl AppState {
                 return;
             }
             match state.request_demo_cert().await {
-                Ok(demo_cert) => {
-                    *backoff = DemoCertBackoff::default();
-                    _ = state.demo_cert.set(demo_cert);
-                }
+                Ok(demo_cert) => _ = state.demo_cert.set(demo_cert),
                 Err(e) => {
                     error!("failed to request demo cert: {e:?}");
                     backoff.record_failure(&e);
@@ -2510,5 +2510,21 @@ pNs85uhOZE8z2jr8Pg==
         assert!(!backoff.is_cooling_down());
         backoff.record_failure(&anyhow::anyhow!("transient failure"));
         assert!(backoff.is_cooling_down());
+    }
+
+    #[test]
+    fn demo_cert_backoff_doubles_on_kms_rejections_up_to_the_cap() {
+        let rejected =
+            cert_client::tag_kms_sign_cert_error(anyhow::Error::new(ra_rpc::RpcStatusError {
+                status: ra_rpc::CODE_FORBIDDEN,
+            }));
+        let mut backoff = DemoCertBackoff::default();
+        let mut waits = vec![];
+        for _ in 0..5 {
+            let before = Instant::now();
+            backoff.record_failure(&rejected);
+            waits.push((backoff.retry_at.unwrap() - before).as_secs());
+        }
+        assert_eq!(waits, [30, 60, 120, 180, 180]);
     }
 }

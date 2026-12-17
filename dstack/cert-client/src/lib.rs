@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use dstack_kms_rpc::{kms_client::KmsClient, AppKeyResponse, GetAppKeyRequest, SignCertRequest};
@@ -35,7 +35,6 @@ fn local_ca_app_info(attestation: &VersionedAttestation) -> Option<AppInfo> {
 
 const KMS_RPC_CERT_USAGE: &str = "kms:rpc";
 
-const DETERMINISTIC_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
 pub const QUOTE_BACKOFF_CAP: Duration = Duration::from_secs(60 * 60);
 /// Short enough that a later policy allow is not hidden for an hour.
 pub const DENIAL_BACKOFF_CAP: Duration = Duration::from_secs(3 * 60);
@@ -101,86 +100,6 @@ pub fn tag_kms_sign_cert_error(err: anyhow::Error) -> anyhow::Error {
 pub fn kms_failure_kind(err: &anyhow::Error) -> Option<KmsFailureKind> {
     err.chain()
         .find_map(|cause| cause.downcast_ref::<KmsSignCertError>().map(|e| e.kind))
-}
-
-#[derive(Debug, Default)]
-struct BackoffSlot {
-    next_attempt: Option<Instant>,
-    delay: Duration,
-    last_error: Option<String>,
-}
-
-impl BackoffSlot {
-    fn check(&self) -> Result<()> {
-        if let Some(until) = self.next_attempt {
-            let now = Instant::now();
-            if now < until {
-                let remaining = until.saturating_duration_since(now);
-                let reason = self
-                    .last_error
-                    .as_deref()
-                    .unwrap_or("a deterministic kms error");
-                bail!(
-                    "cached cooldown after a deterministic kms error ({}s remaining): {reason}",
-                    remaining.as_secs().max(1)
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn record(&mut self, err: &anyhow::Error, cap: Duration) {
-        let now = Instant::now();
-        self.last_error = Some(truncate_error(err));
-        if self.next_attempt.is_some_and(|until| now < until) {
-            return;
-        }
-        let delay = if self.delay.is_zero() {
-            DETERMINISTIC_BACKOFF_INITIAL.min(cap)
-        } else {
-            self.delay.min(cap)
-        };
-        self.next_attempt = Some(now + delay);
-        self.delay = delay.saturating_mul(2).min(cap);
-    }
-}
-
-/// Exponential backoff for repeating deterministic KMS failures.
-/// Quote verdicts (422) and policy denials (403) keep separate slots so
-/// one kind cannot collide with or dodge the other's throttle. Network
-/// errors leave both slots unchanged.
-#[derive(Debug, Default)]
-pub struct ErrorBackoff {
-    quote: BackoffSlot,
-    deny: BackoffSlot,
-}
-
-impl ErrorBackoff {
-    /// Fail immediately while a deterministic error is still cooling down.
-    pub fn check(&self) -> Result<()> {
-        self.quote.check()?;
-        self.deny.check()
-    }
-
-    pub fn record_success(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn record_failure(&mut self, err: &anyhow::Error) {
-        let Some(kind) = kms_failure_kind(err) else {
-            return;
-        };
-        match kind {
-            KmsFailureKind::InvalidQuote => self.quote.record(err, kind.cap()),
-            KmsFailureKind::Denied => self.deny.record(err, kind.cap()),
-        }
-    }
-}
-
-fn truncate_error(err: &anyhow::Error) -> String {
-    let msg = format!("{err:#}");
-    let end = msg.floor_char_boundary(128);
-    msg[..end].to_string()
 }
 
 /// The KMS root also anchors every per-app CA, whose leaves may carry any
@@ -1130,43 +1049,5 @@ mod tests {
             "HTTP status server error (502 Bad Gateway)"
         ))
         .is_none());
-    }
-
-    #[test]
-    fn deterministic_backoff_blocks_until_the_delay_elapses() {
-        let mut backoff = ErrorBackoff::default();
-        backoff.check().unwrap();
-        backoff.record_failure(&anyhow::anyhow!("connection refused"));
-        backoff.check().unwrap();
-        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
-        backoff.quote.check().unwrap_err();
-        backoff.deny.check().unwrap();
-        let err = backoff.check().unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("cached cooldown"), "{msg}");
-        assert!(msg.contains("remaining"), "{msg}");
-        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_FORBIDDEN));
-        backoff.deny.check().unwrap_err();
-        backoff.record_success();
-        backoff.check().unwrap();
-    }
-
-    #[test]
-    fn concurrent_failures_in_one_window_do_not_escalate() {
-        let mut backoff = ErrorBackoff::default();
-        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
-        for _ in 0..8 {
-            backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
-        }
-        // Expire the first 30s window and record one more failure; if the 8
-        // in-window failures did not escalate, the next window is 60s (<= 60s),
-        // not 30s * 2^8 = 3600s.
-        backoff.quote.next_attempt = Some(Instant::now() - Duration::from_secs(1));
-        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
-        let msg = backoff.check().unwrap_err().to_string();
-        assert!(
-            msg.contains("59s remaining") || msg.contains("60s remaining"),
-            "{msg}"
-        );
     }
 }
