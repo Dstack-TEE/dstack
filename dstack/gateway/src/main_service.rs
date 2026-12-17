@@ -22,7 +22,7 @@ use dstack_gateway_rpc::{
     WireGuardConfig, WireGuardPeer,
 };
 use or_panic::ResultOrPanic;
-use ra_rpc::{CallContext, RemoteEndpoint, RpcCall, VerifiedAttestation};
+use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
 use ra_tls::attestation::AppInfo;
 use rand::seq::IteratorRandom;
 use rinja::Template as _;
@@ -2923,7 +2923,7 @@ pub struct RpcHandler {
     remote_endpoint: Option<RemoteEndpoint>,
     remote_app_id: Option<Vec<u8>>,
     remote_app_info: Option<AppInfo>,
-    attestation: Option<VerifiedAttestation>,
+    attestation: ra_rpc::ClientAttestation,
     state: Proxy,
 }
 
@@ -2944,7 +2944,7 @@ impl GatewayRpc for RpcHandler {
         let app_info = match self.remote_app_info {
             Some(app_info) => app_info,
             None => {
-                let Some(ra) = &self.attestation else {
+                let Some(ra) = self.attestation.resolve().await? else {
                     bail!("neither app-info nor attestation provided");
                 };
                 ra.decode_app_info(false)

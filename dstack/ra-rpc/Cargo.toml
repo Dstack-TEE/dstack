@@ -13,6 +13,7 @@ license.workspace = true
 anyhow.workspace = true
 dstack-types.workspace = true
 prpc.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 rocket = { workspace = true, features = ["mtls"], optional = true }
 rustls = { workspace = true, optional = true }
 serde_json.workspace = true

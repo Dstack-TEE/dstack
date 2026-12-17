@@ -22,7 +22,7 @@ use fs_err as fs;
 use k256::ecdsa::SigningKey;
 use moka::future::Cache;
 use p256::pkcs8::DecodePrivateKey;
-use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
+use ra_rpc::{CallContext, ClientAttestation, RemoteEndpoint, RpcCall};
 use ra_tls::{
     attestation::{resolve_vm_config, AttestationVerifier, TeeVariant, VerifiedAttestation},
     cert::{CaCert, CertRequest, CertSigningRequestV1, CertSigningRequestV2, Csr},
@@ -698,7 +698,7 @@ pub(crate) fn read_root_epoch(config: &KmsConfig) -> Result<u32> {
 
 pub struct RpcHandler {
     state: KmsState,
-    attestation: Option<VerifiedAttestation>,
+    attestation: ClientAttestation,
     remote_endpoint: Option<RemoteEndpoint>,
 }
 
@@ -856,7 +856,7 @@ impl RpcHandler {
         request: GetKmsKeyRequest,
     ) -> Result<KmsKeyResponse> {
         // reject anonymous callers before the self check reaches the backend
-        let att = self.ensure_attested()?;
+        let att = self.ensure_attested().await?;
         let cached = self.self_allowed_cached(Operation::KmsExportKeys);
         self.ensure_self_allowed(Operation::KmsExportKeys)
             .await
@@ -1029,11 +1029,11 @@ impl RpcHandler {
         Ok(epoch)
     }
 
-    fn ensure_attested(&self) -> Result<&VerifiedAttestation> {
-        let Some(attestation) = &self.attestation else {
-            bail!("No attestation provided");
-        };
-        Ok(attestation)
+    async fn ensure_attested(&self) -> Result<&VerifiedAttestation> {
+        self.attestation
+            .resolve()
+            .await?
+            .context("No attestation provided")
     }
 
     async fn ensure_kms_allowed(
@@ -1156,7 +1156,7 @@ impl KmsRpc for RpcHandler {
             bail!("Unsupported API version: {}", request.api_version);
         }
         // reject anonymous callers before the self check reaches the backend
-        let att = self.ensure_attested()?;
+        let att = self.ensure_attested().await?;
         let cached = self.self_allowed_cached(Operation::KmsServe);
         self.ensure_self_allowed(Operation::KmsServe)
             .await
@@ -1350,10 +1350,7 @@ impl KmsRpc for RpcHandler {
     }
 
     async fn sign_cert(self, request: SignCertRequest) -> Result<SignCertResponse> {
-        let cached = self.self_allowed_cached(Operation::KmsServe);
-        self.ensure_self_allowed(Operation::KmsServe)
-            .await
-            .context("KMS self authorization failed")?;
+        // reject an unauthenticated CSR before the self check reaches the backend
         let csr = match request.api_version {
             1 => {
                 let csr = CertSigningRequestV1::decode(&mut &request.csr[..])
@@ -1378,6 +1375,10 @@ impl KmsRpc for RpcHandler {
             .verify_with_ra_pubkey(&csr.pubkey, &self.state.attestation_verifier)
             .await
             .context("Quote verification failed")?;
+        let cached = self.self_allowed_cached(Operation::KmsServe);
+        self.ensure_self_allowed(Operation::KmsServe)
+            .await
+            .context("KMS self authorization failed")?;
         self.sign_attested_csr(&csr, &attestation, &request, cached)
             .await
     }
@@ -2373,7 +2374,7 @@ mod tests {
         state.self_boot_info.insert((), boot_info(1)).await;
         let handler = RpcHandler {
             state,
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         };
         assert_eq!(
@@ -2487,7 +2488,7 @@ mod tests {
         let (attestation, vm_config) = snp_caller();
         let handler = RpcHandler {
             state: state.clone(),
-            attestation: Some(attestation),
+            attestation: ClientAttestation::from_verified(attestation),
             remote_endpoint: None,
         };
         let request = GetKmsKeyRequest {
@@ -2662,7 +2663,11 @@ mod tests {
         let boot_info = build_boot_info_for_attestation(&attestation, false, &vm_config).unwrap();
         let handler = RpcHandler {
             state: state.clone(),
-            attestation: attested.then_some(attestation),
+            attestation: if attested {
+                ClientAttestation::from_verified(attestation)
+            } else {
+                ClientAttestation::default()
+            },
             remote_endpoint: None,
         };
         let result = handler
@@ -2804,7 +2809,7 @@ mod tests {
         let (_, request) = cert_request(&key, attestation, vm_config);
         let result = RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .sign_cert(request)
@@ -2921,7 +2926,7 @@ mod tests {
         let (csr, request) = cert_request(&key, unverified, vm_config);
         let handler = RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         };
         let result = handler
@@ -2980,6 +2985,48 @@ mod tests {
         assert_eq!(requests.len(), 1);
     }
 
+    #[rocket::async_test]
+    async fn sign_cert_rejects_a_bad_signature_before_the_auth_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, requests) = serve_concurrent_auth_api(AUTH_API_INFO);
+        let initial = kms_state(dir.path(), &url);
+        let mut config = initial.config.clone();
+        config.enforce_self_authorization = true;
+        let rpc_ca = initial.rpc_listener_root().unwrap().ca.pem_cert.clone();
+        let keyring = Keyring::load(&config).unwrap();
+        let state = KmsState::new(config, keyring, rpc_ca).unwrap();
+        let key = KeyPair::generate_for(&ra_tls::rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let dummy = ra_tls::attestation::Attestation {
+            quote: ra_tls::attestation::AttestationQuote::DstackTdx(
+                ra_tls::attestation::TdxQuote {
+                    quote: vec![],
+                    event_log: vec![],
+                },
+            ),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let (_, mut request) = cert_request(&key, dummy, String::new());
+        request.signature[0] ^= 0xff;
+        let result = RpcHandler {
+            state,
+            attestation: Default::default(),
+            remote_endpoint: None,
+        }
+        .sign_cert(request)
+        .await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("Failed to verify csr signature"), "{err}");
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a bad CSR must not reach the auth API"
+        );
+    }
+
     /// Fetch an env public key while the auth API answers the app epoch query
     /// with `status` and `body`.
     async fn env_pub_key(sealed: bool, status: u16, body: &'static str) -> Result<()> {
@@ -2988,7 +3035,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handler = RpcHandler {
             state: kms_state(dir.path(), &url),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         };
         let app_id = vec![0x11; 20];
@@ -3047,7 +3094,7 @@ mod tests {
         let app_id = [0x11; 20];
         let response = RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_sealed_env_pub_key(SealedEnvPubKeyRequest {
@@ -3091,7 +3138,7 @@ mod tests {
             let state = kms_state(dir.path(), &url);
             let result = RpcHandler {
                 state: state.clone(),
-                attestation: None,
+                attestation: Default::default(),
                 remote_endpoint: None,
             }
             .get_sealed_env_pub_key(SealedEnvPubKeyRequest {
@@ -3139,7 +3186,7 @@ mod tests {
         let state = kms_state(dir.path(), &url);
         let response = RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_temp_ca_cert()
@@ -3180,7 +3227,7 @@ mod tests {
                 rocket::tokio::spawn(async move {
                     RpcHandler {
                         state,
-                        attestation: None,
+                        attestation: Default::default(),
                         remote_endpoint: None,
                     }
                     .get_meta()
@@ -3207,7 +3254,7 @@ mod tests {
         let state = kms_state(dir.path(), &url);
         let meta = RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_meta()
@@ -3220,7 +3267,7 @@ mod tests {
         assert!(state.fetch_auth_info().await.is_err());
         let meta = RpcHandler {
             state,
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_meta()
@@ -3237,7 +3284,7 @@ mod tests {
         let state = kms_state(dir.path(), &url);
         RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_meta()
@@ -3249,7 +3296,7 @@ mod tests {
             .await;
         let err = RpcHandler {
             state,
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_meta()
@@ -3266,7 +3313,7 @@ mod tests {
 
         RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_meta()
@@ -3287,7 +3334,7 @@ mod tests {
                 rocket::tokio::spawn(async move {
                     RpcHandler {
                         state,
-                        attestation: None,
+                        attestation: Default::default(),
                         remote_endpoint: None,
                     }
                     .get_meta()
@@ -3322,7 +3369,7 @@ mod tests {
 
         let first = RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_app_env_encrypt_pub_key(AppId {
@@ -3333,7 +3380,7 @@ mod tests {
         for _ in 0..2 {
             let again = RpcHandler {
                 state: state.clone(),
-                attestation: None,
+                attestation: Default::default(),
                 remote_endpoint: None,
             }
             .get_app_env_encrypt_pub_key(AppId {
@@ -3353,7 +3400,7 @@ mod tests {
         tokio::time::sleep(AUTH_API_CACHE_TTL + Duration::from_millis(100)).await;
         RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_app_env_encrypt_pub_key(AppId {
@@ -3369,7 +3416,7 @@ mod tests {
 
         let other = RpcHandler {
             state: state.clone(),
-            attestation: None,
+            attestation: Default::default(),
             remote_endpoint: None,
         }
         .get_app_env_encrypt_pub_key(AppId {
@@ -3382,5 +3429,146 @@ mod tests {
         let metrics = state.metrics().render_prometheus();
         assert!(metrics.contains(&cache_lookups("miss", 2)), "{metrics}");
         assert!(metrics.contains(&cache_lookups("hit", 3)), "{metrics}");
+    }
+
+    #[rocket::async_test]
+    async fn invalid_client_quote_allows_get_meta_and_sign_cert_but_rejects_get_app_key() {
+        use ra_tls::{
+            attestation::{
+                Attestation, AttestationQuote, AttestationVerifierConfig, DstackNitroQuote,
+                QuoteContentType, RootCaPaths, TdxQuote,
+            },
+            cert::CertRequest,
+            rcgen::PKCS_ECDSA_P256_SHA256,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let attester = mock_attestation::nsm::NsmGenerator::new().unwrap();
+        let attestation_root = dir.path().join("nitro-root.pem");
+        fs::write(&attestation_root, attester.root_ca_pem()).unwrap();
+
+        let initial = kms_state(dir.path(), "http://127.0.0.1:1");
+        let mut config = initial.config.clone();
+        config.nitro_enclave_key_release = true;
+        config.attestation = AttestationVerifierConfig {
+            insecure_allow_external_trust_anchors: true,
+            root_ca: RootCaPaths {
+                aws_nitro_enclave: Some(attestation_root),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let keyring = Keyring::load(&config).unwrap();
+        let auth_ok = epoch_answer(&keyring, true, 0, 0);
+        let (url, _server) = upgrade_authority::tests::serve(vec![
+            AUTH_API_INFO.to_string(),
+            auth_ok.clone(),
+            auth_ok,
+        ]);
+        config.auth_api = upgrade_authority::tests::webhook(url);
+        let rpc_ca = keyring.roots[0].ca.pem_cert.clone();
+        let state = KmsState::new(config, keyring, rpc_ca).unwrap();
+
+        // Client cert carrying an invalid quote (report_data mismatch).
+        let cert_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let bad_att = Attestation {
+            quote: AttestationQuote::DstackTdx(TdxQuote {
+                quote: vec![1, 2, 3],
+                event_log: vec![],
+            }),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let bad_cert = CertRequest::builder()
+            .subject("bad-quote-client")
+            .key(&cert_key)
+            .attestation(&bad_att)
+            .build()
+            .self_signed()
+            .unwrap();
+        let bad_client_att = ClientAttestation::new(
+            bad_cert.der().to_vec(),
+            cert_key.public_key_der(),
+            state.attestation_verifier(),
+        );
+
+        let meta = RpcHandler {
+            state: state.clone(),
+            attestation: bad_client_att.clone(),
+            remote_endpoint: None,
+        }
+        .get_meta()
+        .await
+        .unwrap();
+        assert_eq!(meta.chain_id, Some(1));
+
+        // SignCert with a valid Nitro CSR succeeds even though the client cert's quote is invalid.
+        let csr_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let csr_pubkey = csr_key.public_key_der();
+        let report_data = QuoteContentType::RaTlsCert.to_report_data(&csr_pubkey);
+        let pcrs: std::collections::BTreeMap<u16, Vec<u8>> = [0, 1, 2, 4]
+            .into_iter()
+            .map(|i| (i, vec![i as u8 + 1; 48]))
+            .collect();
+        let os_image_hash = sha256_chunks(&[&pcrs[&0], &pcrs[&1], &pcrs[&2]]);
+        let csr_att = Attestation {
+            quote: AttestationQuote::DstackNitroEnclave(DstackNitroQuote {
+                nsm_quote: attester.attest_with_pcrs(&report_data, pcrs).unwrap(),
+            }),
+            runtime_events: vec![runtime_event("app-id", vec![0x22; 20])],
+            report_data,
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let vm_config =
+            serde_json::json!({ "os_image_hash": hex::encode(os_image_hash) }).to_string();
+        let (_, sign_req) = cert_request(&csr_key, csr_att.clone(), vm_config);
+        let signed = RpcHandler {
+            state: state.clone(),
+            attestation: bad_client_att.clone(),
+            remote_endpoint: None,
+        }
+        .sign_cert(sign_req)
+        .await
+        .unwrap();
+        assert!(!signed.certificate_chain.is_empty());
+
+        // Also verify ClientAttestation::resolve caches a valid Nitro client cert.
+        let good_cert = CertRequest::builder()
+            .subject("good-quote-client")
+            .key(&csr_key)
+            .attestation(&csr_att)
+            .build()
+            .self_signed()
+            .unwrap();
+        let good_client_att = ClientAttestation::new(
+            good_cert.der().to_vec(),
+            csr_pubkey,
+            state.attestation_verifier(),
+        );
+        let first = good_client_att.resolve().await.unwrap().unwrap() as *const _;
+        let second = good_client_att.resolve().await.unwrap().unwrap() as *const _;
+        assert_eq!(first, second);
+
+        // GetAppKey resolves the client cert's attestation and rejects the bad quote.
+        let err = RpcHandler {
+            state,
+            attestation: bad_client_att,
+            remote_endpoint: None,
+        }
+        .get_app_key(GetAppKeyRequest {
+            api_version: 1,
+            vm_config: String::new(),
+            root_epoch: None,
+            app_epoch: None,
+            launch_ticket: String::new(),
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid quote"), "{err:#}");
     }
 }

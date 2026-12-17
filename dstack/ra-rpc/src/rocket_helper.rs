@@ -34,7 +34,7 @@ use rocket::{
 use rocket_vsock_listener::VsockEndpoint;
 use tracing::warn;
 
-use crate::{encode_error, CallContext, RemoteEndpoint, RpcCall, UnixPeerCred};
+use crate::{encode_error, CallContext, ClientAttestation, RemoteEndpoint, RpcCall, UnixPeerCred};
 
 pub struct RpcResponse {
     is_json: bool,
@@ -555,28 +555,13 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         Some((app_id, app_info)) => (app_id, app_info),
         None => (None, None),
     };
-    let attestation = request
-        .certificate
-        .as_ref()
-        .map(|cert| ra_tls::attestation::from_der(cert.as_bytes()))
-        .transpose()?
-        .flatten();
-    let attestation = match (request.quote_verifier, attestation) {
-        (Some(quote_verifier), Some(attestation)) => {
-            let pubkey = request
-                .certificate
-                .context("certificate is missing")?
-                .public_key()
-                .raw
-                .to_vec();
-            let verified = attestation
-                .into_v1()
-                .verify_with_ra_pubkey(&pubkey, &quote_verifier.verifier)
-                .await
-                .context("invalid quote")?;
-            Some(verified)
-        }
-        _ => None,
+    let attestation = match (request.quote_verifier, request.certificate.as_ref()) {
+        (Some(quote_verifier), Some(cert)) => ClientAttestation::new(
+            cert.as_bytes().to_vec(),
+            cert.public_key().raw.to_vec(),
+            quote_verifier.verifier.clone(),
+        ),
+        _ => ClientAttestation::default(),
     };
     let payload = match data {
         Some(data) => {

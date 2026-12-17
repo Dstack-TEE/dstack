@@ -4,11 +4,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt::Display, net::SocketAddr, path::PathBuf};
+use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use prpc::{codec::encode_message_to_vec, server::Service as PrpcService};
-use ra_tls::attestation::AppInfo;
+use ra_tls::attestation::{AppInfo, AttestationVerifier};
 use tracing::{error, info};
 
 pub use ra_tls::attestation::{Attestation, VerifiedAttestation};
@@ -60,10 +60,77 @@ pub enum RemoteEndpoint {
     Other(String),
 }
 
+/// RA-TLS client-certificate attestation verified on demand.
+///
+/// Quote verification talks to PCCS/KDS, so handlers that do not read the
+/// client quote leave this unverified. Successful verification is cached for the
+/// lifetime of the request; failures are not cached.
+#[derive(Clone, Default)]
+pub struct ClientAttestation(Arc<ClientAttestationInner>);
+
+#[derive(Default)]
+struct ClientAttestationInner {
+    source: Option<PendingCert>,
+    verified: tokio::sync::OnceCell<Option<VerifiedAttestation>>,
+}
+
+struct PendingCert {
+    cert_der: Vec<u8>,
+    pubkey: Vec<u8>,
+    verifier: Arc<AttestationVerifier>,
+}
+
+impl ClientAttestation {
+    pub fn new(cert_der: Vec<u8>, pubkey: Vec<u8>, verifier: Arc<AttestationVerifier>) -> Self {
+        Self(Arc::new(ClientAttestationInner {
+            source: Some(PendingCert {
+                cert_der,
+                pubkey,
+                verifier,
+            }),
+            verified: Default::default(),
+        }))
+    }
+
+    pub fn from_verified(verified: VerifiedAttestation) -> Self {
+        Self(Arc::new(ClientAttestationInner {
+            source: None,
+            verified: tokio::sync::OnceCell::new_with(Some(Some(verified))),
+        }))
+    }
+
+    /// Decode and verify the client certificate's attestation on first call,
+    /// caching a successful result for the lifetime of this request.
+    pub async fn resolve(&self) -> Result<Option<&VerifiedAttestation>> {
+        let inner = &self.0;
+        let verified = inner
+            .verified
+            .get_or_try_init(|| async {
+                let Some(source) = &inner.source else {
+                    return Ok(None);
+                };
+                let Some(attestation) =
+                    ra_tls::attestation::from_der(&source.cert_der).context("invalid quote")?
+                else {
+                    return Ok(None);
+                };
+                let verified = attestation
+                    .into_v1()
+                    .verify_with_ra_pubkey(&source.pubkey, &source.verifier)
+                    .await
+                    .context("invalid quote")?;
+                Ok::<_, anyhow::Error>(Some(verified))
+            })
+            .await?;
+        Ok(verified.as_ref())
+    }
+}
+
 #[derive(Clone, bon::Builder)]
 pub struct CallContext<'a, State> {
     pub state: &'a State,
-    pub attestation: Option<VerifiedAttestation>,
+    #[builder(default)]
+    pub attestation: ClientAttestation,
     pub remote_endpoint: Option<RemoteEndpoint>,
     pub remote_app_id: Option<Vec<u8>>,
     pub remote_app_info: Option<AppInfo>,
@@ -432,5 +499,62 @@ mod coded_error_tests {
         let err = outer().unwrap_err();
         assert_eq!(code_of(&err), Some(503));
         assert_eq!(format!("{err:#}"), "outer failed: db down");
+    }
+}
+
+#[cfg(test)]
+mod client_attestation_tests {
+    use super::ClientAttestation;
+    use ra_tls::{
+        attestation::{Attestation, AttestationQuote, AttestationVerifier, TdxQuote},
+        cert::CertRequest,
+        rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256},
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn resolve_returns_none_without_cert_or_extension() {
+        assert!(ClientAttestation::default()
+            .resolve()
+            .await
+            .unwrap()
+            .is_none());
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = CertRequest::builder()
+            .subject("plain-cert")
+            .key(&key)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let att = ClientAttestation::new(cert.der().to_vec(), key.public_key_der(), verifier);
+        assert!(att.resolve().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_rejects_bad_quote() {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let bad_att = Attestation {
+            quote: AttestationQuote::DstackTdx(TdxQuote {
+                quote: vec![1, 2, 3],
+                event_log: vec![],
+            }),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let cert = CertRequest::builder()
+            .subject("bad-quote")
+            .key(&key)
+            .attestation(&bad_att)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let bad = ClientAttestation::new(cert.der().to_vec(), key.public_key_der(), verifier);
+        assert!(bad.resolve().await.is_err());
     }
 }
