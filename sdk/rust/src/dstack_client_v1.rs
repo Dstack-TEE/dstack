@@ -22,9 +22,7 @@ use std::time::Duration;
 
 pub use dstack_sdk_types::dstack_v1::*;
 
-use crate::dstack_client_v0::{
-    get_endpoint, http_post, unix_post, with_timeout, BaseClient, ClientKind,
-};
+use crate::dstack_client_v0::{get_endpoint, http_post, timed, unix_post, BaseClient, ClientKind};
 
 /// Client for the v1 guest-agent surface. **This is the default client**, and
 /// what the unsuffixed [`crate::DstackClient`] names.
@@ -82,7 +80,7 @@ impl DstackClientV1 {
         payload: &S,
     ) -> Result<D> {
         let path = format!("/v1/{method}");
-        let body = with_timeout(self.timeout, &path, async {
+        let body = timed(self.timeout, &path, async {
             match &self.client {
                 ClientKind::Http => http_post(&self.base_url, &path, payload).await,
                 ClientKind::Unix => unix_post(&self.endpoint, &path, payload).await,

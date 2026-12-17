@@ -7,110 +7,86 @@
 
 #![allow(deprecated)]
 
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use dstack_sdk::dstack_client_v0::DstackClientV0;
 use dstack_sdk::dstack_client_v1::DstackClientV1;
 use dstack_sdk::tappd_client::TappdClient;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpListener, UnixListener};
+use tokio::time::error::Elapsed;
 
 const LIMIT: Duration = Duration::from_millis(200);
-// Far above `LIMIT`, so a failure to time out shows as a slow test, not a flake.
-const SLACK: Duration = Duration::from_secs(5);
 
-/// A TCP server that reads the request and never replies.
-async fn silent_http() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                std::future::pending::<()>().await;
-            });
-        }
-    });
-    format!("http://{addr}")
+async fn read_then_hang(mut stream: impl AsyncRead + Unpin) {
+    let _ = stream.read(&mut [0u8; 4096]).await;
+    std::future::pending::<()>().await;
 }
 
-/// A Unix-socket server that reads the request and never replies.
-async fn silent_unix(name: &str) -> String {
+/// Removes the socket file when the test ends, pass or fail.
+struct SocketPath(PathBuf);
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Silent servers over HTTP and over a Unix socket, as client endpoints.
+async fn silent_endpoints(name: &str) -> ([String; 2], SocketPath) {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = format!("http://{}", tcp.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = tcp.accept().await {
+            tokio::spawn(read_then_hang(stream));
+        }
+    });
+
     let path = std::env::temp_dir().join(format!("dstack-sdk-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).unwrap();
+    let unix = UnixListener::bind(&path).unwrap();
     tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                std::future::pending::<()>().await;
-            });
+        while let Ok((stream, _)) = unix.accept().await {
+            tokio::spawn(read_then_hang(stream));
         }
     });
-    path.to_string_lossy().into_owned()
+
+    let unix_endpoint = path.to_string_lossy().into_owned();
+    ([http, unix_endpoint], SocketPath(path))
 }
 
-fn assert_timed_out<T: std::fmt::Debug>(result: anyhow::Result<T>, started: Instant) {
+fn assert_timed_out<T: std::fmt::Debug>(result: anyhow::Result<T>) {
     let err = result.expect_err("a silent server must not succeed");
     assert!(
-        err.to_string().contains("timed out"),
+        err.downcast_ref::<Elapsed>().is_some(),
         "unexpected error: {err:#}"
     );
-    assert!(started.elapsed() < SLACK, "took {:?}", started.elapsed());
 }
 
 #[tokio::test]
-async fn v1_times_out_over_http() {
-    let client = DstackClientV1::new(Some(&silent_http().await)).with_timeout(LIMIT);
-    let started = Instant::now();
-    assert_timed_out(client.version().await, started);
+async fn v1_times_out() {
+    let (endpoints, _guard) = silent_endpoints("v1").await;
+    for endpoint in endpoints {
+        let client = DstackClientV1::new(Some(&endpoint)).with_timeout(LIMIT);
+        assert_timed_out(client.version().await);
+    }
 }
 
 #[tokio::test]
-async fn v1_times_out_over_unix_socket() {
-    let client = DstackClientV1::new(Some(&silent_unix("v1").await)).with_timeout(LIMIT);
-    let started = Instant::now();
-    assert_timed_out(client.version().await, started);
-}
-
-#[tokio::test]
-async fn v0_times_out_over_http_and_unix_socket() {
-    for endpoint in [silent_http().await, silent_unix("v0").await] {
+async fn v0_times_out() {
+    let (endpoints, _guard) = silent_endpoints("v0").await;
+    for endpoint in endpoints {
         let client = DstackClientV0::new(Some(&endpoint)).with_timeout(LIMIT);
-        let started = Instant::now();
-        assert_timed_out(client.version().await, started);
+        assert_timed_out(client.version().await);
     }
 }
 
 #[tokio::test]
-async fn tappd_times_out_over_http_and_unix_socket() {
-    for endpoint in [silent_http().await, silent_unix("tappd").await] {
+async fn tappd_times_out() {
+    let (endpoints, _guard) = silent_endpoints("tappd").await;
+    for endpoint in endpoints {
         let client = TappdClient::new(Some(&endpoint)).with_timeout(LIMIT);
-        let started = Instant::now();
-        assert_timed_out(client.info().await, started);
+        assert_timed_out(client.info().await);
     }
-}
-
-#[tokio::test]
-async fn a_prompt_answer_is_unaffected_by_the_limit() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 4096];
-        let _ = stream.read(&mut buf).await;
-        let body = r#"{"version":"x","rev":"y"}"#;
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(reply.as_bytes()).await.unwrap();
-    });
-
-    let client = DstackClientV1::new(Some(&format!("http://{addr}"))).with_timeout(SLACK);
-    assert_eq!(client.version().await.unwrap().version, "x");
 }

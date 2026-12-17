@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::dstack_client_v0::{with_timeout, BaseClient};
+use crate::dstack_client_v0::{timed, BaseClient};
 use anyhow::{bail, Result};
 use hex::encode as hex_encode;
 use http_client_unix_domain_socket::{ClientUnix, Method};
@@ -96,39 +96,44 @@ impl TappdClient {
         path: &str,
         payload: &S,
     ) -> anyhow::Result<D> {
-        with_timeout(self.timeout, path, async {
-            match &self.client {
-                TappdClientKind::Http => {
-                    let client = Client::new();
-                    let url = format!(
-                        "{}/{}",
-                        self.base_url.trim_end_matches('/'),
-                        path.trim_start_matches('/')
-                    );
-                    let res = client
-                        .post(&url)
-                        .json(payload)
-                        .header("Content-Type", "application/json")
-                        .send()
-                        .await?
-                        .error_for_status()?;
-                    Ok(res.json().await?)
-                }
-                TappdClientKind::Unix => {
-                    let mut unix_client = ClientUnix::try_new(&self.endpoint).await?;
-                    let res = unix_client
-                        .send_request_json::<_, _, Value>(
-                            path,
-                            Method::POST,
-                            &[("Content-Type", "application/json")],
-                            Some(&payload),
-                        )
-                        .await?;
-                    Ok(res.1)
-                }
+        timed(self.timeout, path, self.post(path, payload)).await
+    }
+
+    async fn post<S: Serialize, D: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &S,
+    ) -> anyhow::Result<D> {
+        match &self.client {
+            TappdClientKind::Http => {
+                let client = Client::new();
+                let url = format!(
+                    "{}/{}",
+                    self.base_url.trim_end_matches('/'),
+                    path.trim_start_matches('/')
+                );
+                let res = client
+                    .post(&url)
+                    .json(payload)
+                    .header("Content-Type", "application/json")
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                Ok(res.json().await?)
             }
-        })
-        .await
+            TappdClientKind::Unix => {
+                let mut unix_client = ClientUnix::try_new(&self.endpoint).await?;
+                let res = unix_client
+                    .send_request_json::<_, _, Value>(
+                        path,
+                        Method::POST,
+                        &[("Content-Type", "application/json")],
+                        Some(&payload),
+                    )
+                    .await?;
+                Ok(res.1)
+            }
+        }
     }
 
     /// Derives a key from the Tappd service using the path as both path and subject

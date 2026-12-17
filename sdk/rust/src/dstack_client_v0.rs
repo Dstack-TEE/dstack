@@ -106,7 +106,7 @@ fn server_error_text(body: &[u8]) -> String {
 /// This is the single place a request timeout is applied, so it covers the HTTP
 /// round trip and the Unix-socket connect and read alike. `None` waits forever,
 /// which is the behaviour every client had before timeouts existed.
-pub(crate) async fn with_timeout<T>(
+pub(crate) async fn timed<T>(
     timeout: Option<Duration>,
     what: &str,
     fut: impl Future<Output = Result<T>>,
@@ -115,7 +115,7 @@ pub(crate) async fn with_timeout<T>(
         None => fut.await,
         Some(limit) => tokio::time::timeout(limit, fut)
             .await
-            .map_err(|_| anyhow!("request to {what} timed out after {limit:?}"))?,
+            .with_context(|| format!("request to {what} timed out after {limit:?}"))?,
     }
 }
 
@@ -245,7 +245,7 @@ impl DstackClientV0 {
         path: &str,
         payload: &S,
     ) -> anyhow::Result<D> {
-        let body = with_timeout(self.timeout, path, async {
+        let body = timed(self.timeout, path, async {
             match &self.client {
                 ClientKind::Http => http_post(&self.base_url, path, payload).await,
                 ClientKind::Unix => unix_post(&self.endpoint, path, payload).await,
