@@ -17,6 +17,7 @@ futures.workspace = true
 dstack-build-info.workspace = true
 hex.workspace = true
 hex_fmt.workspace = true
+hpke.workspace = true
 rocket.workspace = true
 rocket-proxy-listener.workspace = true
 serde.workspace = true

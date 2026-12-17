@@ -601,6 +601,11 @@ struct EncryptArgs {
     /// Maximum accepted age of the KMS public-key signature in seconds
     #[arg(long, default_value_t = 300)]
     max_signature_age: u64,
+
+    /// Stream format version: 1 is post-quantum (X-Wing); 0 is the X25519
+    /// format, for images whose `decrypt` predates version 1
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=1))]
+    stream_version: u8,
 }
 
 fn pad64(data: &[u8]) -> Result<[u8; 64]> {
@@ -910,27 +915,29 @@ fn cmd_decrypt(args: DecryptArgs) -> Result<()> {
         .unwrap_or_else(|| host_shared_dir().join(APP_KEYS));
     let keys: AppKeys = utils::deserialize_json_file(&key_file)
         .with_context(|| format!("failed to load app keys from {}", key_file.display()))?;
-    let env_crypt_key: [u8; 32] = keys
-        .env_crypt_key
-        .try_into()
-        .map_err(|key: Vec<u8>| anyhow::anyhow!("invalid env crypt key length: {}", key.len()))?;
+    let secrets = crypto::StreamSecrets {
+        env_crypt_key: &keys.env_crypt_key,
+        sealed_env_key: &keys.sealed_env_key,
+        root_epoch: keys.root_epoch(),
+        app_epoch: keys.app_epoch(),
+    };
 
     if args.hex {
         let input = read_all_input(args.input.as_deref())?;
         let input = decode_hex_ciphertext(&input)?;
         return decrypt_auto(
-            env_crypt_key,
+            &secrets,
             input.as_slice(),
             open_output(args.output.as_deref())?,
         );
     }
 
     let input = open_input(args.input.as_deref())?;
-    decrypt_auto(env_crypt_key, input, open_output(args.output.as_deref())?)
+    decrypt_auto(&secrets, input, open_output(args.output.as_deref())?)
 }
 
 fn decrypt_auto(
-    env_crypt_key: [u8; 32],
+    secrets: &crypto::StreamSecrets<'_>,
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<()> {
@@ -941,13 +948,18 @@ fn decrypt_auto(
         .read_to_end(&mut prefix)
         .context("failed to read ciphertext")?;
     if prefix == crypto::STREAM_MAGIC {
-        crypto::dh_decrypt_stream(env_crypt_key, input, output)
-            .context("failed to decrypt stream")?;
+        crypto::decrypt_stream(secrets, input, output).context("failed to decrypt stream")?;
     } else {
         let mut ciphertext = prefix;
         input
             .read_to_end(&mut ciphertext)
             .context("failed to read ciphertext")?;
+        let env_crypt_key: [u8; 32] = secrets.env_crypt_key.try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid env crypt key length: {}",
+                secrets.env_crypt_key.len()
+            )
+        })?;
         let plaintext = crypto::dh_decrypt(env_crypt_key, &ciphertext)
             .context("failed to decrypt legacy input")?;
         output
@@ -979,27 +991,51 @@ async fn cmd_encrypt(args: EncryptArgs) -> Result<()> {
         .build()
         .into_client()
         .context("failed to create KMS client")?;
-    let response = KmsClient::new(client)
-        .get_app_env_encrypt_pub_key(dstack_kms_rpc::AppId {
-            app_id: app_id.to_vec(),
-        })
-        .await
-        .context("failed to get app environment encryption public key")?;
-    let public_key: [u8; 32] = response
-        .public_key
-        .try_into()
-        .map_err(|key: Vec<u8>| anyhow::anyhow!("invalid public key length: {}", key.len()))?;
-    verify_env_encrypt_public_key(
-        &public_key,
-        &response.signature_v1,
-        &app_id,
-        response.timestamp,
-        &args.kms_pubkey,
-        args.max_signature_age,
-    )?;
+    let kms = KmsClient::new(client);
+    let xwing_response;
+    let recipient = if args.stream_version == 0 {
+        let response = kms
+            .get_app_env_encrypt_pub_key(dstack_kms_rpc::AppId {
+                app_id: app_id.to_vec(),
+            })
+            .await
+            .context("failed to get app environment encryption public key")?;
+        let public_key: [u8; 32] = response
+            .public_key
+            .try_into()
+            .map_err(|key: Vec<u8>| anyhow::anyhow!("invalid public key length: {}", key.len()))?;
+        verify_env_encrypt_public_key(
+            &public_key,
+            &response.signature_v1,
+            &app_id,
+            response.timestamp,
+            &args.kms_pubkey,
+            args.max_signature_age,
+        )?;
+        crypto::StreamRecipient::X25519(public_key)
+    } else {
+        xwing_response = kms
+            .get_sealed_env_pub_key(dstack_kms_rpc::SealedEnvPubKeyRequest {
+                app_id: app_id.to_vec(),
+                app_epoch: None,
+            })
+            .await
+            .context("failed to get app sealed env public key")?;
+        verify_xwing_public_key(
+            &xwing_response,
+            &app_id,
+            &args.kms_pubkey,
+            args.max_signature_age,
+        )?;
+        crypto::StreamRecipient::XWing {
+            public_key: &xwing_response.xwing_public_key,
+            root_epoch: xwing_response.root_epoch,
+            app_epoch: xwing_response.app_epoch,
+        }
+    };
 
-    crypto::dh_encrypt_stream(
-        public_key,
+    crypto::encrypt_stream(
+        recipient,
         open_input(args.input.as_deref())?,
         open_output(args.output.as_deref())?,
         args.chunk_size,
@@ -1033,6 +1069,54 @@ fn verify_env_encrypt_public_key(
     trusted_pubkey: &str,
     max_age: u64,
 ) -> Result<()> {
+    let message = [
+        b"dstack-env-encrypt-pubkey".as_slice(),
+        b":".as_slice(),
+        app_id.as_slice(),
+        &timestamp.to_be_bytes(),
+        public_key.as_slice(),
+    ]
+    .concat();
+    verify_kms_signature(&message, signature, timestamp, trusted_pubkey, max_age)
+}
+
+/// Verify the current-epoch X-Wing key of a `GetSealedEnvPubKey` response.
+fn verify_xwing_public_key(
+    response: &dstack_kms_rpc::SealedEnvPubKeyResponse,
+    app_id: &[u8; 20],
+    trusted_pubkey: &str,
+    max_age: u64,
+) -> Result<()> {
+    anyhow::ensure!(
+        !response.xwing_public_key.is_empty(),
+        "kms serves no X-Wing key; upgrade it or pass --stream-version 0"
+    );
+    let message = [
+        b"dstack-sealed-env-pubkey-v2:".as_slice(),
+        app_id.as_slice(),
+        &response.root_epoch.to_be_bytes(),
+        &response.app_epoch.to_be_bytes(),
+        &response.xwing_public_key,
+        &response.timestamp.to_be_bytes(),
+    ]
+    .concat();
+    verify_kms_signature(
+        &message,
+        &response.xwing_signature,
+        response.timestamp,
+        trusted_pubkey,
+        max_age,
+    )
+}
+
+/// Verify a fresh KMS signature over Keccak256(`message`) by `trusted_pubkey`.
+fn verify_kms_signature(
+    message: &[u8],
+    signature: &[u8],
+    timestamp: u64,
+    trusted_pubkey: &str,
+    max_age: u64,
+) -> Result<()> {
     use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
     use sha3::{Digest, Keccak256};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1055,16 +1139,7 @@ fn verify_env_encrypt_public_key(
     let signature_value =
         Signature::from_slice(&signature[..64]).context("invalid KMS signature")?;
     let recovery_id = RecoveryId::from_byte(signature[64]).context("invalid KMS recovery ID")?;
-    let digest = Keccak256::new_with_prefix(
-        [
-            b"dstack-env-encrypt-pubkey".as_slice(),
-            b":".as_slice(),
-            app_id.as_slice(),
-            &timestamp.to_be_bytes(),
-            public_key.as_slice(),
-        ]
-        .concat(),
-    );
+    let digest = Keccak256::new_with_prefix(message);
     let recovered = VerifyingKey::recover_from_digest(digest, &signature_value, recovery_id)
         .context("failed to recover KMS signer public key")?;
 
@@ -1953,15 +2028,28 @@ mod tests {
 
         let secret = StaticSecret::random_from_rng(rand::thread_rng());
         let mut encrypted = Vec::new();
-        crypto::dh_encrypt_stream(
-            PublicKey::from(&secret).to_bytes(),
+        crypto::encrypt_stream(
+            crypto::StreamRecipient::X25519(PublicKey::from(&secret).to_bytes()),
             b"stream plaintext".as_slice(),
             &mut encrypted,
             4,
         )
         .unwrap();
+        fn secrets(key: &[u8; 32]) -> crypto::StreamSecrets<'_> {
+            crypto::StreamSecrets {
+                env_crypt_key: key,
+                sealed_env_key: &[],
+                root_epoch: 0,
+                app_epoch: 0,
+            }
+        }
         let mut decrypted = Vec::new();
-        decrypt_auto(secret.to_bytes(), encrypted.as_slice(), &mut decrypted).unwrap();
+        decrypt_auto(
+            &secrets(&secret.to_bytes()),
+            encrypted.as_slice(),
+            &mut decrypted,
+        )
+        .unwrap();
         assert_eq!(decrypted, b"stream plaintext");
 
         let legacy_secret: [u8; 32] =
@@ -1972,7 +2060,7 @@ mod tests {
         let legacy_ciphertext = hex_decode("0bd18749612f4c8b9dd583c7d6a646b90abd34e3c731a7708d0caf9039095641e1f0948e775f0b7351788db7f246d51806954626dcccb6a60d64665ca3715c6bef75616cab476d27bba04080361200d6a58cec").unwrap();
         let mut legacy_plaintext = Vec::new();
         decrypt_auto(
-            legacy_secret,
+            &secrets(&legacy_secret),
             legacy_ciphertext.as_slice(),
             &mut legacy_plaintext,
         )
@@ -2021,5 +2109,48 @@ mod tests {
             300,
         )
         .is_err());
+    }
+
+    #[test]
+    fn xwing_public_key_requires_the_v2_signature() {
+        use k256::ecdsa::SigningKey as EcdsaSigningKey;
+        use sha3::{Digest, Keccak256};
+
+        let signer = EcdsaSigningKey::random(&mut rand::thread_rng());
+        let trusted = hex::encode(signer.verifying_key().to_sec1_bytes());
+        let app_id = [0x11; 20];
+        let mut response = dstack_kms_rpc::SealedEnvPubKeyResponse {
+            root_epoch: 3,
+            app_epoch: 1,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            xwing_public_key: vec![0x22; 1216],
+            ..Default::default()
+        };
+        let sign = |prefix: &[u8], response: &dstack_kms_rpc::SealedEnvPubKeyResponse| {
+            let digest = Keccak256::new_with_prefix(
+                [
+                    prefix,
+                    b":",
+                    &app_id,
+                    &response.root_epoch.to_be_bytes(),
+                    &response.app_epoch.to_be_bytes(),
+                    &response.xwing_public_key,
+                    &response.timestamp.to_be_bytes(),
+                ]
+                .concat(),
+            );
+            let (signature, recovery_id) = signer.sign_digest_recoverable(digest).unwrap();
+            [signature.to_vec(), vec![recovery_id.to_byte()]].concat()
+        };
+        response.xwing_signature = sign(b"dstack-sealed-env-pubkey-v2", &response);
+        verify_xwing_public_key(&response, &app_id, &trusted, 300).unwrap();
+        let mut historical = response.clone();
+        historical.xwing_signature = sign(b"dstack-sealed-env-pubkey-historical-v2", &response);
+        assert!(verify_xwing_public_key(&historical, &app_id, &trusted, 300).is_err());
+        response.app_epoch = 0;
+        assert!(verify_xwing_public_key(&response, &app_id, &trusted, 300).is_err());
     }
 }

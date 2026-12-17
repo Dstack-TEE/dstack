@@ -14,16 +14,175 @@ use x25519_dalek::{PublicKey, StaticSecret};
 pub const STREAM_MAGIC: &[u8; 8] = b"dstkscrt";
 pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
-const STREAM_VERSION: u8 = 0;
 const FINAL_CHUNK: u8 = 1;
+/// Exporter context of the per-stream AES-256-GCM key of stream version 1.
+const STREAM_KEY_EXPORT_CONTEXT: &[u8] = b"dstack-encrypted-stream-key";
+const XWING_ENC_LEN: usize = 1120;
+
+/// Key establishment of a stream, selected by the header's version byte.
+#[binrw]
+#[brw(little)]
+#[br(import(version: u8))]
+#[allow(clippy::large_enum_variant)] // one header per stream
+enum StreamKey {
+    /// Version 0: ephemeral X25519 against the legacy env key; the shared
+    /// secret is the AES-256-GCM key.
+    #[br(pre_assert(version == 0))]
+    X25519 { ephemeral_public_key: [u8; 32] },
+    /// Version 1: HPKE X-Wing to the SealedEnv receiver key of the given
+    /// epochs; the AES-256-GCM key is exported from the HPKE context.
+    #[br(pre_assert(version == 1))]
+    XWing {
+        root_epoch: u32,
+        app_epoch: u32,
+        enc: [u8; XWING_ENC_LEN],
+    },
+}
 
 #[binrw]
 #[brw(little)]
 struct StreamHeader {
+    #[br(temp)]
+    #[bw(calc = key.version())]
     version: u8,
-    ephemeral_public_key: [u8; 32],
+    #[br(args(version))]
+    key: StreamKey,
     nonce_prefix: [u8; 8],
     chunk_size: u32,
+}
+
+impl StreamKey {
+    fn version(&self) -> u8 {
+        match self {
+            Self::X25519 { .. } => 0,
+            Self::XWing { .. } => 1,
+        }
+    }
+}
+
+/// Public key a stream is encrypted to.
+pub enum StreamRecipient<'a> {
+    /// Stream version 0, readable by every image with chunked decryption.
+    X25519([u8; 32]),
+    /// Stream version 1.
+    XWing {
+        public_key: &'a [u8],
+        root_epoch: u32,
+        app_epoch: u32,
+    },
+}
+
+/// App keys a CVM holds to open a stream.
+pub struct StreamSecrets<'a> {
+    pub env_crypt_key: &'a [u8],
+    pub sealed_env_key: &'a [u8],
+    pub root_epoch: u32,
+    pub app_epoch: u32,
+}
+
+fn stream_info(root_epoch: u32, app_epoch: u32) -> Vec<u8> {
+    format!("dstack-encrypted-stream-v1:{root_epoch}:{app_epoch}").into_bytes()
+}
+
+fn x25519_stream_cipher(shared_secret: [u8; 32]) -> Result<Aes256Gcm> {
+    ensure!(
+        !shared_secret.iter().all(|byte| *byte == 0),
+        "invalid X25519 shared secret"
+    );
+    Aes256Gcm::new_from_slice(&shared_secret).map_err(|e| anyhow!("failed to create cipher: {e}"))
+}
+
+fn export_stream_cipher(
+    export: impl FnOnce(&mut [u8; 32]) -> Result<(), hpke::HpkeError>,
+) -> Result<Aes256Gcm> {
+    let mut key = [0u8; 32];
+    export(&mut key).map_err(|e| anyhow!("failed to export stream key: {e}"))?;
+    Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("failed to create cipher: {e}"))
+}
+
+fn stream_encryptor(recipient: StreamRecipient<'_>) -> Result<(StreamKey, Aes256Gcm)> {
+    use hpke::{aead::AesGcm256, kdf::HkdfSha256, kem::XWing, Deserializable, OpModeS};
+    match recipient {
+        StreamRecipient::X25519(remote_public_key) => {
+            let mut ephemeral_secret = [0u8; 32];
+            getrandom::fill(&mut ephemeral_secret)
+                .context("failed to generate ephemeral secret")?;
+            let ephemeral_secret = StaticSecret::from(ephemeral_secret);
+            let shared_secret = ephemeral_secret
+                .diffie_hellman(&PublicKey::from(remote_public_key))
+                .to_bytes();
+            Ok((
+                StreamKey::X25519 {
+                    ephemeral_public_key: PublicKey::from(&ephemeral_secret).to_bytes(),
+                },
+                x25519_stream_cipher(shared_secret)?,
+            ))
+        }
+        StreamRecipient::XWing {
+            public_key,
+            root_epoch,
+            app_epoch,
+        } => {
+            let public_key = <XWing as hpke::Kem>::PublicKey::from_bytes(public_key)
+                .map_err(|_| anyhow!("invalid X-Wing public key"))?;
+            let (enc, context) = hpke::setup_sender::<AesGcm256, HkdfSha256, XWing>(
+                &OpModeS::Base,
+                &public_key,
+                &stream_info(root_epoch, app_epoch),
+            )
+            .map_err(|e| anyhow!("failed to set up HPKE: {e}"))?;
+            let cipher =
+                export_stream_cipher(|key| context.export(STREAM_KEY_EXPORT_CONTEXT, key))?;
+            Ok((
+                StreamKey::XWing {
+                    root_epoch,
+                    app_epoch,
+                    enc: hpke::Serializable::to_bytes(&enc).into(),
+                },
+                cipher,
+            ))
+        }
+    }
+}
+
+fn stream_decryptor(key: &StreamKey, secrets: &StreamSecrets<'_>) -> Result<Aes256Gcm> {
+    use hpke::{aead::AesGcm256, kdf::HkdfSha256, kem::XWing, Deserializable, OpModeR};
+    match key {
+        StreamKey::X25519 {
+            ephemeral_public_key,
+        } => {
+            let secret: [u8; 32] = secrets
+                .env_crypt_key
+                .try_into()
+                .context("stream version 0 needs a 32-byte env crypt key")?;
+            x25519_stream_cipher(dh_agree(secret, *ephemeral_public_key))
+        }
+        StreamKey::XWing {
+            root_epoch,
+            app_epoch,
+            enc,
+        } => {
+            ensure!(
+                (*root_epoch, *app_epoch) == (secrets.root_epoch, secrets.app_epoch),
+                "stream was encrypted for root epoch {root_epoch}, app epoch {app_epoch}, \
+                 but the keys are of root epoch {}, app epoch {}",
+                secrets.root_epoch,
+                secrets.app_epoch
+            );
+            let secret = <XWing as hpke::Kem>::PrivateKey::from_bytes(secrets.sealed_env_key)
+                .map_err(|_| anyhow!("stream version 1 needs a 32-byte sealed env key"))?;
+            let enc = <XWing as hpke::Kem>::EncappedKey::from_bytes(enc)
+                .map_err(|_| anyhow!("invalid stream encapsulated key"))?;
+            let context = hpke::setup_receiver::<AesGcm256, HkdfSha256, XWing>(
+                &OpModeR::Base,
+                &secret,
+                &enc,
+                &stream_info(*root_epoch, *app_epoch),
+            )
+            .map_err(|e| anyhow!("failed to set up HPKE: {e}"))?;
+            export_stream_cipher(|key| context.export(STREAM_KEY_EXPORT_CONTEXT, key))
+        }
+    }
 }
 
 #[binrw]
@@ -121,8 +280,8 @@ fn stream_aad(header: &StreamHeader, index: u32, frame_header: &FrameHeader) -> 
 }
 
 /// Encrypts a reader as independently authenticated chunks.
-pub fn dh_encrypt_stream(
-    remote_public_key: [u8; 32],
+pub fn encrypt_stream(
+    recipient: StreamRecipient<'_>,
     mut input: impl Read,
     mut output: impl Write,
     chunk_size: usize,
@@ -132,26 +291,11 @@ pub fn dh_encrypt_stream(
         "chunk size must be between 1 and {MAX_CHUNK_SIZE} bytes"
     );
 
-    let mut ephemeral_secret = [0u8; 32];
-    getrandom::fill(&mut ephemeral_secret).context("failed to generate ephemeral secret")?;
-    let ephemeral_secret = StaticSecret::from(ephemeral_secret);
-    let ephemeral_public_key = PublicKey::from(&ephemeral_secret).to_bytes();
-    let remote_public_key = PublicKey::from(remote_public_key);
-    let shared_secret = ephemeral_secret
-        .diffie_hellman(&remote_public_key)
-        .to_bytes();
-    ensure!(
-        !shared_secret.iter().all(|byte| *byte == 0),
-        "invalid X25519 shared secret"
-    );
-    let cipher = Aes256Gcm::new_from_slice(&shared_secret)
-        .map_err(|e| anyhow!("failed to create cipher: {e}"))?;
-
+    let (key, cipher) = stream_encryptor(recipient)?;
     let mut nonce_prefix = [0u8; 8];
     getrandom::fill(&mut nonce_prefix).context("failed to generate nonce prefix")?;
     let header = StreamHeader {
-        version: STREAM_VERSION,
-        ephemeral_public_key,
+        key,
         nonce_prefix,
         chunk_size: chunk_size as u32,
     };
@@ -217,31 +361,20 @@ fn read_chunk(input: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
 }
 
 /// Decrypts a chunked stream after the caller has consumed [`STREAM_MAGIC`].
-pub fn dh_decrypt_stream(
-    secret: [u8; 32],
+pub fn decrypt_stream(
+    secrets: &StreamSecrets<'_>,
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<()> {
-    let header =
-        StreamHeader::read(&mut NoSeek::new(&mut input)).context("invalid stream header")?;
-    ensure!(
-        header.version == STREAM_VERSION,
-        "unsupported stream version: {}",
-        header.version
-    );
+    let header = StreamHeader::read(&mut NoSeek::new(&mut input))
+        .context("invalid or unsupported stream header")?;
     let chunk_size = header.chunk_size as usize;
     ensure!(
         (1..=MAX_CHUNK_SIZE).contains(&chunk_size),
         "invalid chunk size: {chunk_size}"
     );
 
-    let shared_secret = dh_agree(secret, header.ephemeral_public_key);
-    ensure!(
-        !shared_secret.iter().all(|byte| *byte == 0),
-        "invalid X25519 shared secret"
-    );
-    let cipher = Aes256Gcm::new_from_slice(&shared_secret)
-        .map_err(|e| anyhow!("failed to create cipher: {e}"))?;
+    let cipher = stream_decryptor(&header.key, secrets)?;
 
     let mut index = 0u32;
     loop {
@@ -346,101 +479,191 @@ mod tests {
         assert_eq!(decrypted_str, "[{\"key\":\"\",\"value\":\"\"}]");
     }
 
+    fn secrets(secret: &[u8; 32], root_epoch: u32, app_epoch: u32) -> StreamSecrets<'_> {
+        StreamSecrets {
+            env_crypt_key: secret,
+            sealed_env_key: secret,
+            root_epoch,
+            app_epoch,
+        }
+    }
+
+    fn encrypt(recipient: StreamRecipient<'_>, plaintext: &[u8], chunk_size: usize) -> Vec<u8> {
+        let mut encrypted = Vec::new();
+        encrypt_stream(recipient, plaintext, &mut encrypted, chunk_size).unwrap();
+        assert_eq!(&encrypted[..STREAM_MAGIC.len()], STREAM_MAGIC);
+        encrypted.drain(..STREAM_MAGIC.len());
+        encrypted
+    }
+
+    fn decrypt(secrets: &StreamSecrets<'_>, encrypted: &[u8]) -> Result<Vec<u8>> {
+        let mut decrypted = Vec::new();
+        decrypt_stream(secrets, encrypted, &mut decrypted)?;
+        Ok(decrypted)
+    }
+
     #[test]
     fn test_stream_roundtrip() {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
-        let public_key = PublicKey::from(&secret).to_bytes();
+        let secret = [7u8; 32];
+        let x25519 = PublicKey::from(&StaticSecret::from(secret)).to_bytes();
+        let xwing = sealed_env_public_key(2, &secret).unwrap();
         let plaintext = vec![0x5a; 2500];
-        let mut encrypted = Vec::new();
-        dh_encrypt_stream(public_key, plaintext.as_slice(), &mut encrypted, 1024).unwrap();
-        assert_eq!(&encrypted[..STREAM_MAGIC.len()], STREAM_MAGIC);
-
-        let mut decrypted = Vec::new();
-        dh_decrypt_stream(
-            secret.to_bytes(),
-            &encrypted[STREAM_MAGIC.len()..],
-            &mut decrypted,
-        )
-        .unwrap();
-        assert_eq!(decrypted, plaintext);
+        for (recipient, version) in [
+            (StreamRecipient::X25519(x25519), 0),
+            (
+                StreamRecipient::XWing {
+                    public_key: &xwing,
+                    root_epoch: 3,
+                    app_epoch: 1,
+                },
+                1,
+            ),
+        ] {
+            let encrypted = encrypt(recipient, &plaintext, 1024);
+            assert_eq!(encrypted[0], version);
+            assert_eq!(
+                decrypt(&secrets(&secret, 3, 1), &encrypted).unwrap(),
+                plaintext
+            );
+        }
     }
 
     #[test]
     fn test_stream_rejects_tampering_and_truncation() {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
-        let public_key = PublicKey::from(&secret).to_bytes();
-        let mut encrypted = Vec::new();
-        dh_encrypt_stream(public_key, b"hello".as_slice(), &mut encrypted, 4).unwrap();
+        let secret = [7u8; 32];
+        let x25519 = PublicKey::from(&StaticSecret::from(secret)).to_bytes();
+        let xwing = sealed_env_public_key(2, &secret).unwrap();
+        let current = secrets(&secret, 3, 1);
+        for recipient in [
+            StreamRecipient::X25519(x25519),
+            StreamRecipient::XWing {
+                public_key: &xwing,
+                root_epoch: 3,
+                app_epoch: 1,
+            },
+        ] {
+            let encrypted = encrypt(recipient, b"hello", 4);
 
-        let mut unknown_version = encrypted.clone();
-        unknown_version[STREAM_MAGIC.len()] = STREAM_VERSION + 1;
-        assert!(dh_decrypt_stream(
-            secret.to_bytes(),
-            &unknown_version[STREAM_MAGIC.len()..],
-            Vec::new(),
-        )
-        .is_err());
+            let mut unknown_version = encrypted.clone();
+            unknown_version[0] = 2;
+            assert!(decrypt(&current, &unknown_version).is_err());
 
-        let mut tampered = encrypted.clone();
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(dh_decrypt_stream(
-            secret.to_bytes(),
-            &tampered[STREAM_MAGIC.len()..],
-            Vec::new(),
-        )
-        .is_err());
+            let mut tampered = encrypted.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(decrypt(&current, &tampered).is_err());
 
-        encrypted.truncate(encrypted.len() - 1);
-        assert!(dh_decrypt_stream(
-            secret.to_bytes(),
-            &encrypted[STREAM_MAGIC.len()..],
-            Vec::new(),
-        )
-        .is_err());
+            assert!(decrypt(&current, &encrypted[..encrypted.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn xwing_stream_binds_its_epochs() {
+        let secret = [7u8; 32];
+        let xwing = sealed_env_public_key(2, &secret).unwrap();
+        let encrypted = encrypt(
+            StreamRecipient::XWing {
+                public_key: &xwing,
+                root_epoch: 3,
+                app_epoch: 1,
+            },
+            b"hello",
+            4,
+        );
+        let err = decrypt(&secrets(&secret, 3, 2), &encrypted).unwrap_err();
+        assert!(
+            err.to_string().contains("root epoch 3, app epoch 1"),
+            "{err}"
+        );
+        assert!(decrypt(&secrets(&[8; 32], 3, 1), &encrypted).is_err());
+        // Rewriting the header epochs to match other keys breaks the HPKE info.
+        let mut relabeled = encrypted;
+        relabeled[5..9].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decrypt(&secrets(&secret, 3, 2), &relabeled).is_err());
     }
 }
 
-/// Encrypt a sealed environment with HPKE DHKEM(X25519, HKDF-SHA256) and AES-256-GCM.
-pub fn sealed_env_encrypt(public_key: &[u8], info: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    use hpke::{
-        aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, OpModeS,
-        Serializable,
+/// Run `$body` with `$kem` bound to the HPKE KEM of SealedEnv `$version`.
+macro_rules! with_sealed_env_kem {
+    ($version:expr, $kem:ident => $body:expr) => {
+        match $version {
+            1 => {
+                type $kem = hpke::kem::X25519HkdfSha256;
+                $body
+            }
+            2 => {
+                type $kem = hpke::kem::XWing;
+                $body
+            }
+            version => anyhow::bail!("unsupported sealed env version: {version}"),
+        }
     };
-    let public_key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(public_key)
-        .map_err(|_| anyhow!("invalid sealed env public key"))?;
-    let (enc, ciphertext) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
-        &OpModeS::Base,
-        &public_key,
-        info,
-        plaintext,
-        &[],
-    )
-    .map_err(|e| anyhow!("sealed env encryption failed: {e}"))?;
-    Ok([enc.to_bytes().as_ref(), ciphertext.as_slice()].concat())
 }
 
-/// Decrypt a sealed environment HPKE payload.
-pub fn sealed_env_decrypt(secret: &[u8], info: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
-    use hpke::{aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, OpModeR};
-    let enc = payload
-        .get(..32)
-        .ok_or_else(|| anyhow!("sealed env payload is missing encapsulated key"))?;
-    let ciphertext = payload
-        .get(32..)
-        .ok_or_else(|| anyhow!("sealed env payload is missing ciphertext"))?;
-    let secret = <X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(secret)
-        .map_err(|_| anyhow!("invalid sealed env private key"))?;
-    let enc = <X25519HkdfSha256 as hpke::Kem>::EncappedKey::from_bytes(enc)
-        .map_err(|_| anyhow!("invalid sealed env encapsulated key"))?;
-    hpke::single_shot_open::<AesGcm256, HkdfSha256, X25519HkdfSha256>(
-        &OpModeR::Base,
-        &secret,
-        &enc,
-        info,
-        ciphertext,
-        &[],
-    )
-    .map_err(|e| anyhow!("sealed env decryption failed: {e}"))
+/// Derive the SealedEnv receiver public key of `version` from its 32-byte private key.
+pub fn sealed_env_public_key(version: u32, secret: &[u8]) -> Result<Vec<u8>> {
+    use hpke::{Deserializable, Kem as _, Serializable};
+    with_sealed_env_kem!(version, K => {
+        let secret = <K as hpke::Kem>::PrivateKey::from_bytes(secret)
+            .map_err(|_| anyhow!("invalid sealed env private key"))?;
+        Ok(K::sk_to_pk(&secret).to_bytes().to_vec())
+    })
+}
+
+/// Encrypt a sealed environment with the HPKE suite of `version`, returning `(enc, ciphertext)`.
+///
+/// Version 1 uses DHKEM(X25519, HKDF-SHA256) and version 2 uses X-Wing, both with
+/// HKDF-SHA256 and AES-256-GCM.
+pub fn sealed_env_encrypt(
+    version: u32,
+    public_key: &[u8],
+    info: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    use hpke::{aead::AesGcm256, kdf::HkdfSha256, Deserializable, OpModeS, Serializable};
+    with_sealed_env_kem!(version, K => {
+        let public_key = <K as hpke::Kem>::PublicKey::from_bytes(public_key)
+            .map_err(|_| anyhow!("invalid sealed env public key"))?;
+        let (enc, ciphertext) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, K>(
+            &OpModeS::Base,
+            &public_key,
+            info,
+            plaintext,
+            &[],
+        )
+        .map_err(|e| anyhow!("sealed env encryption failed: {e}"))?;
+        Ok((enc.to_bytes().to_vec(), ciphertext))
+    })
+}
+
+/// Decrypt a sealed environment encrypted with the HPKE suite of `version`.
+pub fn sealed_env_decrypt(
+    version: u32,
+    secret: &[u8],
+    info: &[u8],
+    enc: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    use hpke::{aead::AesGcm256, kdf::HkdfSha256, Deserializable, OpModeR, Serializable};
+    with_sealed_env_kem!(version, K => {
+        let enc_len = <<K as hpke::Kem>::EncappedKey as Serializable>::size();
+        ensure!(
+            enc.len() == enc_len,
+            "sealed env encapsulated key must be {enc_len} bytes"
+        );
+        let secret = <K as hpke::Kem>::PrivateKey::from_bytes(secret)
+            .map_err(|_| anyhow!("invalid sealed env private key"))?;
+        let enc = <K as hpke::Kem>::EncappedKey::from_bytes(enc)
+            .map_err(|_| anyhow!("invalid sealed env encapsulated key"))?;
+        hpke::single_shot_open::<AesGcm256, HkdfSha256, K>(
+            &OpModeR::Base,
+            &secret,
+            &enc,
+            info,
+            ciphertext,
+            &[],
+        )
+        .map_err(|e| anyhow!("sealed env decryption failed: {e}"))
+    })
 }
 
 #[cfg(test)]
@@ -461,11 +684,12 @@ mod sealed_env_tests {
                     .decode(envelope[name].as_str().unwrap())
                     .unwrap()
             };
-            let payload = [decode("enc"), decode("ciphertext")].concat();
             let plaintext = sealed_env_decrypt(
+                1,
                 &hex::decode(fixture["private_key"].as_str().unwrap()).unwrap(),
                 b"dstack-sealed-env-v1:3:0",
-                &payload,
+                &decode("enc"),
+                &decode("ciphertext"),
             )
             .unwrap();
             let decoded: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
@@ -475,19 +699,29 @@ mod sealed_env_tests {
 
     #[test]
     fn sealed_env_round_trips_and_binds_info() {
-        let secret = StaticSecret::random_from_rng(rand::thread_rng());
-        let public = PublicKey::from(&secret).to_bytes();
-        let info = b"dstack-sealed-env-v1:3:0";
-        let payload = sealed_env_encrypt(&public, info, b"secret env").unwrap();
-        assert_eq!(
-            sealed_env_decrypt(&secret.to_bytes(), info, &payload).unwrap(),
-            b"secret env"
-        );
-        assert!(
-            sealed_env_decrypt(&secret.to_bytes(), b"dstack-sealed-env-v1:4:0", &payload).is_err()
-        );
-        let mut tampered = payload;
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(sealed_env_decrypt(&secret.to_bytes(), info, &tampered).is_err());
+        let secret = [7; 32];
+        for (version, enc_len) in [(1, 32), (2, 1120)] {
+            let public = sealed_env_public_key(version, &secret).unwrap();
+            let info = format!("dstack-sealed-env-v{version}:3:0");
+            let (enc, ciphertext) =
+                sealed_env_encrypt(version, &public, info.as_bytes(), b"secret env").unwrap();
+            assert_eq!(enc.len(), enc_len);
+            let open = |version, info: &[u8], ciphertext: &[u8]| {
+                sealed_env_decrypt(version, &secret, info, &enc, ciphertext)
+            };
+            assert_eq!(
+                open(version, info.as_bytes(), &ciphertext).unwrap(),
+                b"secret env"
+            );
+            let wrong_info = format!("dstack-sealed-env-v{version}:4:0");
+            assert!(open(version, wrong_info.as_bytes(), &ciphertext).is_err());
+            let other_version = 3 - version;
+            assert!(open(other_version, info.as_bytes(), &ciphertext).is_err());
+            let mut tampered = ciphertext;
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(open(version, info.as_bytes(), &tampered).is_err());
+        }
+        assert_eq!(sealed_env_public_key(2, &secret).unwrap().len(), 1216);
+        assert!(sealed_env_public_key(3, &secret).is_err());
     }
 }
