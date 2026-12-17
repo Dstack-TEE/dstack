@@ -31,7 +31,7 @@ use luks::{
     load_luks_header, sync_luks_epochs, write_luks_epochs, LUKS_INITIALIZING_LABEL, PAYLOAD_OFFSET,
 };
 use ra_rpc::{
-    client::{CertInfo, RaClient, RaClientConfig},
+    client::{RaClient, RaClientConfig},
     Attestation,
 };
 use ra_tls::{
@@ -660,19 +660,19 @@ impl<'a> GatewayContext<'a> {
         gateway_app_id: &str,
     ) -> Result<GatewayClient<RaClient>> {
         let url = gateway_rpc_url(gateway_url);
-        let ca_cert = self.keys.ca_cert.clone();
-        let cert_validator = AppIdValidator {
-            allowed_app_id: gateway_app_id.to_string(),
-        };
+        let any = gateway_app_id == "any";
+        // The KMS root also anchors every other app's CA, so the chain alone
+        // admits any app; the app id is checked at the handshake so the agent
+        // token is never sent to one.
         let client = RaClientConfig::builder()
             .remote_uri(url)
             .tls_client_cert(client_cert.to_string())
             .tls_client_key(client_key.to_string())
-            .tls_ca_cert(ca_cert)
+            .tls_ca_cert(self.keys.ca_cert.clone())
             .tls_built_in_root_certs(false)
-            .tls_skip_ca_verification(gateway_app_id == "any")
+            .tls_skip_ca_verification(any)
+            .maybe_tls_server_app_ids((!any).then(|| gateway_app_ids(gateway_app_id)))
             .verify_server_attestation(false)
-            .cert_validator(Box::new(move |cert| cert_validator.validate(cert)))
             .build()
             .into_client()
             .context("Failed to create RA client")?;
@@ -2426,36 +2426,13 @@ pub async fn cmd_gateway_refresh(args: GatewayRefreshArgs) -> Result<()> {
         .await
 }
 
-struct AppIdValidator {
-    allowed_app_id: String,
-}
-
-impl AppIdValidator {
-    /// `allowed_app_id` may list several gateway app ids (e.g.
-    /// `"<id1>,<id2>"`), so the peer is accepted if its hex app id appears
-    /// anywhere in it. This relies on the KMS only issuing certificates with
-    /// 20-byte app ids (`ensure_app_id_len`), so a shorter id cannot match a
-    /// fragment.
-    fn validate(&self, cert: Option<CertInfo>) -> Result<()> {
-        if self.allowed_app_id == "any" {
-            return Ok(());
-        }
-        let Some(cert) = cert else {
-            bail!("Missing TLS certificate info");
-        };
-        let Some(app_id) = cert.app_id else {
-            bail!("Missing app id");
-        };
-        let app_id = hex::encode(app_id);
-        if !self
-            .allowed_app_id
-            .to_lowercase()
-            .contains(&app_id.to_lowercase())
-        {
-            bail!("Invalid dstack-gateway app id: {app_id}");
-        }
-        Ok(())
-    }
+/// `allowed` may list several gateway app ids (e.g. `"<id1>,<id2>"`).
+fn gateway_app_ids(allowed: &str) -> Vec<Vec<u8>> {
+    allowed
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|id| !id.is_empty())
+        .filter_map(|id| hex::decode(id).ok())
+        .collect()
 }
 
 struct AppInfo {
@@ -4169,9 +4146,9 @@ mod wg_key_proof_tests {
 #[cfg(test)]
 mod gateway_registration_refresh_tests {
     use super::{
-        carry_cluster_preference, gateway_rpc_url, order_by_stickiness, parse_wg_ip,
-        parse_wg_public_key, record_accepting_url, validate_wg_endpoint, wireguard_endpoint_hosts,
-        GatewayKeyStore, IssuedClientCerts,
+        carry_cluster_preference, gateway_app_ids, gateway_rpc_url, order_by_stickiness,
+        parse_wg_ip, parse_wg_public_key, record_accepting_url, validate_wg_endpoint,
+        wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts,
     };
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -4472,6 +4449,15 @@ mod gateway_registration_refresh_tests {
         assert_eq!(
             gateway_rpc_url("https://gateway.test/prpc/"),
             "https://gateway.test/prpc"
+        );
+    }
+
+    #[test]
+    fn gateway_app_ids_accept_a_list() {
+        let (a, b) = ("aa".repeat(20), "BB".repeat(20));
+        assert_eq!(
+            gateway_app_ids(&format!("0x{a}, {b}")),
+            [vec![0xaa; 20], vec![0xbb; 20]]
         );
     }
 
