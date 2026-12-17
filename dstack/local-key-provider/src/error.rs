@@ -32,6 +32,12 @@ pub enum ProviderError {
     #[error("invalid public key in TDX report data")]
     InvalidPublicKey,
 
+    #[error("X-Wing public key does not match the TDX report data")]
+    XWingKeyMismatch,
+
+    #[error("TDX report data binds an X-Wing public key, but the request carries none")]
+    XWingKeyMissing,
+
     #[error("cryptographic operation failed: {0}")]
     Crypto(String),
 

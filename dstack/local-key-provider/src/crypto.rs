@@ -6,6 +6,7 @@ use blake2::{
     digest::{Update, VariableOutput},
     Blake2bVar,
 };
+use key_provider_client::sealing::{self, public_key_binding, response_binding, KEM_XWING};
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -28,6 +29,60 @@ pub fn public_key(report_data: &[u8]) -> Result<PublicKey, ProviderError> {
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(ProviderError::InvalidPublicKey)?;
     Ok(PublicKey::from(bytes))
+}
+
+/// The derived key sealed for a guest, and the SGX report data committing to
+/// it.
+pub struct SealedKey {
+    pub encrypted_key: Vec<u8>,
+    pub kem: String,
+    pub enc: Vec<u8>,
+    pub report_data: [u8; 64],
+}
+
+/// Seal `key` for the TD whose quote carries `td_report_data`.
+///
+/// A legacy guest puts only its X25519 public key in `report_data[..32]` and
+/// gets a libsodium sealed box. A guest that supports X-Wing also binds its
+/// X-Wing public key in `report_data[32..64]` and sends the key with the quote;
+/// it gets HPKE X-Wing, and the SGX report data commits to that format.
+///
+/// When the binding is present but the key is not, the host dropped it on the
+/// way. Answering with the legacy box would give the host a ciphertext that a
+/// future quantum adversary can open, so this refuses instead.
+pub fn seal_key(
+    key: &[u8],
+    td_report_data: &[u8; 64],
+    xwing_public_key: Option<&[u8]>,
+) -> Result<SealedKey, ProviderError> {
+    let xwing_binding = &td_report_data[32..];
+    let mut report_data = [0_u8; 64];
+    let Some(xwing_public_key) = xwing_public_key else {
+        if xwing_binding != [0_u8; 32] {
+            return Err(ProviderError::XWingKeyMissing);
+        }
+        let encrypted_key = seal(key, &public_key(td_report_data)?)?;
+        report_data[..32].copy_from_slice(&Sha256::digest(&encrypted_key));
+        return Ok(SealedKey {
+            encrypted_key,
+            kem: String::new(),
+            enc: Vec::new(),
+            report_data,
+        });
+    };
+    if public_key_binding(xwing_public_key) != xwing_binding {
+        return Err(ProviderError::XWingKeyMismatch);
+    }
+    let (enc, encrypted_key) = sealing::seal(xwing_public_key, key)
+        .map_err(|err| ProviderError::Crypto(format!("HPKE X-Wing seal failed: {err}")))?;
+    report_data[..32].copy_from_slice(&Sha256::digest(&encrypted_key));
+    report_data[32..].copy_from_slice(&response_binding(&enc));
+    Ok(SealedKey {
+        encrypted_key,
+        kem: KEM_XWING.into(),
+        enc,
+        report_data,
+    })
 }
 
 /// Encrypt using the libsodium sealed-box wire format so existing dstack
@@ -110,6 +165,78 @@ mod tests {
 
         assert_eq!(plaintext, message);
         assert_eq!(sealed.len(), PUBLIC_KEY_SIZE + message.len() + 16);
+    }
+
+    fn legacy_report_data() -> (StaticSecret, [u8; 64]) {
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let mut report_data = [0_u8; 64];
+        report_data[..32].copy_from_slice(PublicKey::from(&secret).as_bytes());
+        (secret, report_data)
+    }
+
+    #[test]
+    fn seals_with_xwing_when_the_quote_binds_the_key() {
+        let (_, mut report_data) = legacy_report_data();
+        let keys = sealing::XWingKeyPair::generate();
+        report_data[32..].copy_from_slice(&public_key_binding(keys.public_key()));
+
+        let sealed = seal_key(b"derived key", &report_data, Some(keys.public_key())).unwrap();
+        assert_eq!(sealed.kem, KEM_XWING);
+        assert_eq!(
+            sealed.report_data[..32],
+            Sha256::digest(&sealed.encrypted_key)[..]
+        );
+        assert_eq!(sealed.report_data[32..], response_binding(&sealed.enc));
+        assert_eq!(
+            keys.open(&sealed.enc, &sealed.encrypted_key).unwrap(),
+            b"derived key"
+        );
+    }
+
+    #[test]
+    fn seals_a_legacy_box_for_legacy_guests() {
+        let (secret, report_data) = legacy_report_data();
+        let sealed = seal_key(b"derived key", &report_data, None).unwrap();
+        assert!(sealed.kem.is_empty() && sealed.enc.is_empty());
+        assert_eq!(sealed.report_data[32..], [0_u8; 32]);
+
+        let ephemeral = <[u8; PUBLIC_KEY_SIZE]>::try_from(&sealed.encrypted_key[..32]).unwrap();
+        let ephemeral = PublicKey::from(ephemeral);
+        let key = salsa20::hsalsa::<U10>(
+            secret.diffie_hellman(&ephemeral).as_bytes().into(),
+            &[0_u8; 16].into(),
+        );
+        let nonce = nonce(ephemeral.as_bytes(), &report_data[..32].try_into().unwrap()).unwrap();
+        let plaintext = XSalsa20Poly1305::new_from_slice(&key)
+            .unwrap()
+            .decrypt(&nonce, &sealed.encrypted_key[32..])
+            .unwrap();
+        assert_eq!(plaintext, b"derived key");
+    }
+
+    #[test]
+    fn refuses_an_xwing_key_the_quote_does_not_bind() {
+        let (_, mut report_data) = legacy_report_data();
+        let bound = sealing::XWingKeyPair::generate();
+        report_data[32..].copy_from_slice(&public_key_binding(bound.public_key()));
+        let substituted = sealing::XWingKeyPair::generate();
+
+        assert!(matches!(
+            seal_key(b"derived key", &report_data, Some(substituted.public_key())),
+            Err(ProviderError::XWingKeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn refuses_a_legacy_box_when_the_quote_binds_an_xwing_key() {
+        let (_, mut report_data) = legacy_report_data();
+        let keys = sealing::XWingKeyPair::generate();
+        report_data[32..].copy_from_slice(&public_key_binding(keys.public_key()));
+
+        assert!(matches!(
+            seal_key(b"derived key", &report_data, None),
+            Err(ProviderError::XWingKeyMissing)
+        ));
     }
 
     #[test]
