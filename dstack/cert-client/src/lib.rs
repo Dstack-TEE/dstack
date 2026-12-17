@@ -36,9 +36,9 @@ fn local_ca_app_info(attestation: &VersionedAttestation) -> Option<AppInfo> {
 const KMS_RPC_CERT_USAGE: &str = "kms:rpc";
 
 const DETERMINISTIC_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
-const QUOTE_BACKOFF_CAP: Duration = Duration::from_secs(60 * 60);
+pub const QUOTE_BACKOFF_CAP: Duration = Duration::from_secs(60 * 60);
 /// Short enough that a later policy allow is not hidden for an hour.
-const DENIAL_BACKOFF_CAP: Duration = Duration::from_secs(3 * 60);
+pub const DENIAL_BACKOFF_CAP: Duration = Duration::from_secs(3 * 60);
 
 /// A KMS failure that will not succeed without a guest or policy change.
 ///
@@ -51,46 +51,67 @@ pub enum KmsFailureKind {
 }
 
 impl KmsFailureKind {
-    fn cap(self) -> Duration {
+    pub const fn cap(self) -> Duration {
         match self {
             Self::Denied => DENIAL_BACKOFF_CAP,
             Self::InvalidQuote => QUOTE_BACKOFF_CAP,
         }
     }
+}
 
-    /// Retry cap in seconds for the gateway checker, which works in wall-clock seconds.
-    pub fn retry_cap_secs(self) -> i64 {
-        self.cap().as_secs() as i64
+#[derive(Debug)]
+struct KmsSignCertError {
+    kind: KmsFailureKind,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for KmsSignCertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
     }
 }
 
-/// Classify a KMS RPC error from its status code. Unknown statuses, including
-/// transport failures with no status, are retryable.
-pub fn kms_failure_kind(err: &anyhow::Error) -> Option<KmsFailureKind> {
-    let status = err.chain().find_map(|cause| {
+impl std::error::Error for KmsSignCertError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+/// Tag an error returned by the KMS `SignCert` RPC with [`KmsFailureKind`]
+/// when its HTTP status is deterministic.
+pub fn tag_kms_sign_cert_error(err: anyhow::Error) -> anyhow::Error {
+    let Some(status) = err.chain().find_map(|cause| {
         cause
             .downcast_ref::<ra_rpc::RpcStatusError>()
             .map(|e| e.status)
-    })?;
-    match status {
-        ra_rpc::CODE_FORBIDDEN => Some(KmsFailureKind::Denied),
-        ra_rpc::CODE_UNPROCESSABLE => Some(KmsFailureKind::InvalidQuote),
-        _ => None,
-    }
+    }) else {
+        return err;
+    };
+    let kind = match status {
+        ra_rpc::CODE_FORBIDDEN => KmsFailureKind::Denied,
+        ra_rpc::CODE_UNPROCESSABLE => KmsFailureKind::InvalidQuote,
+        _ => return err,
+    };
+    anyhow::Error::new(KmsSignCertError { kind, source: err })
 }
 
-/// Exponential backoff for repeating deterministic KMS failures.
-/// Network errors leave the delay unchanged so the caller keeps its current cadence.
+/// Classify a KMS SignCert error from its tagged RPC status. Non-SignCert RPC
+/// errors (such as gateway `Info` / `RegisterCvm`) and transport failures are
+/// left untagged and treated as retryable.
+pub fn kms_failure_kind(err: &anyhow::Error) -> Option<KmsFailureKind> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<KmsSignCertError>().map(|e| e.kind))
+}
+
 #[derive(Debug, Default)]
-pub struct ErrorBackoff {
+struct BackoffSlot {
     next_attempt: Option<Instant>,
     delay: Duration,
     last_error: Option<String>,
 }
 
-impl ErrorBackoff {
-    /// Fail immediately while a deterministic error is still cooling down.
-    pub fn check(&self) -> Result<()> {
+impl BackoffSlot {
+    fn check(&self) -> Result<()> {
         if let Some(until) = self.next_attempt {
             let now = Instant::now();
             if now < until {
@@ -108,15 +129,7 @@ impl ErrorBackoff {
         Ok(())
     }
 
-    pub fn record_success(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn record_failure(&mut self, err: &anyhow::Error) {
-        let Some(kind) = kms_failure_kind(err) else {
-            return;
-        };
-        let cap = kind.cap();
+    fn record(&mut self, err: &anyhow::Error, cap: Duration) {
         let now = Instant::now();
         self.last_error = Some(truncate_error(err));
         if self.next_attempt.is_some_and(|until| now < until) {
@@ -130,10 +143,37 @@ impl ErrorBackoff {
         self.next_attempt = Some(now + delay);
         self.delay = delay.saturating_mul(2).min(cap);
     }
+}
 
-    #[cfg(test)]
-    fn next_step(&self) -> Duration {
-        self.delay
+/// Exponential backoff for repeating deterministic KMS failures.
+/// Quote verdicts (422) and policy denials (403) keep separate slots so
+/// one kind cannot collide with or dodge the other's throttle. Network
+/// errors leave both slots unchanged.
+#[derive(Debug, Default)]
+pub struct ErrorBackoff {
+    quote: BackoffSlot,
+    deny: BackoffSlot,
+}
+
+impl ErrorBackoff {
+    /// Fail immediately while a deterministic error is still cooling down.
+    pub fn check(&self) -> Result<()> {
+        self.quote.check()?;
+        self.deny.check()
+    }
+
+    pub fn record_success(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn record_failure(&mut self, err: &anyhow::Error) {
+        let Some(kind) = kms_failure_kind(err) else {
+            return;
+        };
+        match kind {
+            KmsFailureKind::InvalidQuote => self.quote.record(err, kind.cap()),
+            KmsFailureKind::Denied => self.deny.record(err, kind.cap()),
+        }
     }
 }
 
@@ -306,7 +346,8 @@ impl CertRequestClient {
                         vm_config: vm_config.clone(),
                         launch_ticket: launch_ticket.clone(),
                     })
-                    .await?;
+                    .await
+                    .map_err(tag_kms_sign_cert_error)?;
                 Ok(response.certificate_chain)
             }
         }
@@ -1058,21 +1099,29 @@ mod tests {
         assert_eq!(ca_cert, "served ca cert");
     }
 
-    fn status_err(status: u16) -> anyhow::Error {
-        anyhow::Error::new(ra_rpc::RpcStatusError { status }).context("Request failed with status")
+    fn sign_cert_status_err(status: u16) -> anyhow::Error {
+        let raw = anyhow::Error::new(ra_rpc::RpcStatusError { status })
+            .context("Request failed with status");
+        tag_kms_sign_cert_error(raw)
     }
 
     #[test]
-    fn deterministic_kms_failures_match_status_codes_not_text() {
+    fn deterministic_kms_failures_match_tagged_sign_cert_status_only() {
         assert_eq!(
-            kms_failure_kind(&status_err(ra_rpc::CODE_UNPROCESSABLE)),
+            kms_failure_kind(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE)),
             Some(KmsFailureKind::InvalidQuote)
         );
         assert_eq!(
-            kms_failure_kind(&status_err(ra_rpc::CODE_FORBIDDEN)),
+            kms_failure_kind(&sign_cert_status_err(ra_rpc::CODE_FORBIDDEN)),
             Some(KmsFailureKind::Denied)
         );
-        assert!(kms_failure_kind(&status_err(ra_rpc::CODE_UNAVAILABLE)).is_none());
+        assert!(kms_failure_kind(&sign_cert_status_err(ra_rpc::CODE_UNAVAILABLE)).is_none());
+        // A bare RpcStatusError from a non-SignCert RPC (e.g. gateway Info/RegisterCvm)
+        // must not be treated as a KMS verdict.
+        let gateway_err = anyhow::Error::new(ra_rpc::RpcStatusError {
+            status: ra_rpc::CODE_FORBIDDEN,
+        });
+        assert!(kms_failure_kind(&gateway_err).is_none());
         assert!(kms_failure_kind(&anyhow::anyhow!(
             "invalid quote: V1 runtime event name \"tee-proxy:heads\" must not contain ':'"
         ))
@@ -1089,11 +1138,15 @@ mod tests {
         backoff.check().unwrap();
         backoff.record_failure(&anyhow::anyhow!("connection refused"));
         backoff.check().unwrap();
-        backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
+        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
+        backoff.quote.check().unwrap_err();
+        backoff.deny.check().unwrap();
         let err = backoff.check().unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("cached cooldown"), "{msg}");
         assert!(msg.contains("remaining"), "{msg}");
+        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_FORBIDDEN));
+        backoff.deny.check().unwrap_err();
         backoff.record_success();
         backoff.check().unwrap();
     }
@@ -1101,17 +1154,19 @@ mod tests {
     #[test]
     fn concurrent_failures_in_one_window_do_not_escalate() {
         let mut backoff = ErrorBackoff::default();
-        backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
-        let step = backoff.next_step();
+        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
         for _ in 0..8 {
-            backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
+            backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
         }
-        assert_eq!(backoff.next_step(), step);
-    }
-
-    #[test]
-    fn retry_cap_secs_are_three_minutes_and_one_hour() {
-        assert_eq!(KmsFailureKind::Denied.retry_cap_secs(), 3 * 60);
-        assert_eq!(KmsFailureKind::InvalidQuote.retry_cap_secs(), 60 * 60);
+        // Expire the first 30s window and record one more failure; if the 8
+        // in-window failures did not escalate, the next window is 60s (<= 60s),
+        // not 30s * 2^8 = 3600s.
+        backoff.quote.next_attempt = Some(Instant::now() - Duration::from_secs(1));
+        backoff.record_failure(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE));
+        let msg = backoff.check().unwrap_err().to_string();
+        assert!(
+            msg.contains("59s remaining") || msg.contains("60s remaining"),
+            "{msg}"
+        );
     }
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cert_client::{kms_failure_kind, CertRequestClient, ErrorBackoff, KmsFailureKind};
+use cert_client::{kms_failure_kind, CertRequestClient, ErrorBackoff};
 use dstack_attest::default_verifier;
 use dstack_guest_agent_rpc::v0::{
     dstack_guest_server::{DstackGuestRpc, DstackGuestServer},
@@ -122,33 +122,6 @@ impl AppRoot {
     }
 }
 
-#[derive(Default)]
-struct SignCertBackoff {
-    quote: ErrorBackoff,
-    deny: ErrorBackoff,
-}
-
-impl SignCertBackoff {
-    fn check(&self) -> Result<()> {
-        self.quote.check()?;
-        self.deny.check()
-    }
-
-    fn record_success(&mut self) {
-        *self = Self::default();
-    }
-
-    fn record_failure(&mut self, err: &anyhow::Error) {
-        let Some(kind) = kms_failure_kind(err) else {
-            return;
-        };
-        match kind {
-            KmsFailureKind::InvalidQuote => self.quote.record_failure(err),
-            KmsFailureKind::Denied => self.deny.record_failure(err),
-        }
-    }
-}
-
 struct AppStateInner {
     config: Config,
     keys: AppKeys,
@@ -160,12 +133,8 @@ struct AppStateInner {
     /// epoch is asked for again on every call.
     historical_roots: tokio::sync::Mutex<HashMap<(u32, u32), AppRoot>>,
     demo_cert: tokio::sync::OnceCell<String>,
-    /// When the last demo-cert request failed; held while one is running.
-    demo_cert_last_failure: tokio::sync::Mutex<Option<Instant>>,
-    /// SignCert backoff. Quote verdicts and denials each have one slot for the
-    /// whole CVM, so a subject name cannot collide with the quote slot or dodge
-    /// the throttle.
-    sign_cert_backoff: Mutex<SignCertBackoff>,
+    /// Backoff state for the background demo-cert request; held while one is running.
+    demo_cert_backoff: tokio::sync::Mutex<DemoCertBackoff>,
     platform: Arc<dyn PlatformBackend>,
     /// Present only when the app opted into health gating; see `health`.
     health: Option<Arc<crate::health::HealthMonitor>>,
@@ -210,6 +179,29 @@ pub(crate) struct AppIdentity {
     pub(crate) os_image_hash: Vec<u8>,
     pub(crate) compose_hash: Vec<u8>,
     pub(crate) key_provider_info: String,
+}
+
+#[derive(Default)]
+struct DemoCertBackoff {
+    deterministic: ErrorBackoff,
+    other_retry_at: Option<Instant>,
+}
+
+impl DemoCertBackoff {
+    fn is_cooling_down(&self) -> bool {
+        self.deterministic.check().is_err()
+            || self
+                .other_retry_at
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_failure(&mut self, err: &anyhow::Error) {
+        if kms_failure_kind(err).is_some() {
+            self.deterministic.record_failure(err);
+        } else {
+            self.other_retry_at = Some(Instant::now() + DEMO_CERT_RETRY_INTERVAL);
+        }
+    }
 }
 
 impl AppStateInner {
@@ -257,32 +249,12 @@ impl AppStateInner {
         }
     }
 
-    fn sign_cert_backoff_lock(&self) -> std::sync::MutexGuard<'_, SignCertBackoff> {
-        self.sign_cert_backoff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn check_sign_cert_backoff(&self) -> Result<()> {
-        self.sign_cert_backoff_lock().check()
-    }
-
-    fn record_sign_cert_success(&self) {
-        self.sign_cert_backoff_lock().record_success();
-    }
-
-    fn record_sign_cert_failure(&self, err: &anyhow::Error) {
-        self.sign_cert_backoff_lock().record_failure(err);
-    }
-
     async fn issue_cert(
         &self,
         key: &KeyPair,
         config: CertConfigV2,
         wire: AttestationWire,
     ) -> Result<Vec<String>> {
-        self.check_sign_cert_backoff()
-            .context("Failed to sign the CSR")?;
         let pubkey = key.public_key_der();
         let attested = pubkey.clone();
         let attestation = wire.apply(
@@ -297,16 +269,10 @@ impl AppStateInner {
             attestation,
         };
         let signature = csr.signed_by(key).context("Failed to sign the CSR")?;
-        match self.cert_client.sign_csr(&csr, &signature).await {
-            Ok(chain) => {
-                self.record_sign_cert_success();
-                Ok(chain)
-            }
-            Err(err) => {
-                self.record_sign_cert_failure(&err);
-                Err(err).context("Failed to sign the CSR")
-            }
-        }
+        self.cert_client
+            .sign_csr(&csr, &signature)
+            .await
+            .context("Failed to sign the CSR")
     }
 
     async fn request_demo_cert(&self) -> Result<String> {
@@ -345,19 +311,20 @@ impl AppState {
         }
         let state = self.inner.clone();
         tokio::spawn(async move {
-            let Ok(mut last_failure) = state.demo_cert_last_failure.try_lock() else {
+            let Ok(mut backoff) = state.demo_cert_backoff.try_lock() else {
                 return;
             };
-            if state.demo_cert.initialized()
-                || last_failure.is_some_and(|t| t.elapsed() < DEMO_CERT_RETRY_INTERVAL)
-            {
+            if state.demo_cert.initialized() || backoff.is_cooling_down() {
                 return;
             }
             match state.request_demo_cert().await {
-                Ok(demo_cert) => _ = state.demo_cert.set(demo_cert),
+                Ok(demo_cert) => {
+                    *backoff = DemoCertBackoff::default();
+                    _ = state.demo_cert.set(demo_cert);
+                }
                 Err(e) => {
                     error!("failed to request demo cert: {e:?}");
-                    *last_failure = Some(Instant::now());
+                    backoff.record_failure(&e);
                 }
             }
         });
@@ -416,8 +383,7 @@ impl AppState {
                 cert_client,
                 historical_roots: Default::default(),
                 demo_cert: Default::default(),
-                demo_cert_last_failure: Default::default(),
-                sign_cert_backoff: Mutex::new(SignCertBackoff::default()),
+                demo_cert_backoff: Default::default(),
                 vm_config,
                 platform,
                 health,
@@ -1675,8 +1641,7 @@ pNs85uhOZE8z2jr8Pg==
             cert_client: dummy_cert_client,
             historical_roots: Default::default(),
             demo_cert: Default::default(),
-            demo_cert_last_failure: Default::default(),
-            sign_cert_backoff: Mutex::new(SignCertBackoff::default()),
+            demo_cert_backoff: Default::default(),
             platform: Arc::new(TestSimulatorPlatform {
                 attestation: {
                     let fixture = VersionedAttestation::from_bytes(
@@ -2529,7 +2494,7 @@ pNs85uhOZE8z2jr8Pg==
             get_info(&state, true).await.expect("Info answers");
         }
         release_tx.send(()).unwrap();
-        while state.inner.demo_cert_last_failure.lock().await.is_none() {
+        while !state.inner.demo_cert_backoff.lock().await.is_cooling_down() {
             tokio::task::yield_now().await;
         }
         for _ in 0..8 {
@@ -2539,38 +2504,11 @@ pNs85uhOZE8z2jr8Pg==
         assert_eq!(probe.cert_calls.load(Ordering::Relaxed), 1);
     }
 
-    fn status_err(status: u16) -> anyhow::Error {
-        anyhow::Error::new(ra_rpc::RpcStatusError { status })
-    }
-
-    /// SignCertBackoff is tested here rather than through `issue_cert`: the
-    /// dummy cert client is a local CA (`KeyProvider::None`) and never returns
-    /// 422/403. Wiring a KMS client that fails with those codes needs a live
-    /// RPC fixture, which is out of scope for this unit test.
     #[test]
-    fn sign_cert_backoff_routes_quote_and_denial_separately() {
-        let mut backoff = SignCertBackoff::default();
-        backoff.check().unwrap();
-
-        backoff.record_failure(&status_err(ra_rpc::CODE_UNPROCESSABLE));
-        backoff.quote.check().unwrap_err();
-        backoff.deny.check().unwrap();
-        backoff.check().unwrap_err();
-
-        backoff.record_failure(&status_err(ra_rpc::CODE_FORBIDDEN));
-        backoff.quote.check().unwrap_err();
-        backoff.deny.check().unwrap_err();
-
-        backoff.record_success();
-        backoff.check().unwrap();
-    }
-
-    #[test]
-    fn sign_cert_backoff_ignores_unavailable_and_transport_errors() {
-        let mut backoff = SignCertBackoff::default();
-        backoff.record_failure(&status_err(ra_rpc::CODE_UNAVAILABLE));
-        backoff.check().unwrap();
-        backoff.record_failure(&anyhow::anyhow!("connection refused"));
-        backoff.check().unwrap();
+    fn demo_cert_backoff_cools_down_other_failures() {
+        let mut backoff = DemoCertBackoff::default();
+        assert!(!backoff.is_cooling_down());
+        backoff.record_failure(&anyhow::anyhow!("transient failure"));
+        assert!(backoff.is_cooling_down());
     }
 }
