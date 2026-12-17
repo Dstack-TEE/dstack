@@ -39,6 +39,9 @@ pub struct RaClientConfig {
     /// Instead of a CA chain, require at the handshake a server certificate
     /// issued as `PinnedIssuer` says.
     tls_pinned_issuer: Option<PinnedIssuer>,
+    /// Besides the `tls_ca_cert` chain, require at the handshake a server
+    /// certificate carrying one of these app ids.
+    tls_server_app_ids: Option<Vec<Vec<u8>>>,
     #[builder(default = true)]
     verify_server_attestation: bool,
     #[builder(default = false)]
@@ -69,16 +72,37 @@ impl RaClientConfig {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60));
         if self.cert_validator.is_some() {
-            builder = builder.tls_info(true);
+            // Only the server answering last is validated; a redirect would have
+            // already sent the request to the one before it.
+            builder = builder
+                .tls_info(true)
+                .redirect(reqwest::redirect::Policy::none());
         }
-        if self.tls_pinned_issuer.is_some() {
+        if self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some() {
             // Without TLS, or past a redirect, the request skips the pin.
             if !self.remote_uri.starts_with("https://") {
-                bail!("a pinned issuer requires an https URL");
+                bail!("a pinned server certificate requires an https URL");
             }
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
-        if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
+        if let Some(app_ids) = self.tls_server_app_ids {
+            if self.tls_skip_ca_verification
+                || self.tls_no_check_hostname
+                || self.tls_pinned_issuer.is_some()
+            {
+                bail!("server app ids are checked on top of full CA verification");
+            }
+            let ca_cert = self
+                .tls_ca_cert
+                .as_deref()
+                .context("server app ids require a CA certificate")?;
+            builder = builder.use_preconfigured_tls(tls::config_with_app_ids(
+                ca_cert,
+                self.tls_client_cert.as_deref(),
+                self.tls_client_key.as_deref(),
+                app_ids,
+            )?);
+        } else if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
             builder = builder.use_preconfigured_tls(tls::config_without_ca_verification(
                 self.tls_client_cert.as_deref(),
                 self.tls_client_key.as_deref(),
