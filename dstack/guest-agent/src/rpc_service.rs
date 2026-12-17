@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cert_client::CertRequestClient;
+use cert_client::{kms_failure_kind, CertRequestClient};
 use dstack_attest::default_verifier;
 use dstack_guest_agent_rpc::v0::{
     dstack_guest_server::{DstackGuestRpc, DstackGuestServer},
@@ -133,8 +133,8 @@ struct AppStateInner {
     /// epoch is asked for again on every call.
     historical_roots: tokio::sync::Mutex<HashMap<(u32, u32), AppRoot>>,
     demo_cert: tokio::sync::OnceCell<String>,
-    /// When the last demo-cert request failed; held while one is running.
-    demo_cert_last_failure: tokio::sync::Mutex<Option<Instant>>,
+    /// Backoff state for the background demo-cert request; held while one is running.
+    demo_cert_backoff: tokio::sync::Mutex<DemoCertBackoff>,
     platform: Arc<dyn PlatformBackend>,
     /// Present only when the app opted into health gating; see `health`.
     health: Option<Arc<crate::health::HealthMonitor>>,
@@ -179,6 +179,32 @@ pub(crate) struct AppIdentity {
     pub(crate) os_image_hash: Vec<u8>,
     pub(crate) compose_hash: Vec<u8>,
     pub(crate) key_provider_info: String,
+}
+
+/// Throttles the background demo-cert request: doubles up to the KMS failure
+/// cap on deterministic rejections, otherwise waits [`DEMO_CERT_RETRY_INTERVAL`].
+#[derive(Default)]
+struct DemoCertBackoff {
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+impl DemoCertBackoff {
+    fn is_cooling_down(&self) -> bool {
+        self.retry_at.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_failure(&mut self, err: &anyhow::Error) {
+        let delay = match kms_failure_kind(err) {
+            Some(kind) => {
+                let delay = self.delay.max(DEMO_CERT_RETRY_INTERVAL).min(kind.cap());
+                self.delay = delay.saturating_mul(2);
+                delay
+            }
+            None => DEMO_CERT_RETRY_INTERVAL,
+        };
+        self.retry_at = Some(Instant::now() + delay);
+    }
 }
 
 impl AppStateInner {
@@ -288,19 +314,17 @@ impl AppState {
         }
         let state = self.inner.clone();
         tokio::spawn(async move {
-            let Ok(mut last_failure) = state.demo_cert_last_failure.try_lock() else {
+            let Ok(mut backoff) = state.demo_cert_backoff.try_lock() else {
                 return;
             };
-            if state.demo_cert.initialized()
-                || last_failure.is_some_and(|t| t.elapsed() < DEMO_CERT_RETRY_INTERVAL)
-            {
+            if state.demo_cert.initialized() || backoff.is_cooling_down() {
                 return;
             }
             match state.request_demo_cert().await {
                 Ok(demo_cert) => _ = state.demo_cert.set(demo_cert),
                 Err(e) => {
                     error!("failed to request demo cert: {e:?}");
-                    *last_failure = Some(Instant::now());
+                    backoff.record_failure(&e);
                 }
             }
         });
@@ -359,7 +383,7 @@ impl AppState {
                 cert_client,
                 historical_roots: Default::default(),
                 demo_cert: Default::default(),
-                demo_cert_last_failure: Default::default(),
+                demo_cert_backoff: Default::default(),
                 vm_config,
                 platform,
                 health,
@@ -1617,7 +1641,7 @@ pNs85uhOZE8z2jr8Pg==
             cert_client: dummy_cert_client,
             historical_roots: Default::default(),
             demo_cert: Default::default(),
-            demo_cert_last_failure: Default::default(),
+            demo_cert_backoff: Default::default(),
             platform: Arc::new(TestSimulatorPlatform {
                 attestation: {
                     let fixture = VersionedAttestation::from_bytes(
@@ -2470,7 +2494,7 @@ pNs85uhOZE8z2jr8Pg==
             get_info(&state, true).await.expect("Info answers");
         }
         release_tx.send(()).unwrap();
-        while state.inner.demo_cert_last_failure.lock().await.is_none() {
+        while !state.inner.demo_cert_backoff.lock().await.is_cooling_down() {
             tokio::task::yield_now().await;
         }
         for _ in 0..8 {
@@ -2478,5 +2502,29 @@ pNs85uhOZE8z2jr8Pg==
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(probe.cert_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn demo_cert_backoff_cools_down_other_failures() {
+        let mut backoff = DemoCertBackoff::default();
+        assert!(!backoff.is_cooling_down());
+        backoff.record_failure(&anyhow::anyhow!("transient failure"));
+        assert!(backoff.is_cooling_down());
+    }
+
+    #[test]
+    fn demo_cert_backoff_doubles_on_kms_rejections_up_to_the_cap() {
+        let rejected =
+            cert_client::tag_kms_sign_cert_error(anyhow::Error::new(ra_rpc::RpcStatusError {
+                status: ra_rpc::CODE_FORBIDDEN,
+            }));
+        let mut backoff = DemoCertBackoff::default();
+        let mut waits = vec![];
+        for _ in 0..5 {
+            let before = Instant::now();
+            backoff.record_failure(&rejected);
+            waits.push((backoff.retry_at.unwrap() - before).as_secs());
+        }
+        assert_eq!(waits, [30, 60, 120, 180, 180]);
     }
 }

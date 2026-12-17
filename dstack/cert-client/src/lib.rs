@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use dstack_kms_rpc::{kms_client::KmsClient, AppKeyResponse, GetAppKeyRequest, SignCertRequest};
@@ -33,6 +34,73 @@ fn local_ca_app_info(attestation: &VersionedAttestation) -> Option<AppInfo> {
 }
 
 const KMS_RPC_CERT_USAGE: &str = "kms:rpc";
+
+pub const QUOTE_BACKOFF_CAP: Duration = Duration::from_secs(60 * 60);
+/// Short enough that a later policy allow is not hidden for an hour.
+pub const DENIAL_BACKOFF_CAP: Duration = Duration::from_secs(3 * 60);
+
+/// A KMS failure that will not succeed without a guest or policy change.
+///
+/// Matched on the HTTP status the KMS attaches, not on error text. Transient
+/// failures (PCCS, chain RPC) are 503 and are not deterministic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KmsFailureKind {
+    Denied,
+    InvalidQuote,
+}
+
+impl KmsFailureKind {
+    pub const fn cap(self) -> Duration {
+        match self {
+            Self::Denied => DENIAL_BACKOFF_CAP,
+            Self::InvalidQuote => QUOTE_BACKOFF_CAP,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct KmsSignCertError {
+    kind: KmsFailureKind,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for KmsSignCertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for KmsSignCertError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+/// Tag an error returned by the KMS `SignCert` RPC with [`KmsFailureKind`]
+/// when its HTTP status is deterministic.
+pub fn tag_kms_sign_cert_error(err: anyhow::Error) -> anyhow::Error {
+    let Some(status) = err.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<ra_rpc::RpcStatusError>()
+            .map(|e| e.status)
+    }) else {
+        return err;
+    };
+    let kind = match status {
+        ra_rpc::CODE_FORBIDDEN => KmsFailureKind::Denied,
+        ra_rpc::CODE_UNPROCESSABLE => KmsFailureKind::InvalidQuote,
+        _ => return err,
+    };
+    anyhow::Error::new(KmsSignCertError { kind, source: err })
+}
+
+/// Classify a KMS SignCert error from its tagged RPC status. Non-SignCert RPC
+/// errors (such as gateway `Info` / `RegisterCvm`) and transport failures are
+/// left untagged and treated as retryable.
+pub fn kms_failure_kind(err: &anyhow::Error) -> Option<KmsFailureKind> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<KmsSignCertError>().map(|e| e.kind))
+}
 
 /// The KMS root also anchors every per-app CA, whose leaves may carry any
 /// hostname an app asks for, so pinning the root alone accepts any app's
@@ -197,7 +265,8 @@ impl CertRequestClient {
                         vm_config: vm_config.clone(),
                         launch_ticket: launch_ticket.clone(),
                     })
-                    .await?;
+                    .await
+                    .map_err(tag_kms_sign_cert_error)?;
                 Ok(response.certificate_chain)
             }
         }
@@ -947,5 +1016,38 @@ mod tests {
             .await
             .expect("the KMS's own certificate must be accepted");
         assert_eq!(ca_cert, "served ca cert");
+    }
+
+    fn sign_cert_status_err(status: u16) -> anyhow::Error {
+        let raw = anyhow::Error::new(ra_rpc::RpcStatusError { status })
+            .context("Request failed with status");
+        tag_kms_sign_cert_error(raw)
+    }
+
+    #[test]
+    fn deterministic_kms_failures_match_tagged_sign_cert_status_only() {
+        assert_eq!(
+            kms_failure_kind(&sign_cert_status_err(ra_rpc::CODE_UNPROCESSABLE)),
+            Some(KmsFailureKind::InvalidQuote)
+        );
+        assert_eq!(
+            kms_failure_kind(&sign_cert_status_err(ra_rpc::CODE_FORBIDDEN)),
+            Some(KmsFailureKind::Denied)
+        );
+        assert!(kms_failure_kind(&sign_cert_status_err(ra_rpc::CODE_UNAVAILABLE)).is_none());
+        // A bare RpcStatusError from a non-SignCert RPC (e.g. gateway Info/RegisterCvm)
+        // must not be treated as a KMS verdict.
+        let gateway_err = anyhow::Error::new(ra_rpc::RpcStatusError {
+            status: ra_rpc::CODE_FORBIDDEN,
+        });
+        assert!(kms_failure_kind(&gateway_err).is_none());
+        assert!(kms_failure_kind(&anyhow::anyhow!(
+            "invalid quote: V1 runtime event name \"tee-proxy:heads\" must not contain ':'"
+        ))
+        .is_none());
+        assert!(kms_failure_kind(&anyhow::anyhow!(
+            "HTTP status server error (502 Bad Gateway)"
+        ))
+        .is_none());
     }
 }
