@@ -18,10 +18,11 @@ use anyhow::{Context, Result};
 use hex::encode as hex_encode;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
+use std::time::Duration;
 
 pub use dstack_sdk_types::dstack_v1::*;
 
-use crate::dstack_client_v0::{get_endpoint, http_post, unix_post, BaseClient, ClientKind};
+use crate::dstack_client_v0::{get_endpoint, http_post, timed, unix_post, BaseClient, ClientKind};
 
 /// Client for the v1 guest-agent surface. **This is the default client**, and
 /// what the unsuffixed [`crate::DstackClient`] names.
@@ -35,6 +36,8 @@ pub struct DstackClientV1 {
     base_url: String,
     endpoint: String,
     client: ClientKind,
+    /// Upper bound for one request; `None` (the default) waits indefinitely.
+    timeout: Option<Duration>,
 }
 
 impl BaseClient for DstackClientV1 {}
@@ -53,7 +56,18 @@ impl DstackClientV1 {
             base_url,
             endpoint,
             client,
+            timeout: None,
         }
+    }
+
+    /// Bound every request made by this client to `timeout`.
+    ///
+    /// Off by default, so existing callers keep their behaviour. The limit
+    /// covers the whole call, including connecting to the Unix socket, so pick
+    /// one that fits the slowest method you use (`AttestGpu`, `GetKey`).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     /// Send to `/v1/<method>`.
@@ -66,10 +80,13 @@ impl DstackClientV1 {
         payload: &S,
     ) -> Result<D> {
         let path = format!("/v1/{method}");
-        let body = match &self.client {
-            ClientKind::Http => http_post(&self.base_url, &path, payload).await?,
-            ClientKind::Unix => unix_post(&self.endpoint, &path, payload).await?,
-        };
+        let body = timed(self.timeout, &path, async {
+            match &self.client {
+                ClientKind::Http => http_post(&self.base_url, &path, payload).await,
+                ClientKind::Unix => unix_post(&self.endpoint, &path, payload).await,
+            }
+        })
+        .await?;
         serde_json::from_slice(&body).context("failed to parse the response")
     }
 

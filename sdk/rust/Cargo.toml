@@ -56,6 +56,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio = { workspace = true, features = ["time"] }
 x509-parser.workspace = true
 
 [dev-dependencies]

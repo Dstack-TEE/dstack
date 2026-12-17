@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::dstack_client_v0::BaseClient;
+use crate::dstack_client_v0::{timed, BaseClient};
 use anyhow::{bail, Result};
 use hex::encode as hex_encode;
 use http_client_unix_domain_socket::{ClientUnix, Method};
@@ -11,6 +11,7 @@ use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
+use std::time::Duration;
 
 pub use dstack_sdk_types::tappd::*;
 
@@ -54,6 +55,8 @@ pub struct TappdClient {
     endpoint: String,
     /// The type of client (HTTP or Unix domain socket)
     client: TappdClientKind,
+    /// Upper bound for one request; `None` (the default) waits indefinitely.
+    timeout: Option<Duration>,
 }
 
 // Same as the v0 client: deprecating the type does not stop its own methods
@@ -76,10 +79,27 @@ impl TappdClient {
             base_url,
             endpoint,
             client,
+            timeout: None,
         }
     }
 
+    /// Bound every request made by this client to `timeout`.
+    ///
+    /// Off by default, so existing callers keep their behaviour.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     async fn send_rpc_request<S: Serialize, D: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &S,
+    ) -> anyhow::Result<D> {
+        timed(self.timeout, path, self.post(path, payload)).await
+    }
+
+    async fn post<S: Serialize, D: DeserializeOwned>(
         &self,
         path: &str,
         payload: &S,

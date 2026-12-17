@@ -11,6 +11,8 @@ use reqwest::Client;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::env;
+use std::future::Future;
+use std::time::Duration;
 
 pub use dstack_sdk_types::dstack_v0::*;
 
@@ -99,6 +101,24 @@ fn server_error_text(body: &[u8]) -> String {
     truncate(text)
 }
 
+/// Run one transport call, failing with a clear error if it outlives `timeout`.
+///
+/// This is the single place a request timeout is applied, so it covers the HTTP
+/// round trip and the Unix-socket connect and read alike. `None` waits forever,
+/// which is the behaviour every client had before timeouts existed.
+pub(crate) async fn timed<T>(
+    timeout: Option<Duration>,
+    what: &str,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match timeout {
+        None => fut.await,
+        Some(limit) => tokio::time::timeout(limit, fut)
+            .await
+            .with_context(|| format!("request to {what} timed out after {limit:?}"))?,
+    }
+}
+
 /// Turn a non-2xx response into an error naming both the status and the reason.
 pub(crate) fn http_error(status: u16, body: &[u8]) -> anyhow::Error {
     anyhow!("HTTP {status}: {}", server_error_text(body))
@@ -183,6 +203,8 @@ pub struct DstackClientV0 {
     endpoint: String,
     /// The type of client (HTTP or Unix domain socket)
     client: ClientKind,
+    /// Upper bound for one request; `None` (the default) waits indefinitely.
+    timeout: Option<Duration>,
 }
 
 // The client is deprecated, not broken: its own implementation still has to
@@ -205,7 +227,17 @@ impl DstackClientV0 {
             base_url,
             endpoint,
             client,
+            timeout: None,
         }
+    }
+
+    /// Bound every request made by this client to `timeout`.
+    ///
+    /// Off by default, so existing callers keep their behaviour. The limit
+    /// covers the whole call, including connecting to the Unix socket.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     async fn send_rpc_request<S: Serialize, D: DeserializeOwned>(
@@ -213,10 +245,13 @@ impl DstackClientV0 {
         path: &str,
         payload: &S,
     ) -> anyhow::Result<D> {
-        let body = match &self.client {
-            ClientKind::Http => http_post(&self.base_url, path, payload).await?,
-            ClientKind::Unix => unix_post(&self.endpoint, path, payload).await?,
-        };
+        let body = timed(self.timeout, path, async {
+            match &self.client {
+                ClientKind::Http => http_post(&self.base_url, path, payload).await,
+                ClientKind::Unix => unix_post(&self.endpoint, path, payload).await,
+            }
+        })
+        .await?;
         serde_json::from_slice(&body).context("failed to parse the response")
     }
 
