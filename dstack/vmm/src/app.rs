@@ -1555,14 +1555,20 @@ impl App {
         })
     }
 
-    pub fn list_images(&self) -> Result<Vec<(String, ImageInfo)>> {
+    /// Loadable images with their parsed and raw `metadata.json`.
+    pub fn list_images(&self) -> Result<Vec<(String, ImageInfo, String)>> {
         let image_path = self.config.image.path.clone();
         let images = fs::read_dir(image_path).context("Failed to read image directory")?;
         Ok(images
             .flat_map(|entry| {
                 let path = entry.ok()?.path();
                 let img = Image::load(&path).ok()?;
-                Some((path.file_name()?.to_string_lossy().to_string(), img.info))
+                let metadata = fs::read_to_string(path.join("metadata.json")).ok()?;
+                Some((
+                    path.file_name()?.to_string_lossy().to_string(),
+                    img.info,
+                    metadata,
+                ))
             })
             .collect())
     }
@@ -1687,18 +1693,13 @@ impl App {
             .id
             .clone();
         let _launch = self.launch_lock(&id).await;
-        let (boot_env, supports_sealed_env, sealed_env_versions) = {
+        let (boot_env, supports_sealed_env) = {
             let mut state = self.lock();
             let vm = state.vms.get_mut(&id).context("VM not found")?;
             if vm.config.cid != cid {
                 bail!("VM CID changed");
             }
-            let info = &vm.config.image.info;
-            (
-                vm.state.env_update.take(),
-                info.sealed_env,
-                info.sealed_env_versions(),
-            )
+            (vm.state.env_update.take(), vm.config.image.info.sealed_env)
         };
         let stored = (|| {
             let Some(boot_env) = boot_env else {
@@ -1710,7 +1711,6 @@ impl App {
             if !supports_sealed_env {
                 bail!("the VM image does not support sealed_env");
             }
-            image::check_sealed_env_version(&sealed_env_versions, &env)?;
             if self.sha256_of_env(&id)? != boot_env {
                 bail!("the env changed since the VM booted; not replacing it");
             }
@@ -4259,7 +4259,6 @@ mod tests {
         Image {
             info: ImageInfo {
                 sealed_env: false,
-                sealed_env_versions: None,
                 app_epoch_pin: false,
                 cmdline: None,
                 kernel: "kernel".to_string(),

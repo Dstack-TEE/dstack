@@ -101,9 +101,12 @@ maximum age 300 seconds, future clock tolerance 60 seconds).
 
 New image `metadata.json` files declare `"sealed_env": true`; `ListImages` exposes
 this flag. They also list the envelope versions the guest opens, as
-`"sealed_env_versions": [1, 2]`, exposed by `ListImages` as `sealed_env_versions`;
-without the list, a `sealed_env` image opens version 1 only. Clients should seal
-with version 2 when the target image lists it. Missing metadata means legacy encryption only. The UI and CLI use the target
+`"sealed_env_versions": [1, 2]`; without the list, a `sealed_env` image opens
+version 1 only. The VMM does not interpret this list: `ListImages` returns the
+raw `metadata.json` as `description`. Image metadata comes from the host, so it
+must not select a weaker version: clients seal with version 2 whenever the KMS
+serves an X-Wing key, use the list only to fail early when the target image
+cannot open version 2, and seal version 1 only when the user asks for it. Missing metadata means legacy encryption only. The UI and CLI use the target
 image for both creation and environment updates, including image changes.
 Old or unknown images use legacy encryption even with a capable KMS. Capable images require the SealedEnv RPC: CLI and UI fail on any lookup error,
 including "service not found". Such errors are not signed and must not select a
@@ -116,11 +119,9 @@ existing SealedEnv files in a reused one-shot workdir. Creation, updates and ima
 through resize reject an effective SealedEnv file when the target image lacks the
 capability, before writing files or changing resources. An update may replace it
 with nonempty legacy `encrypted_env` while switching to an older image. Empty env
-fields preserve the existing format. An envelope whose `version` the target image
-does not list is rejected the same way, including a stored version-2 file when
-changing to an image that opens only version 1; the VMM leaves content that does
-not parse as an envelope for the guest to reject. Guest `UpdateSealedEnv` uploads
-also require a capable running image and a version it lists.
+fields preserve the existing format. Guest `UpdateSealedEnv` uploads also
+require a capable running image. The VMM does not check envelope versions; a
+guest given a version it cannot open fails to boot.
 
 Both SealedEnv versions always carry both epoch fields. The
 receiver-key KDF appends `"app-epoch-v1:" || app_epoch[4, big-endian]` to its info

@@ -51,16 +51,30 @@ export function specEntries(allowedEnvs: string[]): EnvEntry[] {
 
 /**
  * SealedEnv version to seal for an image, undefined for legacy encryption.
- * A SealedEnv image without `sealed_env_versions` supports version 1 only.
+ *
+ * Version 2 is the default. The image metadata (`description`, the raw
+ * metadata.json) comes from the host, so it can only refuse a version, never
+ * select a weaker one; version 1 must be `requested`. A SealedEnv image without
+ * `sealed_env_versions` opens version 1 only.
  */
 export function sealedEnvVersionOf(
-  image?: { sealed_env?: boolean | null; sealed_env_versions?: number[] | null },
+  image?: { sealed_env?: boolean | null; description?: string | null },
+  requested?: 1 | 2,
 ): 1 | 2 | undefined {
   if (!image?.sealed_env) return undefined;
-  const versions = image.sealed_env_versions?.length ? image.sealed_env_versions : [1];
-  if (versions.includes(2)) return 2;
-  if (versions.includes(1)) return 1;
-  throw new Error(`the image supports no known SealedEnv version: ${versions.join(', ')}`);
+  let versions: unknown;
+  try {
+    versions = JSON.parse(image.description || '{}')?.sealed_env_versions;
+  } catch {
+    // Unparsable metadata declares no versions.
+  }
+  const opens = Array.isArray(versions) && versions.length ? versions : [1];
+  const version = requested ?? 2;
+  if (!opens.includes(version)) {
+    const hint = requested ? '' : '; upgrade the image, or choose to seal without post-quantum protection (SealedEnv version 1)';
+    throw new Error(`the image does not open SealedEnv version ${version}${hint}`);
+  }
+  return version;
 }
 
 /** Keep key retrieval on the authenticated, same-origin VMM transport. */
@@ -91,12 +105,12 @@ export async function encryptEnvPayload(
   if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) {
     throw new Error('invalid sealed env public key response');
   }
-  // The image opens version 2, so a KMS without the X-Wing key must not downgrade it to version 1.
+  // The host can strip the X-Wing key from the response, so its absence must not select version 1.
   const [kem, key, keySize] = sealedEnvVersion === 2
     ? [new XWing(), response.xwing_public_key, 1216]
     : [new DhkemX25519HkdfSha256(), response.public_key, 32];
   if (sealedEnvVersion === 2 && !key?.length) {
-    throw new Error('the KMS returned no X-Wing SealedEnv key, which the image requires; upgrade the KMS');
+    throw new Error('the KMS returned no X-Wing SealedEnv key; upgrade the KMS, or choose to seal without post-quantum protection (SealedEnv version 1)');
   }
   if (key?.length !== keySize) throw new Error('invalid sealed env public key response');
   const suite = new CipherSuite({ kem, kdf: new HkdfSha256(), aead: new Aes256Gcm() });

@@ -414,6 +414,11 @@ def validate_uint(value: int, bits: int, name: str) -> None:
         raise ValueError(f"{name} must be a uint{bits}")
 
 
+SEALED_ENV_VERSION_HELP = (
+    "SealedEnv version for --env-file (default 2, post-quantum). Use 1 only for "
+    "an image or KMS without version 2"
+)
+
 # Response fields of the key and signature, and the key length, per SealedEnv version.
 SEALED_ENV_KEY_FIELDS = {
     1: ("public_key", "signature", 32),
@@ -438,8 +443,8 @@ def verify_sealed_env_pubkey(
     key_field, signature_field, key_size = SEALED_ENV_KEY_FIELDS[version]
     if version == 2 and not (response.get(key_field) and response.get(signature_field)):
         raise ValueError(
-            "the KMS returned no X-Wing SealedEnv key, which the target image "
-            "requires; upgrade the KMS"
+            "the KMS returned no X-Wing SealedEnv key; upgrade the KMS, or "
+            "pass --sealed-env-version 1 to seal without post-quantum protection"
         )
     app_id_bytes = bytes.fromhex(app_id.removeprefix("0x"))
     public_key = bytes.fromhex(response[key_field].removeprefix("0x"))
@@ -988,10 +993,15 @@ class VmmCLI:
             for item in images
         )
 
-    def sealed_env_version(self, image: Optional[str]) -> Optional[int]:
+    def sealed_env_version(
+        self, image: Optional[str], requested: Optional[int] = None
+    ) -> Optional[int]:
         """Return the SealedEnv version to seal for `image`, None for legacy encryption.
 
-        A SealedEnv image without `sealed_env_versions` supports version 1 only.
+        Version 2 is the default. The image metadata comes from the host, so it
+        can only refuse a version, never select a weaker one; version 1 must be
+        `requested`. A SealedEnv image without `sealed_env_versions` opens
+        version 1 only.
         """
         if not image:
             return None
@@ -1006,13 +1016,20 @@ class VmmCLI:
         )
         if info is None:
             return None
-        versions = info.get("sealed_env_versions") or [1]
-        for version in (2, 1):
-            if version in versions:
-                return version
-        raise Exception(
-            f"image {image} supports no known SealedEnv version: {versions}"
-        )
+        try:
+            metadata = json.loads(info.get("description") or "{}")
+        except ValueError:
+            metadata = {}
+        versions = (
+            metadata.get("sealed_env_versions") if isinstance(metadata, dict) else None
+        ) or [1]
+        version = requested or 2
+        if version not in versions:
+            hint = "" if requested else "; upgrade the image, or pass --sealed-env-version 1 to seal without post-quantum protection"
+            raise Exception(
+                f"image {image} does not open SealedEnv version {version}{hint}"
+            )
+        return version
 
     def ensure_app_epoch_pin(self, image: Optional[str]) -> None:
         """Refuse a pin before any change lands; a VMM predating pins reports no image supporting them."""
@@ -1366,7 +1383,7 @@ class VmmCLI:
                     envs,
                     app_id,
                     encrypt_url,
-                    self.sealed_env_version(args.image),
+                    self.sealed_env_version(args.image, args.sealed_env_version),
                     args.app_epoch,
                 )
             )
@@ -1429,6 +1446,7 @@ class VmmCLI:
         launch_ticket: Optional[str] = None,
         app_epoch: Optional[int] = None,
         no_app_epoch: bool = False,
+        sealed_env_version: Optional[int] = None,
     ) -> None:
         """Update multiple aspects of a VM in one command."""
         if app_epoch is not None:
@@ -1521,7 +1539,8 @@ class VmmCLI:
                         self.sealed_env_version(
                             image
                             if image is not None
-                            else vm_configuration.get("image")
+                            else vm_configuration.get("image"),
+                            sealed_env_version,
                         ),
                         self.sealing_app_epoch(
                             vm_id, vm_configuration, app_epoch, no_app_epoch
@@ -2399,6 +2418,12 @@ def main():
         help="Controller-reachable KMS URL used only to encrypt --env-file",
     )
     deploy_parser.add_argument(
+        "--sealed-env-version",
+        type=int,
+        choices=[1, 2],
+        help=SEALED_ENV_VERSION_HELP,
+    )
+    deploy_parser.add_argument(
         "--gateway-url", action="append", type=str, help="Gateway URL"
     )
     deploy_parser.add_argument(
@@ -2631,6 +2656,12 @@ def main():
         type=str,
         help="KMS URL used only to encrypt --env-file, leaving the VM's KMS URLs as they are",
     )
+    update_parser.add_argument(
+        "--sealed-env-version",
+        type=int,
+        choices=[1, 2],
+        help=SEALED_ENV_VERSION_HELP,
+    )
     annotations_group = update_parser.add_mutually_exclusive_group()
     annotations_group.add_argument(
         "--annotation",
@@ -2767,6 +2798,7 @@ def main():
             ),
             app_epoch=args.app_epoch,
             no_app_epoch=args.no_app_epoch,
+            sealed_env_version=args.sealed_env_version,
         )
     elif args.command == "kms":
         if not args.kms_action:
