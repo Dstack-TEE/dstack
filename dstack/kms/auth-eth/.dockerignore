@@ -8,3 +8,4 @@
 !package.json
 !bun.lock
 !index.ts
+!metrics.ts

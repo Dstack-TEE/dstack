@@ -12,7 +12,7 @@ RUN bun install --frozen-lockfile --production --ignore-scripts
 FROM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
-COPY --chmod=0644 package.json index.ts ./
+COPY --chmod=0644 package.json index.ts metrics.ts ./
 ARG GIT_REV=unknown
 LABEL org.opencontainers.image.revision="${GIT_REV}"
 ENV NODE_ENV=production

@@ -63,6 +63,12 @@ The Bun server sets `idleTimeout` to 255s (Bun's maximum). Bun's default of 10s 
 - `ETH_MAX_BLOCK_AGE` - reject every decision if the block read is older than this many seconds by the server clock (default: unset, no check; required with more than one RPC endpoint). it bounds how far providers that withhold new blocks can hold policy back; leave room for `ETH_BLOCK_TAG`, as `finalized` on Ethereum mainnet is already about 13 minutes old
 - `APP_AUTH_URL` - optional absolute http(s) URL of an app-authorization service (default: unset). when unset, `/authorizeApp` and `GET /app/:appId` are read from `DstackKms`. when set, `GET /app/:appId` is forwarded to this URL at the same path, as is `/authorizeApp` after the on-chain KMS policy check passes. use an absolute URL without credentials; any query or fragment is ignored. external delegates require HTTPS. a blank value is unset. see [delegated app authorization](#delegated-app-authorization)
 
+`GET /` is not cached here. The KMS holds the GetMeta snapshot. `eth_chainId` is
+cached for the process lifetime after the configured `ETH_CHAIN_ID` check passes
+once. `GET /metrics` exposes Prometheus counters: provider JSON-RPC requests by
+method, origin and outcome, with a latency histogram; auth route requests by
+route and status; cache hits and misses. Origins only, no API keys.
+
 ### Multiple RPC providers
 
 With one endpoint, whoever runs it decides what the KMS reads. `ETH_RPC_URLS`

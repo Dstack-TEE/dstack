@@ -29,6 +29,9 @@ const chainAt = (tip: bigint, timestamp = 0n) => ({ blockTag, blockNumber }: { b
 
 // Dynamic import after mocking
 let appFetch: any;
+let resetCaches: () => void;
+let instrumentRpc: (origin: string, request: (args: { method: string; params?: unknown[] }) => Promise<unknown>) => (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+let parseRpcConfig: (env: Record<string, string | undefined>) => { origins: string[] };
 
 beforeAll(async () => {
   // Set environment variables for testing
@@ -41,6 +44,9 @@ beforeAll(async () => {
   // Import the app after mocking
   const indexModule = await import('./index.ts');
   appFetch = indexModule.default.fetch;
+  resetCaches = indexModule.resetCaches;
+  instrumentRpc = indexModule.instrumentRpc;
+  parseRpcConfig = indexModule.parseRpcConfig;
 });
 
 beforeEach(() => {
@@ -48,6 +54,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockGetChainId.mockResolvedValue(1337);
   mockGetBlock.mockImplementation(chainAt(100n));
+  resetCaches();
 });
 
 describe('server runtime config', () => {
@@ -143,6 +150,51 @@ describe('API Compatibility Tests', () => {
         status: 'error',
         message: 'authorization backend unavailable',
       });
+    });
+
+    it('reuses eth_chainId across GET / requests',
+      async () => {
+        mockReadContract.mockImplementation((params) => {
+          if (params.functionName === 'rootEpochCount') return 0n;
+          if (params.functionName === 'gatewayAppId') return '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
+          if (params.functionName === 'appImplementation') {
+            return '0x9876543210987654321098765432109876543210';
+          }
+        });
+        await appFetch(new Request('http://localhost:3001/'));
+        const chainIdCalls = mockGetChainId.mock.calls.length;
+        await appFetch(new Request('http://localhost:3001/'));
+        expect(mockGetChainId.mock.calls.length).toBe(chainIdCalls);
+      });
+  });
+
+  describe('GET /metrics', () => {
+    it('exposes prometheus counters without rpc urls', async () => {
+      const empty = await appFetch(new Request('http://localhost:3001/metrics'));
+      expect(empty.status).toBe(200);
+      const emptyBody = await empty.text();
+      expect(emptyBody).toContain('# HELP auth_eth_rpc_requests_total');
+      expect(emptyBody).toContain('# TYPE auth_eth_rpc_requests_total counter');
+      expect(emptyBody).not.toMatch(/^auth_eth_rpc_requests_total 0$/m);
+
+      mockReadContract.mockImplementation((params) => {
+        if (params.functionName === 'rootEpochCount') return 0n;
+        if (params.functionName === 'gatewayAppId') return '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
+        if (params.functionName === 'appImplementation') {
+          return '0x9876543210987654321098765432109876543210';
+        }
+      });
+      await appFetch(new Request('http://localhost:3001/'));
+      const origin = parseRpcConfig({ ETH_RPC_URL: 'https://rpc.example/v2/secret-api-key' }).origins[0];
+      await instrumentRpc(origin, async () => '0x1')({ method: 'eth_chainId' });
+
+      const response = await appFetch(new Request('http://localhost:3001/metrics'));
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).toContain('auth_eth_http_requests_total{route="/",status="200"} 1');
+      expect(body).toContain('auth_eth_cache_lookups_total{cache="chainId",result="miss"} 1');
+      expect(body).toContain('auth_eth_rpc_requests_total{method="eth_chainId",provider="https://rpc.example",outcome="ok"} 1');
+      expect(body).not.toContain('secret-api-key');
     });
   });
 

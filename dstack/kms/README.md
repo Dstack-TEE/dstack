@@ -127,12 +127,25 @@ The self check caches this KMS's own boot info for an hour, so a change to its
 TCB status takes effect up to an hour later, and caches the backend's decision
 for a second.
 
+`GetMeta` serves a snapshot of the auth API's `GET /` body, refreshed in the
+background every 8 minutes (retrying every 30 seconds on failure). While a
+refresh fails, GetMeta keeps the last good copy for up to 30 minutes, then
+refuses. Startup and epoch checks call the auth API directly and update the
+snapshot. `ca_cert`, `k256_pubkey` and
+`bootstrap_info` come from the root that issued the running TLS certificate, so
+they stay consistent with the listener between a `currentRootEpoch` bump and
+the restart that refreshes it.
+
 `GetAppEnvEncryptPubKey` and `GetSealedEnvPubKey` need no client certificate and
-read the app epoch from the auth backend (`/app/:appId`). The KMS caches each
-app's epoch for a second (up to 10,000 apps; failures are not cached), so
-repeated requests for one app reach the backend once. Requests for random app
-IDs still pass through and can trigger chain RPC calls or delegate lookups;
-rate limit them per source in the reverse proxy or gateway in front of the KMS.
+read the app epoch from the auth backend (`/app/:appId`). App epochs are cached
+for a second (up to 10,000 apps; failures are not cached). Successful
+`GetAppEnvEncryptPubKey` responses are cached for 10 minutes per app ID
+(scoped to the running listener root), so repeated requests for one app do not
+reach the backend again. `GetSealedEnvPubKey` is not cached: its key and signature prefix depend
+on the requested app epoch and whether that epoch is current. Requests for
+random app IDs still pass through and can trigger chain RPC calls or delegate
+lookups; rate limit them per source in the reverse proxy or gateway in front of
+the KMS.
 
 ## Public listener
 

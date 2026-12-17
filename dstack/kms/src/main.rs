@@ -201,7 +201,7 @@ async fn main() -> Result<()> {
     }
 
     let keyring = main_service::Keyring::load(&config).context("Failed to load the root keys")?;
-    let rpc_epoch = main_service::wait_for_servable_epoch(&config, &keyring).await;
+    let (rpc_epoch, startup_info) = main_service::wait_for_servable_epoch(&config, &keyring).await;
     info!("Issuing RPC certificate under root epoch {rpc_epoch}");
 
     info!("Updating certs");
@@ -227,6 +227,10 @@ async fn main() -> Result<()> {
     let keyring = main_service::Keyring::load(&config).context("Failed to reload the root keys")?;
     let state = main_service::KmsState::new(config, keyring, rpc_ca_cert)
         .context("Failed to initialize KMS state")?;
+    if let Some(info) = startup_info {
+        state.seed_auth_info(info).await;
+    }
+    state.spawn_auth_info_refresh();
     let quote_verifier = QuoteVerifier::new(state.attestation_verifier());
     let admin_quote_verifier = QuoteVerifier::new(state.attestation_verifier());
     let mut rocket = rocket::custom(config::listener_figment(&figment, "guest")?)
