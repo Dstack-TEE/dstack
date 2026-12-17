@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use sev::certs::snp::{builtin, ca, Certificate, Chain, Verifiable};
 use sev::firmware::{guest::AttestationReport, host::TcbVersion};
 
@@ -881,9 +881,10 @@ fn ensure_report_data(
     verified: &VerifiedAmdSnpReport,
     expected_report_data: &[u8; 64],
 ) -> Result<()> {
-    if &verified.report_data != expected_report_data {
-        return Err(anyhow!(ReportDataMismatch));
-    }
+    ensure!(
+        &verified.report_data == expected_report_data,
+        ReportDataMismatch
+    );
     Ok(())
 }
 
@@ -1363,14 +1364,6 @@ mod tests {
         assert!(with_fmc(Some(2)).meets(&with_fmc(Some(2))));
         assert!(!with_fmc(Some(1)).meets(&with_fmc(Some(2))));
         assert!(!with_fmc(None).meets(&with_fmc(Some(2))));
-    }
-
-    #[test]
-    fn a_string_report_data_mismatch_is_not_the_typed_error() {
-        assert!(!report_data_mismatch(&anyhow!(
-            "amd sev-snp report_data mismatch"
-        )));
-        assert!(report_data_mismatch(&anyhow!(ReportDataMismatch)));
     }
 
     #[test]

@@ -1000,7 +1000,7 @@ app.post('/bootAuth/app',
         isAllowed: false,
         gatewayAppId: '',
         reason: backendUnavailable
-      });
+      }, 503);
     }
   }
 );
@@ -1024,7 +1024,7 @@ app.post('/bootAuth/kms',
         isAllowed: false,
         gatewayAppId: '',
         reason: backendUnavailable
-      });
+      }, 503);
     }
   }
 );

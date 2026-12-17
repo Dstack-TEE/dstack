@@ -286,7 +286,7 @@ describe('API Compatibility Tests', () => {
 
       const data = await response.json();
 
-      expect(response.status).toBe(200);
+      expect(response.status).toBe(503);
       expect(data).toMatchObject({
         isAllowed: false,
         gatewayAppId: '',
@@ -528,7 +528,7 @@ describe('API Compatibility Tests', () => {
 
       const data = await response.json();
 
-      expect(response.status).toBe(200);
+      expect(response.status).toBe(503);
       expect(data.isAllowed).toBe(false);
       expect(data.reason).toBe('authorization backend unavailable');
 
@@ -551,7 +551,7 @@ describe('API Compatibility Tests', () => {
 
       const data = await response.json();
 
-      expect(response.status).toBe(200);
+      expect(response.status).toBe(503);
       expect(data.isAllowed).toBe(false);
       expect(data.reason).toBe('authorization backend unavailable');
 

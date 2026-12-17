@@ -6,7 +6,7 @@
 
 use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use prpc::{codec::encode_message_to_vec, server::Service as PrpcService};
 use ra_tls::attestation::{AppInfo, AttestationVerifier};
 use tracing::{error, info};
@@ -110,7 +110,11 @@ impl ClientAttestation {
                     return Ok(None);
                 };
                 let Some(attestation) =
-                    ra_tls::attestation::from_der(&source.cert_der).context("invalid quote")?
+                    ra_tls::attestation::from_der(&source.cert_der).map_err(|err| {
+                        classify_quote_error(anyhow::Error::new(
+                            ra_tls::attestation::QuoteVerdict::new(err),
+                        ))
+                    })?
                 else {
                     return Ok(None);
                 };
@@ -118,7 +122,7 @@ impl ClientAttestation {
                     .into_v1()
                     .verify_with_ra_pubkey(&source.pubkey, &source.verifier)
                     .await
-                    .context("invalid quote")?;
+                    .map_err(classify_quote_error)?;
                 Ok::<_, anyhow::Error>(Some(verified))
             })
             .await?;
@@ -246,6 +250,15 @@ pub fn code_of(err: &anyhow::Error) -> Option<u16> {
         .next()
 }
 
+/// moka shares a failed init as `Arc<anyhow::Error>`; keep its text and status code.
+pub fn from_shared(err: Arc<anyhow::Error>) -> anyhow::Error {
+    let flat = anyhow::anyhow!("{err:#}");
+    match code_of(&err) {
+        Some(code) => flat.with_code(code),
+        None => flat,
+    }
+}
+
 /// Whether `method` is one the service actually implements.
 ///
 /// `prpc-build` generates the method table and the dispatcher's match arms from
@@ -267,6 +280,17 @@ pub const CODE_PAYLOAD_TOO_LARGE: u16 = 413;
 pub const CODE_UNPROCESSABLE: u16 = 422;
 /// Status code reported for a transient failure (PCCS, chain RPC, network).
 pub const CODE_UNAVAILABLE: u16 = 503;
+
+/// Map a quote verification failure to 422 for quote content verdicts and
+/// 503 for collateral/transport failures.
+pub fn classify_quote_error(err: anyhow::Error) -> anyhow::Error {
+    if ra_tls::attestation::quote_is_verdict(&err) {
+        err.context("invalid quote").with_code(CODE_UNPROCESSABLE)
+    } else {
+        err.context("quote verification unavailable")
+            .with_code(CODE_UNAVAILABLE)
+    }
+}
 
 /// A pRPC call failed with an HTTP status other than 200.
 #[derive(Debug, Clone, Copy)]
@@ -577,5 +601,21 @@ mod client_attestation_tests {
         let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
         let bad = ClientAttestation::new(cert.der().to_vec(), key.public_key_der(), verifier);
         assert!(bad.resolve().await.is_err());
+    }
+
+    #[test]
+    fn classify_quote_error_maps_verdict_to_422_and_other_to_503() {
+        let verdict = anyhow::Error::new(ra_tls::attestation::QuoteVerdict::new(anyhow::anyhow!(
+            "bad report_data"
+        )));
+        assert_eq!(
+            super::code_of(&super::classify_quote_error(verdict)),
+            Some(super::CODE_UNPROCESSABLE)
+        );
+        let transient = anyhow::anyhow!("pccs timeout");
+        assert_eq!(
+            super::code_of(&super::classify_quote_error(transient)),
+            Some(super::CODE_UNAVAILABLE)
+        );
     }
 }

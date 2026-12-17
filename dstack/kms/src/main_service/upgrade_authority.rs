@@ -14,11 +14,11 @@ use dstack_types::authorization;
 pub(crate) use dstack_types::authorization::AuthorizationOperation as Operation;
 use http_client::prpc::PrpcClient;
 use moka::future::Cache;
-use ra_rpc::{ErrorExt, CODE_UNAVAILABLE};
+use ra_rpc::{ErrorExt, ResultExt, CODE_UNAVAILABLE};
 use ra_tls::attestation::{AttestationVerifier, VerifiedAttestation, VersionedAttestation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// The KMS `bootAuth` payload. This is the verifier's `PolicyBootInfo` — the one
@@ -260,7 +260,7 @@ async fn sev_snp_tcb_requirements(
         .get_or_init(|| short_lived_cache(1))
         .try_get_with(url.to_string(), fetch)
         .await
-        .map_err(|err: Arc<anyhow::Error>| preserve_status(err.as_ref()))
+        .map_err(ra_rpc::from_shared)
 }
 
 async fn http_get<R: DeserializeOwned>(url: &str, timeout: Duration) -> Result<R> {
@@ -293,40 +293,28 @@ fn quoted_body(body: &str) -> &str {
     &body[..body.floor_char_boundary(MAX_QUOTED_BODY_BYTES)]
 }
 
-pub(super) fn preserve_status(source: &anyhow::Error) -> anyhow::Error {
-    let wrapped = anyhow!("{source:#}");
-    match ra_rpc::code_of(source) {
-        Some(code) => wrapped.with_code(code),
-        None => wrapped,
-    }
-}
-
 async fn send_request<R: DeserializeOwned>(req: reqwest::RequestBuilder, url: &str) -> Result<R> {
     static USER_AGENT: &str = concat!("dstack-kms/", env!("CARGO_PKG_VERSION"));
-    let response = match req.header("User-Agent", USER_AGENT).send().await {
-        Ok(response) => response,
-        Err(err) => {
-            return Err(
-                anyhow!("auth api {url} request failed: {err:#}").with_code(CODE_UNAVAILABLE)
-            );
-        }
-    };
+    let response = req
+        .header("User-Agent", USER_AGENT)
+        .send()
+        .await
+        .with_context(|| format!("auth api {url} request failed"))
+        .with_code(CODE_UNAVAILABLE)?;
     let status = response.status();
-    let body = match response.text().await {
-        Ok(body) => body,
-        Err(err) => {
-            return Err(
-                anyhow!("auth api {url} request failed: {err:#}").with_code(CODE_UNAVAILABLE)
-            );
-        }
-    };
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("auth api {url} request failed"))
+        .with_code(CODE_UNAVAILABLE)?;
     let short_body = quoted_body(&body);
     if !status.is_success() {
         let err = anyhow!("auth api {url} returned {status}: {short_body}");
-        if status.is_server_error() {
-            return Err(err.with_code(CODE_UNAVAILABLE));
-        }
-        return Err(err);
+        return Err(if status.is_server_error() {
+            err.with_code(CODE_UNAVAILABLE)
+        } else {
+            err
+        });
     }
     serde_json::from_str(&body).with_context(|| {
         format!("failed to decode response from {url}, status={status}, body={short_body}")

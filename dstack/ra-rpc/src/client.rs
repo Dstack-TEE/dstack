@@ -4,7 +4,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::RpcStatusError;
 use prpc::{
@@ -245,10 +245,10 @@ impl RequestClient for RaClient {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(anyhow!(RpcStatusError {
+            return Err(RpcStatusError {
                 status: status.as_u16(),
             })
-            .context(format!("Request failed with status={status}, error={body}")));
+            .with_context(|| format!("Request failed with status={status}, error={body}"));
         }
         let body = response
             .bytes()

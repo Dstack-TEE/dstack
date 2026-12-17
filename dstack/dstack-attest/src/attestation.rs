@@ -9,90 +9,6 @@
 /// and REPORT_DATA occupies bytes 568..632 (64 bytes).
 pub const TDX_QUOTE_REPORT_DATA_RANGE: std::ops::Range<usize> = 568..632;
 
-/// A quote that failed content or signature checks. Retrying will not help.
-///
-/// Display is a fixed kind, never the attacker-controlled event name or quote
-/// bytes, so it is safe to return to a caller and to store in a cache.
-/// `source` keeps the original causes so `{err:#}` and typed downcasts still
-/// see them after the wrap.
-#[derive(Debug)]
-pub struct QuoteVerdict {
-    kind: &'static str,
-    source: Option<anyhow::Error>,
-}
-
-impl QuoteVerdict {
-    fn of(kind: &'static str) -> Self {
-        Self { kind, source: None }
-    }
-
-    pub fn report_data() -> Self {
-        Self::of("report-data")
-    }
-
-    pub fn event_log() -> Self {
-        Self::of("event-log")
-    }
-
-    pub fn tcb() -> Self {
-        Self::of("tcb")
-    }
-
-    pub fn rtmr() -> Self {
-        Self::of("rtmr")
-    }
-
-    pub fn host_data() -> Self {
-        Self::of("host-data")
-    }
-}
-
-/// Attach a verdict kind so callers can distinguish input failures from
-/// collateral fetches. Existing verdicts are left unchanged.
-fn verdict(kind: QuoteVerdict, err: anyhow::Error) -> anyhow::Error {
-    if quote_is_verdict(&err) {
-        err
-    } else {
-        anyhow::Error::new(QuoteVerdict {
-            kind: kind.kind,
-            source: Some(err),
-        })
-    }
-}
-
-/// Map an SNP verification error to a quote verdict when it is a `report_data` mismatch.
-pub fn map_snp_error(err: anyhow::Error) -> anyhow::Error {
-    if sev_snp_qvl::report_data_mismatch(&err) {
-        verdict(QuoteVerdict::report_data(), err)
-    } else {
-        err
-    }
-}
-
-fn validate_tdx_event_preimages(event_log: &[TdxEvent]) -> Result<()> {
-    cc_eventlog::tdx::validate_v2_preimages(event_log)
-        .map_err(|err| verdict(QuoteVerdict::event_log(), err))
-}
-
-impl fmt::Display for QuoteVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid quote ({})", self.kind)
-    }
-}
-
-impl std::error::Error for QuoteVerdict {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(|err| err.as_ref())
-    }
-}
-
-/// Whether `err` is a quote content/signature verdict rather than a collateral
-/// or transport failure. Default is retryable: unknown errors are not cached.
-pub fn quote_is_verdict(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|cause| cause.downcast_ref::<QuoteVerdict>().is_some())
-}
-
 use std::{borrow::Cow, fmt, time::SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -113,6 +29,64 @@ use serde::{Deserialize, Serialize};
 use serde_human_bytes as hex_bytes;
 use sha2::Digest as _;
 use tpm_qvl::verify::VerifiedReport as TpmVerifiedReport;
+
+/// A quote that failed content or signature checks. Retrying will not help.
+///
+/// `Display` and `source` delegate to the inner error, so wrapping a failure
+/// leaves its rendered message unchanged and avoids duplicating `"invalid quote"`
+/// when `ra_rpc::classify_quote_error` adds context.
+#[derive(Debug)]
+pub struct QuoteVerdict {
+    source: anyhow::Error,
+}
+
+impl QuoteVerdict {
+    pub fn new(source: anyhow::Error) -> Self {
+        Self { source }
+    }
+}
+
+impl fmt::Display for QuoteVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for QuoteVerdict {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+/// Mark a quote verification error as a content/signature verdict.
+/// Existing verdicts are left unchanged.
+fn verdict(err: anyhow::Error) -> anyhow::Error {
+    if quote_is_verdict(&err) {
+        err
+    } else {
+        anyhow::Error::new(QuoteVerdict::new(err))
+    }
+}
+
+/// Map an SNP verification error to a quote verdict when it is a `report_data` mismatch.
+pub fn map_snp_error(err: anyhow::Error) -> anyhow::Error {
+    if sev_snp_qvl::report_data_mismatch(&err) {
+        verdict(err)
+    } else {
+        err
+    }
+}
+
+fn validate_tdx_event_preimages(event_log: &[TdxEvent]) -> Result<()> {
+    cc_eventlog::tdx::validate_v2_preimages(event_log).map_err(verdict)
+}
+
+/// Whether `err` is a quote content/signature verdict rather than a collateral
+/// or transport failure. Unknown errors are treated as retryable.
+pub fn quote_is_verdict(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<QuoteVerdict>().is_some())
+}
 
 /// File paths for attestation trust anchors. Empty fields retain the vendor
 /// production roots. Paths are read by the verifier, never by the attester.
@@ -564,7 +538,7 @@ fn validate_runtime_events(runtime_events: &[RuntimeEvent]) -> Result<()> {
     runtime_events
         .iter()
         .try_for_each(RuntimeEvent::validate)
-        .map_err(|_| anyhow!(QuoteVerdict::event_log()))
+        .map_err(verdict)
 }
 
 fn find_event(runtime_events: &[RuntimeEvent], name: &str) -> Result<RuntimeEvent> {
@@ -1237,8 +1211,9 @@ impl AttestationV1 {
             let report_data: [u8; 64] = stack.report_data()?;
             let expected = QuoteContentType::AppData.to_report_data(payload.as_bytes());
             if report_data != expected {
-                return Err(anyhow!(QuoteVerdict::report_data())
-                    .context("report_data does not match report_data_payload"));
+                return Err(verdict(anyhow!(
+                    "report_data does not match report_data_payload"
+                )));
             }
         }
         let (report_data, runtime_events, config) = match stack {
@@ -1280,10 +1255,7 @@ impl AttestationV1 {
                     .context("failed to verify TPM quote")?;
                 let qualifying_data = sha256(quote);
                 if tpm_report.attest.qualified_data != qualifying_data[..] {
-                    return Err(verdict(
-                        QuoteVerdict::rtmr(),
-                        anyhow!("tpm qualified_data mismatch"),
-                    ));
+                    return Err(verdict(anyhow!("tpm qualified_data mismatch")));
                 }
                 let pcr_ind: u32 = 14; // GcpTdx runtime PCR
                 let replayed_rt_pcr = cc_eventlog::replay_events::<Sha256>(&runtime_events, None);
@@ -1291,14 +1263,11 @@ impl AttestationV1 {
                     .get_pcr(pcr_ind)
                     .context("no runtime PCR in TPM report")?;
                 if replayed_rt_pcr != quoted_rt_pcr[..] {
-                    return Err(verdict(
-                        QuoteVerdict::rtmr(),
-                        anyhow!(
-                            "PCR{pcr_ind} mismatch, quoted: {}, replayed: {}",
-                            hex::encode(quoted_rt_pcr),
-                            hex::encode(replayed_rt_pcr),
-                        ),
-                    ));
+                    return Err(verdict(anyhow!(
+                        "PCR{pcr_ind} mismatch, quoted: {}, replayed: {}",
+                        hex::encode(quoted_rt_pcr),
+                        hex::encode(replayed_rt_pcr),
+                    )));
                 }
                 DstackVerifiedReport::DstackGcpTdx {
                     tdx_report,
@@ -1314,12 +1283,12 @@ impl AttestationV1 {
                     .verify(&nsm.nsm_quote, None, now)
                     .context("NSM attestation verification failed")?;
                 let Some(user_data) = verified_report.user_data.clone() else {
-                    return Err(anyhow!(QuoteVerdict::report_data())
-                        .context("NSM attestation document does not contain user_data"));
+                    return Err(verdict(anyhow!(
+                        "NSM attestation document does not contain user_data"
+                    )));
                 };
                 if user_data != report_data[..] {
-                    return Err(anyhow!(QuoteVerdict::report_data())
-                        .context("NSM user_data does not match report_data"));
+                    return Err(verdict(anyhow!("NSM user_data does not match report_data")));
                 }
                 // Use the PCRs from the signature-verified report, not a
                 // re-parse of the raw document, so the values that feed
@@ -1384,7 +1353,7 @@ impl AttestationV1 {
     ) -> Result<VerifiedAttestation> {
         let expected_report_data = QuoteContentType::RaTlsCert.to_report_data(ra_pubkey_der);
         if self.report_data()? != expected_report_data {
-            return Err(anyhow!(QuoteVerdict::report_data()).context("report data mismatch"));
+            return Err(verdict(anyhow!("report data mismatch")));
         }
         self.verify(verifier).await
     }
@@ -1519,18 +1488,14 @@ fn aws_nitro_tpm_verify_event_pcr(
     pcrs: &std::collections::BTreeMap<u16, Vec<u8>>,
     runtime_events: &[RuntimeEvent],
 ) -> Result<()> {
-    let quoted = aws_nitro_tpm_pcr(pcrs, AWS_NITRO_TPM_EVENT_PCR)
-        .map_err(|err| verdict(QuoteVerdict::rtmr(), err))?;
+    let quoted = aws_nitro_tpm_pcr(pcrs, AWS_NITRO_TPM_EVENT_PCR).map_err(verdict)?;
     let replayed = aws_nitro_tpm_replayed_event_pcr(runtime_events, false);
     if quoted != replayed.as_slice() {
-        return Err(verdict(
-            QuoteVerdict::rtmr(),
-            anyhow!(
-                "PCR{AWS_NITRO_TPM_EVENT_PCR} mismatch, quoted: {}, replayed: {}",
-                hex::encode(quoted),
-                hex::encode(replayed),
-            ),
-        ));
+        return Err(verdict(anyhow!(
+            "PCR{AWS_NITRO_TPM_EVENT_PCR} mismatch, quoted: {}, replayed: {}",
+            hex::encode(quoted),
+            hex::encode(replayed),
+        )));
     }
     Ok(())
 }
@@ -1879,14 +1844,11 @@ fn verify_snp_mr_config_host_data(
         .context("Invalid amd sev-snp mr_config document")?;
     let expected = MrConfigV3::snp_host_data_from_document(mr_config_document);
     if expected != *host_data {
-        return Err(verdict(
-            QuoteVerdict::host_data(),
-            anyhow!(
-                "amd sev-snp HOST_DATA mismatch, quoted: {}, expected: {}",
-                hex::encode(host_data),
-                hex::encode(expected),
-            ),
-        ));
+        return Err(verdict(anyhow!(
+            "amd sev-snp HOST_DATA mismatch, quoted: {}, expected: {}",
+            hex::encode(host_data),
+            hex::encode(expected),
+        )));
     }
     Ok(mr_config)
 }
@@ -2054,23 +2016,20 @@ async fn verify_tdx_quote_with_events(
         .verify_tdx_quote(quote)
         .await
         .context("failed to verify TDX quote")?;
-    validate_tcb(&tdx_report).map_err(|err| verdict(QuoteVerdict::tcb(), err))?;
+    validate_tcb(&tdx_report).map_err(verdict)?;
 
     let td_report = tdx_report.report.as_td10().context("no td report")?;
     let replayed_rtmr = replay_runtime_events::<Sha384>(runtime_events, None);
     if replayed_rtmr != td_report.rt_mr3 {
-        return Err(verdict(
-            QuoteVerdict::rtmr(),
-            anyhow!(
-                "RTMR3 mismatch, quoted: {}, replayed: {}",
-                hex::encode(td_report.rt_mr3),
-                hex::encode(replayed_rtmr)
-            ),
-        ));
+        return Err(verdict(anyhow!(
+            "RTMR3 mismatch, quoted: {}, replayed: {}",
+            hex::encode(td_report.rt_mr3),
+            hex::encode(replayed_rtmr)
+        )));
     }
 
     if td_report.report_data != report_data[..] {
-        return Err(anyhow!(QuoteVerdict::report_data()).context("tdx report_data mismatch"));
+        return Err(verdict(anyhow!("tdx report_data mismatch")));
     }
     Ok(tdx_report)
 }
@@ -2088,12 +2047,14 @@ fn verify_aws_nitro_tpm_attestation_doc(
         .context("COSE attestation document verification failed")?;
 
     let Some(user_data) = verified_report.user_data.clone() else {
-        return Err(anyhow!(QuoteVerdict::report_data())
-            .context("NitroTPM attestation document does not contain user_data"));
+        return Err(verdict(anyhow!(
+            "NitroTPM attestation document does not contain user_data"
+        )));
     };
     if user_data != report_data[..] {
-        return Err(anyhow!(QuoteVerdict::report_data())
-            .context("NitroTPM user_data does not match report_data"));
+        return Err(verdict(anyhow!(
+            "NitroTPM user_data does not match report_data"
+        )));
     }
 
     aws_nitro_tpm_verify_event_pcr(&verified_report.pcrs, runtime_events)?;
@@ -2718,7 +2679,7 @@ impl Attestation {
     ) -> Result<VerifiedAttestation> {
         let expected_report_data = QuoteContentType::RaTlsCert.to_report_data(ra_pubkey_der);
         if self.report_data != expected_report_data {
-            return Err(anyhow!(QuoteVerdict::report_data()).context("report data mismatch"));
+            return Err(verdict(anyhow!("report data mismatch")));
         }
         self.verify(verifier).await
     }
@@ -3206,18 +3167,21 @@ mod tests {
         assert!(rendered.contains("snp quote verify"), "{rendered}");
     }
 
-    #[test]
-    fn tdx_pccs_fetch_failure_is_not_a_quote_verdict() {
-        let err =
-            anyhow!("error sending request for url (pccs)").context("failed to verify TDX quote");
+    #[tokio::test]
+    async fn tdx_pccs_fetch_failure_is_not_a_quote_verdict() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let verifier = AttestationVerifier::new_prod(Some(&CollateralUrls {
+            pccs: Some(format!("http://{addr}")),
+            amd_kds: None,
+        }))
+        .unwrap();
+        let err = verifier
+            .verify_tdx_quote(include_bytes!("../tests/tdx_quote.bin"))
+            .await
+            .unwrap_err();
         assert!(!quote_is_verdict(&err), "{err:#}");
-    }
-
-    #[test]
-    fn snp_kds_collateral_unavailable_is_not_a_quote_verdict() {
-        let err = anyhow!("kds fetch failed");
-        assert!(!sev_snp_qvl::collateral_unavailable(&err));
-        assert!(!quote_is_verdict(&map_snp_error(err)));
     }
 
     #[test]

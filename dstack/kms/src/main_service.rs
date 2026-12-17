@@ -24,12 +24,10 @@ use moka::future::Cache;
 use p256::pkcs8::DecodePrivateKey;
 use ra_rpc::{
     CallContext, ClientAttestation, ErrorExt, RemoteEndpoint, RpcCall, CODE_FORBIDDEN,
-    CODE_UNAVAILABLE, CODE_UNPROCESSABLE,
+    CODE_UNAVAILABLE,
 };
 use ra_tls::{
-    attestation::{
-        quote_is_verdict, resolve_vm_config, AttestationVerifier, TeeVariant, VerifiedAttestation,
-    },
+    attestation::{resolve_vm_config, AttestationVerifier, TeeVariant, VerifiedAttestation},
     cert::{CaCert, CertRequest, CertSigningRequestV1, CertSigningRequestV2, Csr},
     kdf,
     rcgen::KeyPair,
@@ -407,7 +405,7 @@ impl KmsState {
         self.app_epochs
             .try_get_with(app_id.to_vec(), self.config.auth_api.app_epoch(app_id))
             .await
-            .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))
+            .map_err(ra_rpc::from_shared)
     }
 
     /// Legacy `signature` is epoch-stable. `signature_v1` is signed here so a
@@ -570,8 +568,11 @@ impl KmsState {
         requested: Option<u32>,
     ) -> Result<u32> {
         if !result.authorized {
-            return Err(anyhow!("Authorization denied: {}", result.rejection_reason)
-                .with_code(CODE_FORBIDDEN));
+            ra_rpc::bail!(
+                CODE_FORBIDDEN,
+                "Authorization denied: {}",
+                result.rejection_reason
+            );
         }
         let current = if self.config.auth_api.is_dev() {
             self.keyring.latest()
@@ -971,11 +972,11 @@ fn ensure_ticket_presented(
             .rejection_reason
             .eq_ignore_ascii_case("invalid launch ticket")
     {
-        return Err(anyhow!(
+        ra_rpc::bail!(
+            CODE_FORBIDDEN,
             "Authorization denied: {}: no launch ticket was presented; {hint}",
             response.rejection_reason
-        )
-        .with_code(CODE_FORBIDDEN));
+        );
     }
     Ok(())
 }
@@ -1005,59 +1006,51 @@ fn ensure_key_release_allowed(boot_info: &BootInfo, policy: KeyReleasePolicy) ->
     }
 }
 
-/// 422 only for dstack-side quote content. PCCS/KDS/collateral stay 503.
-fn classify_quote_error(err: anyhow::Error) -> anyhow::Error {
-    if quote_is_verdict(&err) {
-        err.context("invalid quote").with_code(CODE_UNPROCESSABLE)
-    } else {
-        err.context("quote verification unavailable")
-            .with_code(CODE_UNAVAILABLE)
-    }
-}
-
 impl RpcHandler {
     async fn ensure_self_allowed(&self, operation: Operation) -> Result<u32> {
-        async {
-            if !self.state.config.enforce_self_authorization {
-                let epoch = self.state.current_epoch_from_info().await?;
-                self.state.ensure_rpc_ca(epoch)?;
-                return Ok(epoch);
-            }
-            let boot_info = self
-                .state
-                .self_boot_info
-                .try_get_with(
-                    (),
-                    local_kms_boot_info(
-                        &self.state.config.auth_api,
-                        &self.state.attestation_verifier,
-                    ),
-                )
-                .await
-                .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))
-                .context("Failed to load cached self boot info")?;
-            let response = self
-                .state
-                .self_allowed
-                .try_get_with(operation, async {
-                    let response = self
-                        .state
-                        .config
-                        .auth_api
-                        .authorize_kms(&boot_info, operation, None, "")
-                        .await
-                        .context("Failed to call self KMS auth check")?;
-                    let epoch = self.state.authorized_epoch(&response, None)?;
-                    self.state.ensure_rpc_ca(epoch)?;
-                    Ok::<_, anyhow::Error>(response)
-                })
-                .await
-                .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))?;
-            let epoch = self.state.authorized_epoch(&response, None)?;
-            Ok(epoch)
+        self.ensure_self_allowed_inner(operation)
+            .await
+            .map_err(map_self_auth_denial)
+    }
+
+    async fn ensure_self_allowed_inner(&self, operation: Operation) -> Result<u32> {
+        if !self.state.config.enforce_self_authorization {
+            let epoch = self.state.current_epoch_from_info().await?;
+            self.state.ensure_rpc_ca(epoch)?;
+            return Ok(epoch);
         }
-        .await
-        .map_err(map_self_auth_denial)
+        let boot_info = self
+            .state
+            .self_boot_info
+            .try_get_with(
+                (),
+                local_kms_boot_info(
+                    &self.state.config.auth_api,
+                    &self.state.attestation_verifier,
+                ),
+            )
+            .await
+            .map_err(ra_rpc::from_shared)
+            .context("Failed to load cached self boot info")?;
+        let response = self
+            .state
+            .self_allowed
+            .try_get_with(operation, async {
+                let response = self
+                    .state
+                    .config
+                    .auth_api
+                    .authorize_kms(&boot_info, operation, None, "")
+                    .await
+                    .context("Failed to call self KMS auth check")?;
+                let epoch = self.state.authorized_epoch(&response, None)?;
+                self.state.ensure_rpc_ca(epoch)?;
+                Ok::<_, anyhow::Error>(response)
+            })
+            .await
+            .map_err(ra_rpc::from_shared)?;
+        let epoch = self.state.authorized_epoch(&response, None)?;
+        Ok(epoch)
     }
 
     async fn ensure_attested(&self) -> Result<&VerifiedAttestation> {
@@ -1273,7 +1266,7 @@ impl KmsRpc for RpcHandler {
                         .await
                 })
                 .await
-                .map_err(|err| upgrade_authority::preserve_status(err.as_ref()))?;
+                .map_err(ra_rpc::from_shared)?;
             self.state
                 .sign_env_pubkey_response(root, &request.app_id, cached)
         }
@@ -1399,16 +1392,13 @@ impl KmsRpc for RpcHandler {
             }
             _ => bail!("Unsupported API version: {}", request.api_version),
         };
-        let attestation = match csr
+        let attestation = csr
             .attestation
             .clone()
             .into_v1()
             .verify_with_ra_pubkey(&csr.pubkey, &self.state.attestation_verifier)
             .await
-        {
-            Ok(verified) => verified,
-            Err(err) => return Err(classify_quote_error(err)),
-        };
+            .map_err(ra_rpc::classify_quote_error)?;
         let cached = self.self_allowed_cached(Operation::KmsServe);
         self.ensure_self_allowed(Operation::KmsServe)
             .await
