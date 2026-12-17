@@ -4,11 +4,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt::Display, net::SocketAddr, path::PathBuf};
+use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use prpc::{codec::encode_message_to_vec, server::Service as PrpcService};
-use ra_tls::attestation::{AppInfo, VersionedAttestation};
+use ra_tls::attestation::{AppInfo, AttestationVerifier};
 use tracing::{error, info};
 
 pub use ra_tls::attestation::{Attestation, VerifiedAttestation};
@@ -60,63 +60,83 @@ pub enum RemoteEndpoint {
     Other(String),
 }
 
-/// RA-TLS client-certificate attestation that has not been verified yet.
+/// RA-TLS client-certificate attestation verified on demand.
 ///
-/// Quote verification talks to PCCS. Handlers that do not read the client
-/// quote should leave this unverified; key-release RPCs verify on demand.
-#[derive(Clone)]
-pub struct PendingAttestation {
-    attestation: VersionedAttestation,
-    pubkey: Vec<u8>,
+/// Quote verification talks to PCCS/KDS, so handlers that do not read the
+/// client quote leave this unverified. Successful verification is cached for the
+/// lifetime of the request; failures are not cached.
+#[derive(Clone, Default)]
+pub struct ClientAttestation(Option<Arc<ClientAttestationInner>>);
+
+struct ClientAttestationInner {
+    source: Option<PendingCert>,
+    verified: tokio::sync::OnceCell<Option<VerifiedAttestation>>,
 }
 
-impl PendingAttestation {
-    pub fn new(attestation: VersionedAttestation, pubkey: Vec<u8>) -> Self {
-        Self {
-            attestation,
-            pubkey,
-        }
+struct PendingCert {
+    cert_der: Vec<u8>,
+    pubkey: Vec<u8>,
+    verifier: Arc<AttestationVerifier>,
+}
+
+impl ClientAttestation {
+    pub fn new(cert_der: Vec<u8>, pubkey: Vec<u8>, verifier: Arc<AttestationVerifier>) -> Self {
+        Self(Some(Arc::new(ClientAttestationInner {
+            source: Some(PendingCert {
+                cert_der,
+                pubkey,
+                verifier,
+            }),
+            verified: tokio::sync::OnceCell::new(),
+        })))
     }
 
-    pub fn pubkey(&self) -> &[u8] {
-        &self.pubkey
+    pub fn from_verified(verified: VerifiedAttestation) -> Self {
+        let cell = tokio::sync::OnceCell::new();
+        let _ = cell.set(Some(verified));
+        Self(Some(Arc::new(ClientAttestationInner {
+            source: None,
+            verified: cell,
+        })))
     }
 
-    pub fn attestation(&self) -> &VersionedAttestation {
-        &self.attestation
+    /// Decode and verify the client certificate's attestation on first call,
+    /// caching a successful result for the lifetime of this request.
+    pub async fn resolve(&self) -> Result<Option<&VerifiedAttestation>> {
+        let Some(inner) = &self.0 else {
+            return Ok(None);
+        };
+        let verified = inner
+            .verified
+            .get_or_try_init(|| async {
+                let Some(source) = &inner.source else {
+                    return Ok(None);
+                };
+                let Some(attestation) =
+                    ra_tls::attestation::from_der(&source.cert_der).context("invalid quote")?
+                else {
+                    return Ok(None);
+                };
+                let verified = attestation
+                    .into_v1()
+                    .verify_with_ra_pubkey(&source.pubkey, &source.verifier)
+                    .await
+                    .context("invalid quote")?;
+                Ok::<_, anyhow::Error>(Some(verified))
+            })
+            .await?;
+        Ok(verified.as_ref())
     }
 }
 
 #[derive(Clone, bon::Builder)]
 pub struct CallContext<'a, State> {
     pub state: &'a State,
-    pub attestation: Option<VerifiedAttestation>,
-    pub pending_attestation: Option<PendingAttestation>,
+    #[builder(default)]
+    pub attestation: ClientAttestation,
     pub remote_endpoint: Option<RemoteEndpoint>,
-    cert_app_id: Option<Vec<u8>>,
-    cert_app_info: Option<AppInfo>,
-}
-
-impl<'a, State> CallContext<'a, State> {
-    /// App id from the client certificate.
-    ///
-    /// Hidden while a quote is pending verification (lazy KMS path). A
-    /// KMS-issued cert with no quote still exposes the extension, which
-    /// gateway RegisterCvm needs.
-    pub fn remote_app_id(&self) -> Option<&[u8]> {
-        if self.pending_attestation.is_some() && self.attestation.is_none() {
-            return None;
-        }
-        self.cert_app_id.as_deref()
-    }
-
-    /// App info from the client certificate. Same rule as [`Self::remote_app_id`].
-    pub fn remote_app_info(&self) -> Option<&AppInfo> {
-        if self.pending_attestation.is_some() && self.attestation.is_none() {
-            return None;
-        }
-        self.cert_app_info.as_ref()
-    }
+    pub remote_app_id: Option<Vec<u8>>,
+    pub remote_app_info: Option<AppInfo>,
 }
 
 /// An RPC error carrying a status code, so a failure can be reported as
@@ -486,65 +506,58 @@ mod coded_error_tests {
 }
 
 #[cfg(test)]
-mod pending_attestation_tests {
-    use super::{CallContext, PendingAttestation};
-    use ra_tls::attestation::{AppInfo, Attestation, AttestationQuote, TdxQuote};
+mod client_attestation_tests {
+    use super::ClientAttestation;
+    use ra_tls::{
+        attestation::{Attestation, AttestationQuote, AttestationVerifier, TdxQuote},
+        cert::CertRequest,
+        rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256},
+    };
+    use std::sync::Arc;
 
-    fn pending_quote() -> PendingAttestation {
-        PendingAttestation::new(
-            Attestation {
-                quote: AttestationQuote::DstackTdx(TdxQuote {
-                    quote: vec![],
-                    event_log: vec![],
-                }),
-                runtime_events: vec![],
-                report_data: [0; 64],
-                config: String::new(),
-                report: (),
-            }
-            .into_versioned(),
-            vec![],
-        )
+    #[tokio::test]
+    async fn resolve_returns_none_without_cert_or_extension() {
+        assert!(ClientAttestation::default()
+            .resolve()
+            .await
+            .unwrap()
+            .is_none());
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = CertRequest::builder()
+            .subject("plain-cert")
+            .key(&key)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let att = ClientAttestation::new(cert.der().to_vec(), key.public_key_der(), verifier);
+        assert!(att.resolve().await.unwrap().is_none());
     }
 
-    fn cert_app_info() -> AppInfo {
-        AppInfo {
-            app_id: vec![1, 2, 3],
-            compose_hash: vec![],
-            instance_id: vec![],
-            device_id: vec![],
-            mr_system: [0; 32],
-            mr_aggregated: [0; 32],
-            os_image_hash: vec![],
-            key_provider_info: vec![],
-            init_script_hashes: None,
+    #[tokio::test]
+    async fn resolve_rejects_bad_quote() {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let bad_att = Attestation {
+            quote: AttestationQuote::DstackTdx(TdxQuote {
+                quote: vec![1, 2, 3],
+                event_log: vec![],
+            }),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
         }
-    }
-
-    #[test]
-    fn kms_issued_cert_app_id_is_visible_without_a_quote() {
-        let ctx = CallContext {
-            state: &(),
-            attestation: None,
-            pending_attestation: None,
-            remote_endpoint: None,
-            cert_app_id: Some(vec![1, 2, 3]),
-            cert_app_info: None,
-        };
-        assert_eq!(ctx.remote_app_id(), Some(&[1, 2, 3][..]));
-    }
-
-    #[test]
-    fn pending_quote_hides_cert_app_identity() {
-        let ctx = CallContext {
-            state: &(),
-            attestation: None,
-            pending_attestation: Some(pending_quote()),
-            remote_endpoint: None,
-            cert_app_id: Some(vec![1, 2, 3]),
-            cert_app_info: Some(cert_app_info()),
-        };
-        assert!(ctx.remote_app_id().is_none());
-        assert!(ctx.remote_app_info().is_none());
+        .into_versioned();
+        let cert = CertRequest::builder()
+            .subject("bad-quote")
+            .key(&key)
+            .attestation(&bad_att)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let bad = ClientAttestation::new(cert.der().to_vec(), key.public_key_der(), verifier);
+        assert!(bad.resolve().await.is_err());
     }
 }

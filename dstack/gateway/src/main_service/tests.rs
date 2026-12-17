@@ -3083,4 +3083,49 @@ mod wg_key_proof_policy {
         );
         assert!(state.require_wg_key_proof());
     }
+
+    #[tokio::test]
+    async fn ca_issued_cert_with_bad_quote_reaches_non_attestation_gateway_rpc() {
+        use ra_tls::{
+            attestation::{Attestation, AttestationQuote, AttestationVerifier, TdxQuote},
+            cert::CertRequest,
+            rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256},
+        };
+
+        let state = create_test_state().await;
+        let cert_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let bad_att = Attestation {
+            quote: AttestationQuote::DstackTdx(TdxQuote {
+                quote: vec![1, 2, 3],
+                event_log: vec![],
+            }),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let cert = CertRequest::builder()
+            .subject("gateway-peer")
+            .key(&cert_key)
+            .attestation(&bad_att)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = std::sync::Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let client_att = ra_rpc::ClientAttestation::new(
+            cert.der().to_vec(),
+            cert_key.public_key_der(),
+            verifier,
+        );
+        let handler = RpcHandler::construct(
+            CallContext::builder()
+                .state(&state.proxy)
+                .attestation(client_att)
+                .remote_app_id(state.proxy.my_app_id.clone())
+                .build(),
+        )
+        .unwrap();
+        handler.ensure_from_gateway().unwrap();
+    }
 }

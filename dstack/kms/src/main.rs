@@ -231,8 +231,8 @@ async fn main() -> Result<()> {
         state.seed_auth_info(info).await;
     }
     state.spawn_auth_info_refresh();
-    let quote_verifier = QuoteVerifier::new_lazy(state.attestation_verifier());
-    let admin_quote_verifier = QuoteVerifier::new_lazy(state.attestation_verifier());
+    let quote_verifier = QuoteVerifier::new(state.attestation_verifier());
+    let admin_quote_verifier = QuoteVerifier::new(state.attestation_verifier());
     let mut rocket = rocket::custom(config::listener_figment(&figment, "guest")?)
         // Verify client certificates by their attestation rather than by issuer. The
         // certificates guests and onboarding mint from the temp CA today keep working
