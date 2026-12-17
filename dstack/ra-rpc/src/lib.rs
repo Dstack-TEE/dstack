@@ -66,8 +66,9 @@ pub enum RemoteEndpoint {
 /// client quote leave this unverified. Successful verification is cached for the
 /// lifetime of the request; failures are not cached.
 #[derive(Clone, Default)]
-pub struct ClientAttestation(Option<Arc<ClientAttestationInner>>);
+pub struct ClientAttestation(Arc<ClientAttestationInner>);
 
+#[derive(Default)]
 struct ClientAttestationInner {
     source: Option<PendingCert>,
     verified: tokio::sync::OnceCell<Option<VerifiedAttestation>>,
@@ -81,31 +82,27 @@ struct PendingCert {
 
 impl ClientAttestation {
     pub fn new(cert_der: Vec<u8>, pubkey: Vec<u8>, verifier: Arc<AttestationVerifier>) -> Self {
-        Self(Some(Arc::new(ClientAttestationInner {
+        Self(Arc::new(ClientAttestationInner {
             source: Some(PendingCert {
                 cert_der,
                 pubkey,
                 verifier,
             }),
-            verified: tokio::sync::OnceCell::new(),
-        })))
+            verified: Default::default(),
+        }))
     }
 
     pub fn from_verified(verified: VerifiedAttestation) -> Self {
-        let cell = tokio::sync::OnceCell::new();
-        let _ = cell.set(Some(verified));
-        Self(Some(Arc::new(ClientAttestationInner {
+        Self(Arc::new(ClientAttestationInner {
             source: None,
-            verified: cell,
-        })))
+            verified: tokio::sync::OnceCell::new_with(Some(Some(verified))),
+        }))
     }
 
     /// Decode and verify the client certificate's attestation on first call,
     /// caching a successful result for the lifetime of this request.
     pub async fn resolve(&self) -> Result<Option<&VerifiedAttestation>> {
-        let Some(inner) = &self.0 else {
-            return Ok(None);
-        };
+        let inner = &self.0;
         let verified = inner
             .verified
             .get_or_try_init(|| async {
