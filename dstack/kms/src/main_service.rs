@@ -443,13 +443,23 @@ struct AppKeys {
     k256_key: Vec<u8>,
     k256_signature: Vec<u8>,
     sealed_env_key: Vec<u8>,
+    sealed_env_xwing_key: Vec<u8>,
 }
 
-fn derive_sealed_env_key(root: &RootKeys, app_id: &[u8], app_epoch: u32) -> Result<[u8; 32]> {
+/// The SealedEnv receiver private key of `version`: the X25519 key of version 1
+/// or the X-Wing seed of version 2. The two are derived independently because
+/// the published version 1 public key does not resist a quantum attacker, so
+/// the version 2 key must not be computable from the version 1 key.
+fn derive_sealed_env_key(
+    root: &RootKeys,
+    app_id: &[u8],
+    app_epoch: u32,
+    version: u32,
+) -> Result<[u8; 32]> {
     ensure_app_id_len(app_id)?;
     let ca_secret = p256::SecretKey::from_pkcs8_der(root.ca.key.serialized_der())?;
     kdf::derive_key_with_salt(
-        b"dstack-sealed-env-v1",
+        format!("dstack-sealed-env-v{version}").as_bytes(),
         &ca_secret.to_bytes(),
         &[app_id, &app_epoch_context(app_epoch)],
         32,
@@ -483,13 +493,15 @@ fn derive_app_keys(
     let env_crypt_key = x25519_dalek::StaticSecret::from(env_crypt_key).to_bytes();
     let (k256_key, k256_signature) =
         derive_k256_key(&root.k256, app_id, app_epoch).context("Failed to derive app ecdsa key")?;
-    let sealed_env_key = derive_sealed_env_key(root, app_id, app_epoch)?.to_vec();
+    let sealed_env_key = derive_sealed_env_key(root, app_id, app_epoch, 1)?.to_vec();
+    let sealed_env_xwing_key = derive_sealed_env_key(root, app_id, app_epoch, 2)?.to_vec();
     Ok(AppKeys {
         disk_crypt_key: disk_crypt_key.to_vec(),
         env_crypt_key: env_crypt_key.to_vec(),
         k256_key: k256_key.to_bytes().to_vec(),
         k256_signature,
         sealed_env_key,
+        sealed_env_xwing_key,
     })
 }
 
@@ -1022,6 +1034,7 @@ impl KmsRpc for RpcHandler {
                 os_image_hash: boot_info.os_image_hash,
                 root_epoch,
                 sealed_env_key: keys.sealed_env_key,
+                sealed_env_xwing_key: keys.sealed_env_xwing_key,
                 app_epoch,
             })
         }
@@ -1097,14 +1110,19 @@ impl KmsRpc for RpcHandler {
             if app_epoch > current {
                 bail!("app epoch {app_epoch} is beyond the current app epoch {current}");
             }
-            let secret = derive_sealed_env_key(root, &request.app_id, app_epoch)?;
+            let secret = derive_sealed_env_key(root, &request.app_id, app_epoch, 1)?;
             let public_key =
                 x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .context("system time before UNIX epoch")?
                 .as_secs();
-            let xwing_public_key = sealed_env_xwing_public_key(&secret)?;
+            let xwing_public_key = sealed_env_xwing_public_key(&derive_sealed_env_key(
+                root,
+                &request.app_id,
+                app_epoch,
+                2,
+            )?)?;
             let sign = |version: &str, public_key: &[u8]| {
                 let message = [
                     &epoch.to_be_bytes()[..],
@@ -2058,13 +2076,18 @@ mod tests {
         let state = kms_state(dir.path(), "http://127.0.0.1:1");
         let root = state.epoch_root(0).unwrap();
         let app = [1; 20];
-        let sealed = derive_sealed_env_key(root, &app, 0).unwrap();
+        let sealed = derive_sealed_env_key(root, &app, 0, 1).unwrap();
         let app_keys = derive_app_keys(root, &app, &[2; 20], 0).unwrap();
         assert_eq!(sealed.as_slice(), app_keys.sealed_env_key);
+        assert_eq!(
+            derive_sealed_env_key(root, &app, 0, 2).unwrap().as_slice(),
+            app_keys.sealed_env_xwing_key
+        );
+        assert_ne!(app_keys.sealed_env_key, app_keys.sealed_env_xwing_key);
         assert_ne!(sealed.as_slice(), app_keys.env_crypt_key);
         assert_ne!(sealed.as_slice(), app_keys.disk_crypt_key);
-        assert_ne!(sealed, derive_sealed_env_key(root, &[3; 20], 0).unwrap());
-        assert!(derive_sealed_env_key(root, &[1; 19], 0).is_err());
+        assert_ne!(sealed, derive_sealed_env_key(root, &[3; 20], 0, 1).unwrap());
+        assert!(derive_sealed_env_key(root, &[1; 19], 0, 1).is_err());
     }
 
     #[test]
@@ -2093,6 +2116,7 @@ mod tests {
             assert_ne!(zero.disk_crypt_key, rotated.disk_crypt_key);
             assert_ne!(zero.env_crypt_key, rotated.env_crypt_key);
             assert_ne!(zero.sealed_env_key, rotated.sealed_env_key);
+            assert_ne!(zero.sealed_env_xwing_key, rotated.sealed_env_xwing_key);
             assert_ne!(zero.k256_key, rotated.k256_key);
         }
         assert_ne!(
@@ -2537,6 +2561,7 @@ mod tests {
                 derive_app_keys(root, &caller.app_id, &caller.instance_id, app_epoch).unwrap();
             assert_eq!(response.disk_crypt_key, expected.disk_crypt_key);
             assert_eq!(response.sealed_env_key, expected.sealed_env_key);
+            assert_eq!(response.sealed_env_xwing_key, expected.sealed_env_xwing_key);
             assert_eq!(response.k256_key, expected.k256_key);
 
             let [(_, self_check), (route, check)] = &requests[..] else {
@@ -2897,8 +2922,8 @@ mod tests {
         auth_requests(server);
         assert_eq!((response.root_epoch, response.app_epoch), (0, 1));
         let root = state.epoch_root(0).unwrap();
-        let secret = derive_sealed_env_key(root, &app_id, 1).unwrap();
-        assert_ne!(secret, derive_sealed_env_key(root, &app_id, 0).unwrap());
+        let secret = derive_sealed_env_key(root, &app_id, 1, 1).unwrap();
+        assert_ne!(secret, derive_sealed_env_key(root, &app_id, 0, 1).unwrap());
         let public_key =
             x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
         assert_eq!(response.public_key, public_key);
@@ -2919,7 +2944,9 @@ mod tests {
         // The recoverable signature is deterministic (RFC 6979).
         assert_eq!(response.signature, signature);
 
-        let xwing_public_key = sealed_env_xwing_public_key(&secret).unwrap();
+        let xwing_public_key =
+            sealed_env_xwing_public_key(&derive_sealed_env_key(root, &app_id, 1, 2).unwrap())
+                .unwrap();
         assert_eq!(xwing_public_key.len(), 1216);
         assert_eq!(response.xwing_public_key, xwing_public_key);
         let message = [
@@ -2963,7 +2990,7 @@ mod tests {
         let response = response.unwrap();
         assert_eq!(response.app_epoch, 0);
         let root = state.epoch_root(0).unwrap();
-        let secret = derive_sealed_env_key(root, &[0x11; 20], 0).unwrap();
+        let secret = derive_sealed_env_key(root, &[0x11; 20], 0, 1).unwrap();
         let public_key =
             x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes();
         assert_eq!(response.public_key, public_key);
@@ -2983,7 +3010,9 @@ mod tests {
             response.signature,
             signature(b"dstack-sealed-env-pubkey-v1").unwrap()
         );
-        let xwing_public_key = sealed_env_xwing_public_key(&secret).unwrap();
+        let xwing_public_key =
+            sealed_env_xwing_public_key(&derive_sealed_env_key(root, &[0x11; 20], 0, 2).unwrap())
+                .unwrap();
         assert_eq!(response.xwing_public_key, xwing_public_key);
         let message = [
             &0u32.to_be_bytes()[..],

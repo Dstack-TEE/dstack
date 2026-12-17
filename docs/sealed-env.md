@@ -55,16 +55,20 @@ through either environment public-key endpoint. The response contains
 from KMS versions supporting SealedEnv version 2 also `xwing_public_key` and
 `xwing_signature`.
 
-For each app, the KMS derives the 32-byte receiver private key directly from
-that epoch's P-256 CA private scalar using HKDF-SHA256:
+For each app and version, the KMS derives a 32-byte receiver private key
+directly from that epoch's P-256 CA private scalar using HKDF-SHA256:
 
-- salt: ASCII `dstack-sealed-env-v1`;
+- salt: ASCII `dstack-sealed-env-v1` or `dstack-sealed-env-v2`;
 - IKM: the 32-byte P-256 private scalar;
 - info: the raw 20-byte app ID.
 
-`GetAppKey` returns it as `sealed_env_key` alongside the legacy key. Version 1
-uses it as the X25519 private key; version 2 uses the same 32 bytes as the
-X-Wing private key (seed), whose public key is 1216 bytes. The legacy
+`GetAppKey` returns them alongside the legacy key: `sealed_env_key`, the
+version 1 X25519 private key, and `sealed_env_xwing_key`, the version 2 X-Wing
+private key (seed), whose public key is 1216 bytes. The two keys are
+independent: a quantum attacker who recovers the version 1 key from its
+published public key learns nothing about the version 2 key. A guest whose KMS
+serves no `sealed_env_xwing_key` keeps re-sealing as version 1, and fails to boot
+from a version 2 envelope. The legacy
 key derivation remains unchanged at app epoch zero. `GetAppEnvEncryptPubKey`
 rejects nonzero app epochs; use `GetSealedEnvPubKey` after app rotation.
 

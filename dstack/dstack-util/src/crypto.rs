@@ -75,7 +75,7 @@ pub enum StreamRecipient<'a> {
 /// App keys a CVM holds to open a stream.
 pub struct StreamSecrets<'a> {
     pub env_crypt_key: &'a [u8],
-    pub sealed_env_key: &'a [u8],
+    pub sealed_env_xwing_key: &'a [u8],
     pub root_epoch: u32,
     pub app_epoch: u32,
 }
@@ -169,8 +169,8 @@ fn stream_decryptor(key: &StreamKey, secrets: &StreamSecrets<'_>) -> Result<Aes2
                 secrets.root_epoch,
                 secrets.app_epoch
             );
-            let secret = <XWing as hpke::Kem>::PrivateKey::from_bytes(secrets.sealed_env_key)
-                .map_err(|_| anyhow!("stream version 1 needs a 32-byte sealed env key"))?;
+            let secret = <XWing as hpke::Kem>::PrivateKey::from_bytes(secrets.sealed_env_xwing_key)
+                .map_err(|_| anyhow!("stream version 1 needs a 32-byte SealedEnv X-Wing key"))?;
             let enc = <XWing as hpke::Kem>::EncappedKey::from_bytes(enc)
                 .map_err(|_| anyhow!("invalid stream encapsulated key"))?;
             let context = hpke::setup_receiver::<AesGcm256, HkdfSha256, XWing>(
@@ -482,7 +482,7 @@ mod tests {
     fn secrets(secret: &[u8; 32], root_epoch: u32, app_epoch: u32) -> StreamSecrets<'_> {
         StreamSecrets {
             env_crypt_key: secret,
-            sealed_env_key: secret,
+            sealed_env_xwing_key: secret,
             root_epoch,
             app_epoch,
         }

@@ -2478,6 +2478,8 @@ pub struct AppKeys {
     pub env_crypt_key: Vec<u8>,
     #[serde(with = "hex_bytes", default)]
     pub sealed_env_key: Vec<u8>,
+    #[serde(with = "hex_bytes", default)]
+    pub sealed_env_xwing_key: Vec<u8>,
     #[serde(with = "hex_bytes")]
     pub k256_key: Vec<u8>,
     #[serde(with = "hex_bytes")]
@@ -2488,6 +2490,16 @@ pub struct AppKeys {
 }
 
 impl AppKeys {
+    /// The SealedEnv receiver private key of `version`; empty if the key
+    /// provider gave none.
+    pub fn sealed_env_secret(&self, version: u32) -> &[u8] {
+        match version {
+            1 => &self.sealed_env_key,
+            2 => &self.sealed_env_xwing_key,
+            _ => &[],
+        }
+    }
+
     pub fn app_epoch(&self) -> u32 {
         match self.key_provider {
             KeyProvider::Kms { app_epoch, .. } => app_epoch,
