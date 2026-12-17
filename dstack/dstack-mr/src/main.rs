@@ -17,13 +17,24 @@ usage:
   dstack-mr inspect-measurement [tdx|snp|gcp|aws] <measurement.cbor>
   dstack-mr tdx-measurement-cbor <image_dir>
   dstack-mr snp-measurement-cbor <image_dir>
-  dstack-mr gcp-measurement-cbor <uki_auth_hash_file>
+  dstack-mr gcp-measurement-cbor <uki_auth_hash_file> [<uki.efi> <disk.raw>]
   dstack-mr aws-measurement-cbor <pcr4_hex> <pcr7_hex> <pcr12_hex>
   dstack-mr tdx-measurement-hash <image_dir>
   dstack-mr snp-measurement-hash <image_dir>
 
 features:
   split-cbor-measurement-v3";
+
+/// The GPT header and partition entries of a dstack disk image lie well within
+/// its first MiB.
+const GCP_DISK_HEAD_SIZE: u64 = 1 << 20;
+
+fn read_head(path: &str, len: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    fs_err::File::open(path)?.take(len).read_to_end(&mut head)?;
+    Ok(head)
+}
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -73,9 +84,17 @@ fn main() -> Result<()> {
                 read_hex_file(&hash_file).context("failed to read GCP UKI Authenticode hash")?;
             let hash =
                 hex::decode(hash.trim()).context("GCP UKI Authenticode hash is not valid hex")?;
-            let cbor = dstack_types::GcpOsImageMeasurement::new(hash)
-                .map_err(anyhow::Error::msg)?
-                .to_cbor_vec();
+            let mut measurement =
+                dstack_types::GcpOsImageMeasurement::new(hash).map_err(anyhow::Error::msg)?;
+            if let Some(uki_path) = args.next() {
+                let disk_path = args.next().context(USAGE)?;
+                let uki = fs_err::read(&uki_path)?;
+                let disk_head = read_head(&disk_path, GCP_DISK_HEAD_SIZE)?;
+                let tdx = dstack_mr::gcp::image_measurement(&uki, &disk_head)
+                    .context("failed to compute GCP TDX RTMRs")?;
+                measurement = measurement.with_tdx(tdx).map_err(anyhow::Error::msg)?;
+            }
+            let cbor = measurement.to_cbor_vec();
             std::io::stdout()
                 .write_all(&cbor)
                 .context("failed to write GCP measurement CBOR")?;
