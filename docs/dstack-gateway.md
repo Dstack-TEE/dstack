@@ -239,14 +239,18 @@ handshakes until the updated record reaches them through sync. If the stored
 policy cannot be decoded, nodes use keys until it is overwritten.
 
 Every node needs a build that supports the key before the switch goes on. A
-node that predates it does not tell the CVM to use the key, but it carries a
-stored key forward, so its peers keep rendering a key the CVM no longer sets.
+node that predates it renders no key, so its tunnels to CVMs that use one fail.
 Each node therefore publishes its supported features at startup, and
 `SetWgPresharedKeyConfig` refuses to turn the switch on while any node in the
 cluster has not published support, naming those nodes. A node rolled back to
 an older build reads as unsupported again. The check runs only when the switch
 is turned on: before rolling a node back, or adding one on an older build,
 turn the switch off and let every CVM re-register.
+
+A CVM that registers through such a node anyway is told to run without a key,
+but the node carries the stored key forward in the instance record. The other
+nodes ignore the key in a record last written by a node without support, so
+they keep matching the CVM.
 
 The key is kept out of logs, the dashboard and the status, peer and debug
 RPCs. It is stored in the instance record in the replicated KV and in each

@@ -3403,6 +3403,65 @@ mod wg_preshared_key_policy {
         );
     }
 
+    /// A node without support drops the key the CVM sent but carries the
+    /// stored one forward, so a record it wrote last holds a key the CVM does
+    /// not use.
+    #[tokio::test]
+    async fn a_key_left_by_a_node_without_support_is_ignored() {
+        use crate::kv::{NodeData, NodeFeatures};
+
+        let state = create_test_state().await;
+        let kv = &state.kv_store;
+        let boot = |features| {
+            kv.sync_node(
+                kv.my_node_id(),
+                &NodeData {
+                    uuid: b"gw-uuid".to_vec(),
+                    url: "https://gw.example.com:9202".into(),
+                    wg_public_key: test_pubkey("gw"),
+                    wg_endpoint: String::new(),
+                    wg_ip: String::new(),
+                },
+            )
+            .unwrap();
+            if features {
+                kv.sync_node_features(&NodeFeatures::CURRENT).unwrap();
+            }
+        };
+        let rendered = || {
+            reload_instances_from_kv_store(&state.proxy, kv).unwrap();
+            state
+                .lock()
+                .generate_wg_config()
+                .unwrap()
+                .contains("PresharedKey")
+        };
+        state
+            .lock()
+            .new_client_by_id(
+                "carried",
+                "app",
+                &test_pubkey("carried"),
+                "",
+                Default::default(),
+            )
+            .unwrap();
+        let mut record = kv.load_all_instances().decoded["carried"].clone();
+        record.wg_preshared_key = Some(psk(4));
+
+        boot(false);
+        kv.sync_instance("carried", &record).unwrap();
+        assert_eq!(
+            kv.load_all_instances().decoded["carried"].wg_preshared_key,
+            None
+        );
+        assert!(!rendered());
+
+        boot(true);
+        kv.sync_instance("carried", &record).unwrap();
+        assert!(rendered());
+    }
+
     /// A record without a key encodes as before, so older builds and the
     /// records they wrote see no difference.
     #[test]

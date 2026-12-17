@@ -785,10 +785,21 @@ trait GetPutCodec {
         &self,
         prefix: &str,
     ) -> impl Iterator<Item = T>;
-    fn iter_decoded_strict<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        prefix: &str,
-    ) -> impl Iterator<Item = (String, Result<T>)>;
+}
+
+fn nodes_without_wg_preshared_keys(state: &NodeState) -> Vec<NodeId> {
+    state
+        .iter_by_prefix(keys::NODE_INFO_PREFIX)
+        .filter_map(|(key, info)| {
+            let node_id = keys::parse_node_info_key(key)?;
+            let supported = state
+                .get(&keys::node_features(node_id))
+                .filter(|f| f.meta.node == info.meta.node && f.meta.seq > info.meta.seq)
+                .and_then(|f| decode::<NodeFeatures>(f.value.as_ref()?).ok())
+                .is_some_and(|f| f.wg_preshared_key);
+            (!supported).then_some(node_id)
+        })
+        .collect()
 }
 
 impl GetPutCodec for NodeState {
@@ -884,25 +895,6 @@ impl GetPutCodec for NodeState {
                 }
             };
             Some(value)
-        })
-    }
-
-    /// Like [`Self::iter_decoded`], but surfaces undecodable records instead of
-    /// skipping them.
-    ///
-    /// Tombstoned keys are still skipped — a deleted record and an unreadable
-    /// one call for opposite responses, and only this form lets the caller tell
-    /// them apart.
-    fn iter_decoded_strict<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        prefix: &str,
-    ) -> impl Iterator<Item = (String, Result<T>)> {
-        self.iter_by_prefix(prefix).filter_map(|(key, entry)| {
-            let value = entry.value.as_ref()?;
-            Some((
-                key.to_string(),
-                decode(value).with_context(|| format!("corrupt record at KV key {key}")),
-            ))
         })
     }
 }
@@ -1393,18 +1385,27 @@ impl KvStore {
     }
 
     /// Load all instances from the sync store.
+    ///
+    /// A record last written by a node that does not render pre-shared keys
+    /// loses its key here: that node dropped the key the CVM sent and told it
+    /// to run without one, and the key in the record is a stale copy its
+    /// compat layer carried forward. Rendering it would break the tunnel from
+    /// every other node.
     pub fn load_all_instances(&self) -> LoadedInstances {
+        let state = self.persistent.read();
+        let unsupported = nodes_without_wg_preshared_keys(&state);
         let mut loaded = LoadedInstances::default();
-        for (key, result) in self
-            .persistent
-            .read()
-            .iter_decoded_strict::<InstanceRecord>(keys::INST_PREFIX)
-        {
-            let Some(instance_id) = keys::parse_inst_key(&key) else {
+        for (key, entry) in state.iter_by_prefix(keys::INST_PREFIX) {
+            let (Some(instance_id), Some(value)) = (keys::parse_inst_key(key), &entry.value) else {
                 continue;
             };
-            match result {
-                Ok(data) => {
+            match decode::<InstanceRecord>(value)
+                .with_context(|| format!("corrupt record at KV key {key}"))
+            {
+                Ok(mut data) => {
+                    if unsupported.contains(&entry.meta.node) {
+                        data.wg_preshared_key = None;
+                    }
                     loaded.decoded.insert(instance_id.into(), data);
                 }
                 Err(err) => {
@@ -1437,19 +1438,7 @@ impl KvStore {
     /// [`NodeFeatures`] record newer than their `node/info`, written by the
     /// same node, that says they do.
     pub fn nodes_without_wg_preshared_keys(&self) -> Vec<NodeId> {
-        let state = self.persistent.read();
-        state
-            .iter_by_prefix(keys::NODE_INFO_PREFIX)
-            .filter_map(|(key, info)| {
-                let node_id = keys::parse_node_info_key(key)?;
-                let supported = state
-                    .get(&keys::node_features(node_id))
-                    .filter(|f| f.meta.node == info.meta.node && f.meta.seq > info.meta.seq)
-                    .and_then(|f| decode::<NodeFeatures>(f.value.as_ref()?).ok())
-                    .is_some_and(|f| f.wg_preshared_key);
-                (!supported).then_some(node_id)
-            })
-            .collect()
+        nodes_without_wg_preshared_keys(&self.persistent.read())
     }
 
     /// Load all nodes from sync store
