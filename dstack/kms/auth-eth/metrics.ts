@@ -14,6 +14,15 @@ function labels(pairs: Record<string, string>): string {
   return `{${entries.map(([k, v]) => `${k}="${escapeLabel(v)}"`).join(',')}}`;
 }
 
+function zipLabels(key: string, labelNames: string[]): Record<string, string> {
+  const values = key.split('\t');
+  const pair: Record<string, string> = {};
+  labelNames.forEach((label, i) => {
+    pair[label] = values[i] ?? '';
+  });
+  return pair;
+}
+
 class Counter {
   private counts = new Map<string, number>();
 
@@ -25,12 +34,7 @@ class Counter {
     let out = `# HELP ${name} ${help}\n# TYPE ${name} counter\n`;
     if (this.counts.size === 0) return out;
     for (const [key, value] of [...this.counts.entries()].sort()) {
-      const values = key.split('\t');
-      const pair: Record<string, string> = {};
-      labelNames.forEach((name, i) => {
-        pair[name] = values[i] ?? '';
-      });
-      out += `${name}${labels(pair)} ${value}\n`;
+      out += `${name}${labels(zipLabels(key, labelNames))} ${value}\n`;
     }
     return out;
   }
@@ -62,11 +66,7 @@ class Histogram {
     let out = `# HELP ${name} ${help}\n# TYPE ${name} histogram\n`;
     if (this.series.size === 0) return out;
     for (const [key, series] of [...this.series.entries()].sort()) {
-      const values = key.split('\t');
-      const pair: Record<string, string> = {};
-      labelNames.forEach((name, i) => {
-        pair[name] = values[i] ?? '';
-      });
+      const pair = zipLabels(key, labelNames);
       this.buckets.forEach((le, i) => {
         out += `${name}_bucket${labels({ ...pair, le: String(le) })} ${series.counts[i]}\n`;
       });

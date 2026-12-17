@@ -662,7 +662,7 @@ const expectedChainId = parseNonNegativeInteger('ETH_CHAIN_ID', process.env.ETH_
 const finalityConfirmations = BigInt(
   parseNonNegativeInteger('ETH_FINALITY_CONFIRMATIONS', process.env.ETH_FINALITY_CONFIRMATIONS) ?? 0,
 );
-function instrumentRpc(origin: string, request: RpcProvider['request']): RpcProvider['request'] {
+export function instrumentRpc(origin: string, request: RpcProvider['request']): RpcProvider['request'] {
   return async (args) => {
     const started = performance.now();
     try {
@@ -699,10 +699,17 @@ export function resetCaches() {
 }
 
 function httpRoute(path: string): string | undefined {
-  if (path === '/') return '/';
-  if (path === '/metrics') return '/metrics';
-  if (path === '/authorizeApp') return 'authorizeApp';
-  if (path === '/authorizeKms') return 'authorizeKms';
+  if (
+    path === '/'
+    || path === '/metrics'
+    || path === '/authorizeApp'
+    || path === '/authorizeKms'
+    || path === '/bootAuth/app'
+    || path === '/bootAuth/kms'
+    || path === '/sevSnpTcbRequirements'
+  ) {
+    return path;
+  }
   if (path.startsWith('/app/')) return '/app';
   return undefined;
 }

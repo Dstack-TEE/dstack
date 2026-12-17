@@ -44,14 +44,18 @@ use crate::{
 pub(crate) mod amd_attest;
 pub(crate) mod upgrade_authority;
 
-/// How long the auth API's info and this KMS's own authorization are reused.
+/// How long short-lived auth API lookups (`GET /`, app epoch,
+/// self-authorization) are reused.
 ///
-/// App epoch lookups and self-authorization share one in-flight request per
-/// key. App authorization is never cached.
+/// Concurrent callers share one in-flight request per key. App authorization
+/// is never cached.
 const AUTH_API_CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// How often GetMeta's background refresh hits the auth API.
 const AUTH_INFO_REFRESH: Duration = Duration::from_secs(8 * 60);
+
+/// How soon GetMeta's background refresh retries after a failed refresh.
+const AUTH_INFO_FAILURE_RETRY: Duration = Duration::from_secs(30);
 
 /// GetMeta refuses a snapshot older than this, even if the auth API is down.
 const AUTH_INFO_MAX_STALE: Duration = Duration::from_secs(30 * 60);
@@ -204,13 +208,16 @@ pub struct KmsStateInner {
     self_allowed: Cache<Operation, AuthorizationResult>,
     /// Last successful auth-API GetMeta payload, refreshed in the background.
     auth_info: tokio::sync::RwLock<Option<AuthInfoSnapshot>>,
-    auth_info_fetch: tokio::sync::Mutex<()>,
+    /// Single-flight live auth-API read (`AUTH_API_CACHE_TTL`), shared by
+    /// startup, background refresh, epoch checks, and stale GetMeta fallback.
+    auth_api_info: Cache<(), GetInfoResponse>,
     /// App epochs read for the unauthenticated env public key RPCs, so repeated
     /// requests for one app do not each reach the auth API.
     app_epochs: Cache<Vec<u8>, u32>,
-    /// Successful legacy env encrypt pubkeys, keyed by (served root epoch, app_id).
-    /// Timestamped `signature_v1` is signed on every serve, not stored.
-    env_encrypt_pubkeys: Cache<(u32, Vec<u8>), CachedEnvEncryptPubKey>,
+    /// Successful legacy env encrypt pubkeys, keyed by app_id (scoped to the
+    /// running TLS listener root). Timestamped `signature_v1` is signed on
+    /// every serve, not stored.
+    env_encrypt_pubkeys: Cache<Vec<u8>, CachedEnvEncryptPubKey>,
     metrics: KmsMetrics,
 }
 
@@ -378,7 +385,7 @@ impl KmsState {
                     .build(),
                 self_allowed: short_lived_cache(4),
                 auth_info: tokio::sync::RwLock::new(None),
-                auth_info_fetch: tokio::sync::Mutex::new(()),
+                auth_api_info: short_lived_cache(1),
                 app_epochs: short_lived_cache(APP_EPOCH_CACHE_CAPACITY),
                 env_encrypt_pubkeys: Cache::builder()
                     .max_capacity(ENV_ENCRYPT_PUBKEY_CACHE_CAPACITY)
@@ -398,73 +405,14 @@ impl KmsState {
             .map_err(|err| anyhow!("{err:#}"))
     }
 
-    /// Epoch of the root that issued the running TLS certificate.
-    fn rpc_listener_epoch(&self) -> Result<u32> {
-        self.keyring
-            .roots
-            .iter()
-            .position(|root| root.ca.key.public_key_der() == self.rpc_ca_pubkey)
-            .map(|i| i as u32)
-            .context("no root matches the running TLS listener")
-    }
-
-    #[cfg(test)]
-    async fn cached_app_env_encrypt_pub_key(
-        &self,
-        epoch: u32,
-        app_id: Vec<u8>,
-    ) -> Result<PublicKeyResponse> {
-        if let Some(response) = self.cached_env_encrypt_pub_key(epoch, &app_id).await? {
-            return Ok(response);
-        }
-        self.fill_env_encrypt_pub_key(epoch, app_id).await
-    }
-
-    async fn cached_env_encrypt_pub_key(
-        &self,
-        epoch: u32,
-        app_id: &[u8],
-    ) -> Result<Option<PublicKeyResponse>> {
-        let Some(cached) = self
-            .env_encrypt_pubkeys
-            .get(&(epoch, app_id.to_vec()))
-            .await
-        else {
-            return Ok(None);
-        };
-        self.metrics.record_cache_lookup(true);
-        self.with_fresh_env_pubkey_timestamp(epoch, app_id, cached)
-            .map(Some)
-    }
-
-    async fn fill_env_encrypt_pub_key(
-        &self,
-        epoch: u32,
-        app_id: Vec<u8>,
-    ) -> Result<PublicKeyResponse> {
-        self.metrics.record_cache_lookup(false);
-        let this = self.clone();
-        let cached_app_id = app_id.clone();
-        let cached = self
-            .env_encrypt_pubkeys
-            .try_get_with((epoch, app_id.clone()), async move {
-                this.build_app_env_encrypt_pub_key(epoch, &cached_app_id)
-                    .await
-            })
-            .await
-            .map_err(|err| anyhow!("{err:#}"))?;
-        self.with_fresh_env_pubkey_timestamp(epoch, &app_id, cached)
-    }
-
     /// Legacy `signature` is epoch-stable. `signature_v1` is signed here so a
     /// 10-minute cache cannot serve a timestamp older than the 300s SDK limit.
-    fn with_fresh_env_pubkey_timestamp(
+    fn sign_env_pubkey_response(
         &self,
-        epoch: u32,
+        root: &RootKeys,
         app_id: &[u8],
         cached: CachedEnvEncryptPubKey,
     ) -> Result<PublicKeyResponse> {
-        let root = self.epoch_root(epoch)?;
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .context("System time before UNIX epoch")?
@@ -487,14 +435,13 @@ impl KmsState {
 
     async fn build_app_env_encrypt_pub_key(
         &self,
-        epoch: u32,
+        root: &RootKeys,
         app_id: &[u8],
     ) -> Result<CachedEnvEncryptPubKey> {
         let app_epoch = self.app_epoch(app_id).await?;
         if app_epoch != 0 {
             bail!("epoch-aware applications must use GetSealedEnvPubKey");
         }
-        let root = self.epoch_root(epoch)?;
         let secret = kdf::derive_dh_secret(&root.ca.key, &[app_id, b"env-encrypt-key"])
             .context("Failed to derive env encrypt key")?;
         let secret = x25519_dalek::StaticSecret::from(secret);
@@ -528,23 +475,19 @@ impl KmsState {
         });
     }
 
-    /// Live auth-API read; updates the GetMeta snapshot on success.
-    /// `force` always talks to the auth API (startup, onboarding, epoch checks).
-    async fn fetch_auth_info(&self, force: bool) -> Result<GetInfoResponse> {
-        let _guard = self.auth_info_fetch.lock().await;
-        if !force {
-            if let Some(snap) = self.auth_info.read().await.as_ref() {
-                if snap.loaded_at.elapsed() < AUTH_INFO_REFRESH {
-                    return Ok(snap.info.clone());
-                }
-            }
-        }
-        let info = self.config.auth_api.get_info().await?;
-        *self.auth_info.write().await = Some(AuthInfoSnapshot {
-            info: info.clone(),
-            loaded_at: Instant::now(),
-        });
-        Ok(info)
+    /// Single-flight live auth-API read; updates the GetMeta snapshot on success.
+    async fn fetch_auth_info(&self) -> Result<GetInfoResponse> {
+        self.auth_api_info
+            .try_get_with((), async {
+                let info = self.config.auth_api.get_info().await?;
+                *self.auth_info.write().await = Some(AuthInfoSnapshot {
+                    info: info.clone(),
+                    loaded_at: Instant::now(),
+                });
+                Ok::<_, anyhow::Error>(info)
+            })
+            .await
+            .map_err(|err| anyhow!("{err:#}"))
     }
 
     /// GetMeta path: serve a recent snapshot, refresh when stale, keep the last
@@ -555,36 +498,44 @@ impl KmsState {
             if snap.loaded_at.elapsed() < AUTH_INFO_MAX_STALE {
                 return Ok(snap.info);
             }
-            // MAX_STALE is past REFRESH, so the first waiter still live-fetches.
-            // Later waiters take the lock after that write and reuse the snapshot.
-            self.fetch_auth_info(false)
+            self.fetch_auth_info()
                 .await
                 .context("auth info is too stale to serve")
         } else {
-            self.fetch_auth_info(false).await
+            self.fetch_auth_info().await
         }
     }
 
     /// The root that issued the running TLS certificate. GetMeta's key material
     /// follows that listener, not a chain-read current epoch.
     fn rpc_listener_root(&self) -> Result<&RootKeys> {
-        self.epoch_root(self.rpc_listener_epoch()?)
+        self.keyring
+            .roots
+            .iter()
+            .find(|root| root.ca.key.public_key_der() == self.rpc_ca_pubkey)
+            .context("no root matches the running TLS listener")
     }
 
     pub(crate) fn spawn_auth_info_refresh(&self) {
         let state = self.clone();
         tokio::spawn(async move {
+            let mut delay = AUTH_INFO_REFRESH;
             loop {
-                tokio::time::sleep(AUTH_INFO_REFRESH).await;
-                if let Err(err) = state.fetch_auth_info(true).await {
-                    warn!("auth info refresh failed: {err:#}");
-                }
+                tokio::time::sleep(delay).await;
+                delay = match state.fetch_auth_info().await {
+                    Ok(_) => AUTH_INFO_REFRESH,
+                    Err(err) => {
+                        warn!("auth info refresh failed: {err:#}");
+                        AUTH_INFO_FAILURE_RETRY
+                    }
+                };
             }
         });
     }
 
     #[cfg(test)]
     async fn age_auth_info(&self, age: Duration) {
+        self.auth_api_info.invalidate(&()).await;
         let mut guard = self.auth_info.write().await;
         if let Some(snap) = guard.as_mut() {
             snap.loaded_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
@@ -603,7 +554,7 @@ impl KmsState {
     }
 
     async fn current_epoch_from_info(&self) -> Result<u32> {
-        let info = self.fetch_auth_info(true).await?;
+        let info = self.fetch_auth_info().await?;
         self.keyring.servable_epoch(info.root_epochs)
     }
 
@@ -1268,25 +1219,32 @@ impl KmsRpc for RpcHandler {
     async fn get_app_env_encrypt_pub_key(self, request: AppId) -> Result<PublicKeyResponse> {
         ensure_app_id_len(&request.app_id)?;
         let result = async {
-            let epoch = self.state.rpc_listener_epoch()?;
-            if let Some(cached) = self
-                .state
-                .cached_env_encrypt_pub_key(epoch, &request.app_id)
-                .await?
-            {
-                return Ok(cached);
+            let root = self.state.rpc_listener_root()?;
+            if let Some(cached) = self.state.env_encrypt_pubkeys.get(&request.app_id).await {
+                self.state.metrics.record_cache_lookup(true);
+                return self
+                    .state
+                    .sign_env_pubkey_response(root, &request.app_id, cached);
             }
-            // Hits skip the chain. A miss still self-checks (when enforcement
-            // is on) so a revoked KMS or a currentRootEpoch bump is noticed
-            // within the 10-minute TTL.
-            if self.state.config.enforce_self_authorization {
-                self.ensure_self_allowed(Operation::KmsServe)
-                    .await
-                    .context("KMS self authorization failed")?;
-            }
-            self.state
-                .fill_env_encrypt_pub_key(self.state.rpc_listener_epoch()?, request.app_id.clone())
+            // Hits skip the chain. A miss still self-checks so a revoked KMS or
+            // a currentRootEpoch bump is noticed within the 10-minute TTL
+            // (including epoch/ensure_rpc_ca when self-auth is disabled).
+            self.ensure_self_allowed(Operation::KmsServe)
                 .await
+                .context("KMS self authorization failed")?;
+            self.state.metrics.record_cache_lookup(false);
+            let cached = self
+                .state
+                .env_encrypt_pubkeys
+                .try_get_with(request.app_id.clone(), async {
+                    self.state
+                        .build_app_env_encrypt_pub_key(root, &request.app_id)
+                        .await
+                })
+                .await
+                .map_err(|err| anyhow!("{err:#}"))?;
+            self.state
+                .sign_env_pubkey_response(root, &request.app_id, cached)
         }
         .await;
         self.audit_env_pubkey("app_env_encrypt_pubkey", &request.app_id, &result);
@@ -2169,17 +2127,24 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                counter.fetch_add(1, Ordering::SeqCst);
+                let counter = counter.clone();
                 std::thread::spawn(move || {
                     let mut chunk = [0u8; 4096];
-                    let _ = stream.read(&mut chunk);
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    let req_line = std::str::from_utf8(&chunk[..n]).unwrap_or("");
+                    let payload = if body != AUTH_API_INFO && req_line.starts_with("GET / ") {
+                        AUTH_API_INFO
+                    } else {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        body
+                    };
                     // Hold the response long enough that a burst of callers is
                     // genuinely in flight together rather than serialized.
                     std::thread::sleep(Duration::from_millis(200));
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
                     );
                 });
             }
@@ -3018,12 +2983,8 @@ mod tests {
     /// Fetch an env public key while the auth API answers the app epoch query
     /// with `status` and `body`.
     async fn env_pub_key(sealed: bool, status: u16, body: &'static str) -> Result<()> {
-        let responses = if sealed {
-            vec![(200, AUTH_API_INFO), (status, body)]
-        } else {
-            vec![(status, body)]
-        };
-        let (url, server) = upgrade_authority::tests::serve_with_status(responses);
+        let (url, server) =
+            upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO), (status, body)]);
         let dir = tempfile::tempdir().unwrap();
         let handler = RpcHandler {
             state: kms_state(dir.path(), &url),
@@ -3047,11 +3008,7 @@ mod tests {
         };
         let requests = auth_requests(server);
         let app_path = format!("/app/0x{}", "11".repeat(20));
-        if sealed {
-            assert_eq!(requests[1].0, app_path);
-        } else {
-            assert_eq!(requests[0].0, app_path);
-        }
+        assert_eq!(requests[1].0, app_path);
         result
     }
 
@@ -3245,7 +3202,8 @@ mod tests {
     #[rocket::async_test]
     async fn get_meta_keeps_the_last_good_auth_info_while_the_backend_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let (url, server) = upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO)]);
+        let (url, server) =
+            upgrade_authority::tests::serve_with_status(vec![(200, AUTH_API_INFO), (503, "down")]);
         let state = kms_state(dir.path(), &url);
         let meta = RpcHandler {
             state: state.clone(),
@@ -3256,10 +3214,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(meta.chain_id, Some(1));
-        let _ = server.join();
         state
             .age_auth_info(AUTH_INFO_REFRESH + Duration::from_secs(1))
             .await;
+        assert!(state.fetch_auth_info().await.is_err());
         let meta = RpcHandler {
             state,
             attestation: None,
@@ -3269,6 +3227,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(meta.chain_id, Some(1));
+        let _ = server.join();
     }
 
     #[rocket::async_test]
@@ -3354,14 +3313,11 @@ mod tests {
     }
 
     #[rocket::async_test]
-    async fn get_app_env_encrypt_pub_key_is_cached_per_root_epoch_and_app() {
+    async fn get_app_env_encrypt_pub_key_is_cached_per_app() {
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
         let (url, requests) = serve_concurrent_auth_api(r#"{"currentAppEpoch":0}"#);
-        let initial = kms_state(dir.path(), &url);
-        let rpc_ca = initial.epoch_root(0).unwrap().ca.pem_cert.clone();
-        let keyring = rotated_keyring(&initial.config);
-        let state = KmsState::new(initial.config.clone(), keyring, rpc_ca).unwrap();
+        let state = kms_state(dir.path(), &url);
         let app_id = vec![0x11; 20];
 
         let first = RpcHandler {
@@ -3411,10 +3367,16 @@ mod tests {
             "a cached env encrypt pubkey must not re-read the app epoch after AUTH_API_CACHE_TTL"
         );
 
-        let other = state
-            .cached_app_env_encrypt_pub_key(1, app_id.clone())
-            .await
-            .unwrap();
+        let other = RpcHandler {
+            state: state.clone(),
+            attestation: None,
+            remote_endpoint: None,
+        }
+        .get_app_env_encrypt_pub_key(AppId {
+            app_id: vec![0x22; 20],
+        })
+        .await
+        .unwrap();
         assert_ne!(other.public_key, first.public_key);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         let metrics = state.metrics().render_prometheus();
