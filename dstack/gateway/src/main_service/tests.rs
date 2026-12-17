@@ -3174,6 +3174,73 @@ mod wg_preshared_key_policy {
         assert!(state.use_wg_preshared_keys());
     }
 
+    /// Turning the policy on is refused while a node would not render the key,
+    /// including one rolled back to a build that rewrites `node/info` but not
+    /// `node/features`. Turning it off always works.
+    #[tokio::test]
+    async fn turning_on_is_refused_while_a_node_lacks_support() {
+        use crate::admin_service::AdminRpcHandler;
+        use crate::kv::{keys, NodeData, NodeFeatures};
+        use dstack_gateway_rpc::{admin_server::AdminRpc, WgPresharedKeyConfig};
+
+        let state = create_test_state().await;
+        let admin = || {
+            AdminRpcHandler::construct(CallContext::builder().state(&state.proxy).build()).unwrap()
+        };
+        let config = |use_preshared_keys| WgPresharedKeyConfig { use_preshared_keys };
+        let boot_old_build = || {
+            state
+                .kv_store
+                .sync_node(
+                    7,
+                    &NodeData {
+                        uuid: b"gw7-uuid".to_vec(),
+                        url: "https://gw7.example.com:9202".into(),
+                        wg_public_key: test_pubkey("gw7"),
+                        wg_endpoint: String::new(),
+                        wg_ip: String::new(),
+                    },
+                )
+                .unwrap()
+        };
+        assert!(state.kv_store.nodes_without_wg_preshared_keys().is_empty());
+
+        boot_old_build();
+        assert_eq!(state.kv_store.nodes_without_wg_preshared_keys(), [7]);
+        let err = admin()
+            .set_wg_preshared_key_config(config(true))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("[7]"), "{err:#}");
+        assert!(!state.use_wg_preshared_keys());
+
+        state
+            .kv_store
+            .persistent()
+            .write()
+            .put(
+                keys::node_features(7),
+                crate::kv::encode(&NodeFeatures::CURRENT).unwrap(),
+            )
+            .unwrap();
+        admin()
+            .set_wg_preshared_key_config(config(true))
+            .await
+            .unwrap();
+        assert!(state.use_wg_preshared_keys());
+
+        boot_old_build();
+        assert_eq!(state.kv_store.nodes_without_wg_preshared_keys(), [7]);
+        admin()
+            .set_wg_preshared_key_config(config(false))
+            .await
+            .unwrap();
+        assert!(admin()
+            .set_wg_preshared_key_config(config(true))
+            .await
+            .is_err());
+    }
+
     /// The response tells the CVM to set exactly what the record holds, so a
     /// registration without a key -- policy turned off, or the debug path --
     /// has to clear one an earlier registration stored.

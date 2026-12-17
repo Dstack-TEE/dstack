@@ -1008,9 +1008,9 @@ message WgKeyProofConfig {
 
 // Cluster-wide WireGuard pre-shared key policy
 message WgPresharedKeyConfig {
-  // Use the pre-shared key a CVM sends at registration. Turn on only once
-  // every gateway node supports it: a node that does not would not tell the
-  // CVM to use the key its peers render.
+  // Use the pre-shared key a CVM sends at registration. Setting it to true
+  // fails while any gateway node does not support it: such a node would not
+  // tell the CVM to use the key its peers render.
   bool use_preshared_keys = 1;
 }
 
