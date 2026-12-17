@@ -513,6 +513,45 @@ fn configured_tcb_requirements_judge_the_real_report() {
     assert_eq!(verify(&requirement("00a00f12", reported.microcode)), "");
 }
 
+#[tokio::test]
+async fn mismatched_report_data_is_a_typed_quote_verdict() {
+    use dstack_attest::attestation::{map_snp_error, quote_is_verdict};
+
+    let kds = sev_snp_qvl::AmdKdsClient::new().expect("kds client");
+    let err = sev_snp_qvl::QuoteVerifier::new_prod()
+        .fetch_and_verify(
+            &kds,
+            &fixture_report(),
+            &[SEV_ASK_PEM.to_vec(), SEV_VCEK_PEM.to_vec()],
+            &[0xff; 64],
+        )
+        .await
+        .expect_err("wrong report_data must not verify");
+    assert!(
+        sev_snp_qvl::report_data_mismatch(&err),
+        "expected typed ReportDataMismatch, got {err:#}"
+    );
+    let mapped = map_snp_error(err);
+    assert!(quote_is_verdict(&mapped), "{mapped:#}");
+}
+
+#[tokio::test]
+async fn kds_fetch_failure_is_not_a_quote_verdict() {
+    use dstack_attest::attestation::{map_snp_error, quote_is_verdict};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let kds =
+        sev_snp_qvl::AmdKdsClient::with_base_url(&format!("http://{addr}")).expect("kds client");
+    let err = sev_snp_qvl::QuoteVerifier::new_prod()
+        .fetch_and_verify(&kds, &fixture_report(), &[], &[0; 64])
+        .await
+        .expect_err("unreachable KDS must fail");
+    let mapped = map_snp_error(err);
+    assert!(!quote_is_verdict(&mapped), "{mapped:#}");
+}
+
 #[test]
 fn verify_sev_snp_turin_v5_attestation_bin() {
     let versioned = VersionedAttestation::from_scale(SEV_TURIN_V5_ATTESTATION_BIN)

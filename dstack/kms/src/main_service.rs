@@ -22,7 +22,10 @@ use fs_err as fs;
 use k256::ecdsa::SigningKey;
 use moka::future::Cache;
 use p256::pkcs8::DecodePrivateKey;
-use ra_rpc::{CallContext, ClientAttestation, RemoteEndpoint, RpcCall};
+use ra_rpc::{
+    CallContext, ClientAttestation, ErrorExt, RemoteEndpoint, RpcCall, CODE_FORBIDDEN,
+    CODE_UNAVAILABLE,
+};
 use ra_tls::{
     attestation::{resolve_vm_config, AttestationVerifier, TeeVariant, VerifiedAttestation},
     cert::{CaCert, CertRequest, CertSigningRequestV1, CertSigningRequestV2, Csr},
@@ -402,7 +405,7 @@ impl KmsState {
         self.app_epochs
             .try_get_with(app_id.to_vec(), self.config.auth_api.app_epoch(app_id))
             .await
-            .map_err(|err| anyhow!("{err:#}"))
+            .map_err(ra_rpc::from_shared)
     }
 
     /// Legacy `signature` is epoch-stable. `signature_v1` is signed here so a
@@ -487,7 +490,7 @@ impl KmsState {
                 Ok::<_, anyhow::Error>(info)
             })
             .await
-            .map_err(|err| anyhow!("{err:#}"))
+            .map_err(ra_rpc::from_shared)
     }
 
     /// GetMeta path: serve a recent snapshot, refresh when stale, keep the last
@@ -565,7 +568,11 @@ impl KmsState {
         requested: Option<u32>,
     ) -> Result<u32> {
         if !result.authorized {
-            bail!("Authorization denied: {}", result.rejection_reason);
+            ra_rpc::bail!(
+                CODE_FORBIDDEN,
+                "Authorization denied: {}",
+                result.rejection_reason
+            );
         }
         let current = if self.config.auth_api.is_dev() {
             self.keyring.latest()
@@ -965,12 +972,23 @@ fn ensure_ticket_presented(
             .rejection_reason
             .eq_ignore_ascii_case("invalid launch ticket")
     {
-        bail!(
+        ra_rpc::bail!(
+            CODE_FORBIDDEN,
             "Authorization denied: {}: no launch ticket was presented; {hint}",
             response.rejection_reason
         );
     }
     Ok(())
+}
+
+/// A KMS self-check denial is server-side unavailability, not a guest-app 403.
+fn map_self_auth_denial(err: anyhow::Error) -> anyhow::Error {
+    if ra_rpc::code_of(&err) == Some(CODE_FORBIDDEN) {
+        err.context("KMS is not authorized to serve")
+            .with_code(CODE_UNAVAILABLE)
+    } else {
+        err
+    }
 }
 
 fn ensure_key_release_allowed(boot_info: &BootInfo, policy: KeyReleasePolicy) -> Result<()> {
@@ -990,6 +1008,12 @@ fn ensure_key_release_allowed(boot_info: &BootInfo, policy: KeyReleasePolicy) ->
 
 impl RpcHandler {
     async fn ensure_self_allowed(&self, operation: Operation) -> Result<u32> {
+        self.ensure_self_allowed_inner(operation)
+            .await
+            .map_err(map_self_auth_denial)
+    }
+
+    async fn ensure_self_allowed_inner(&self, operation: Operation) -> Result<u32> {
         if !self.state.config.enforce_self_authorization {
             let epoch = self.state.current_epoch_from_info().await?;
             self.state.ensure_rpc_ca(epoch)?;
@@ -1006,7 +1030,7 @@ impl RpcHandler {
                 ),
             )
             .await
-            .map_err(|err| anyhow!("{err:#}"))
+            .map_err(ra_rpc::from_shared)
             .context("Failed to load cached self boot info")?;
         let response = self
             .state
@@ -1024,7 +1048,7 @@ impl RpcHandler {
                 Ok::<_, anyhow::Error>(response)
             })
             .await
-            .map_err(|err| anyhow!("{err:#}"))?;
+            .map_err(ra_rpc::from_shared)?;
         let epoch = self.state.authorized_epoch(&response, None)?;
         Ok(epoch)
     }
@@ -1242,7 +1266,7 @@ impl KmsRpc for RpcHandler {
                         .await
                 })
                 .await
-                .map_err(|err| anyhow!("{err:#}"))?;
+                .map_err(ra_rpc::from_shared)?;
             self.state
                 .sign_env_pubkey_response(root, &request.app_id, cached)
         }
@@ -1374,7 +1398,7 @@ impl KmsRpc for RpcHandler {
             .into_v1()
             .verify_with_ra_pubkey(&csr.pubkey, &self.state.attestation_verifier)
             .await
-            .context("Quote verification failed")?;
+            .map_err(ra_rpc::classify_quote_error)?;
         let cached = self.self_allowed_cached(Operation::KmsServe);
         self.ensure_self_allowed(Operation::KmsServe)
             .await
@@ -1700,13 +1724,14 @@ mod tests {
             latest_root_epoch: 0,
             latest_root_epoch_hash: String::new(),
         };
-        let err = ensure_ticket_presented(&denied("Invalid launch ticket"), "", "hint")
-            .unwrap_err()
-            .to_string();
+        let err =
+            ensure_ticket_presented(&denied("Invalid launch ticket"), "", "hint").unwrap_err();
         assert!(
-            err.contains("no launch ticket was presented; hint"),
+            err.to_string()
+                .contains("no launch ticket was presented; hint"),
             "{err}"
         );
+        assert_eq!(ra_rpc::code_of(&err), Some(CODE_FORBIDDEN), "{err:#}");
         // A presented ticket, or another denial, keeps the backend's reason alone.
         assert!(ensure_ticket_presented(&denied("invalid launch ticket"), "t", "hint").is_ok());
         assert!(ensure_ticket_presented(&denied("Compose hash not allowed"), "", "hint").is_ok());
@@ -2384,10 +2409,15 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(handler
+        let denied = handler
             .ensure_self_allowed(Operation::KmsExportKeys)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(
+            ra_rpc::code_of(&denied),
+            Some(CODE_UNAVAILABLE),
+            "{denied:#}"
+        );
         assert_eq!(
             handler
                 .ensure_self_allowed(Operation::KmsServe)
