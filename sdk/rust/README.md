@@ -68,6 +68,11 @@ async fn main() -> anyhow::Result<()> {
 Point it somewhere else with `DstackClient::new(Some("/custom/dstack.sock"))`
 or an `http://` URL.
 
+Requests have no timeout by default. Bound them with
+`DstackClient::new(None).with_timeout(Duration::from_secs(30))`, using a limit
+that fits the slowest call you make, such as `attest_gpu`. The timeout error
+downcasts to `tokio::time::error::Elapsed`.
+
 ## API
 
 
