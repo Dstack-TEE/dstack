@@ -17,15 +17,15 @@
   "dependencies": {
     "@hono/zod-validator": "0.9.1",
     "hono": "4.13.23",
-    "viem": "2.58.10",
+    "viem": "2.58.13",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
-    "@types/node": "26.6.11",
-    "oxlint": "1.96.0",
+    "@types/node": "26.6.12",
+    "oxlint": "1.97.0",
     "typescript": "7.0.2",
-    "vite": "8.4.1",
+    "vite": "8.4.2",
     "vitest": "5.1.2"
   },
   "type": "module",
