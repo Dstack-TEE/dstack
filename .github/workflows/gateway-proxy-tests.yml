@@ -128,7 +128,7 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gateway-proxy-test-logs
           # Only the logs. The work directory also holds each arm's throwaway
