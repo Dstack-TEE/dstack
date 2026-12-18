@@ -2271,7 +2271,7 @@ dependencies = [
  "tracing-subscriber",
  "x25519-dalek 2.0.1",
  "x509-parser 0.16.0",
- "yasna 0.5.2",
+ "yasna 0.6.0",
 ]
 
 [[package]]
@@ -4769,7 +4769,7 @@ dependencies = [
  "tpm-qvl",
  "tpm-types",
  "urlencoding",
- "yasna 0.5.2",
+ "yasna 0.6.0",
 ]
 
 [[package]]
@@ -6169,7 +6169,7 @@ dependencies = [
  "tpm-types",
  "tracing",
  "x509-parser 0.16.0",
- "yasna 0.5.2",
+ "yasna 0.6.0",
 ]
 
 [[package]]
