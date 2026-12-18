@@ -132,7 +132,7 @@ jobs:
 
       - name: Upload node logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gateway-cluster-logs
           path: dstack/gateway/test-run/cluster/run/logs/
