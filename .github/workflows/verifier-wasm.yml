@@ -117,7 +117,7 @@ jobs:
         with:
           name: verifier-wasm-bytes
           path: sdk/verifier-wasm/src
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
       - name: Run cases
@@ -159,7 +159,7 @@ jobs:
         with:
           name: verifier-wasm-bytes
           path: sdk/verifier-wasm/src
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install Electron
@@ -195,7 +195,7 @@ jobs:
         with:
           name: verifier-wasm-bytes
           path: sdk/verifier-wasm/src
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
       - name: Install Playwright and run cases
