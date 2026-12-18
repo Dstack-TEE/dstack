@@ -97,7 +97,7 @@ jobs:
       # tsdown and vitest need node 22.18+ to build and test the JS SDK.
       - name: Install Node
         if: steps.changes.outputs.relevant == 'true'
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
 
