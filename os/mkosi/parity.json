@@ -34,6 +34,10 @@
       "usr/lib/systemd/system/zfs.target",
       "usr/libexec/zfs/zed.d"
     ],
+    "bcachefs-1.40.2": [
+      "usr/sbin/bcachefs",
+      "usr/sbin/mount.bcachefs"
+    ],
     "nvidia-595.91.07": [
       "usr/bin/nvidia-smi",
       "usr/bin/nvidia-persistenced",
@@ -85,6 +89,9 @@
     ],
     "zfs": [
       "usr/lib/modules/*/extra/zfs.ko"
+    ],
+    "bcachefs": [
+      "usr/lib/modules/*/extra/bcachefs.ko"
     ]
   },
   "dev_only_paths": [
@@ -202,7 +209,8 @@
     "usr/bin/nvattest",
     "usr/bin/nvidia-smi",
     "usr/bin/nvidia-container-cli",
-    "usr/sbin/zfs"
+    "usr/sbin/zfs",
+    "usr/sbin/bcachefs"
   ],
   "required_symlink_resolutions": {
     "usr/sbin/iptables": "xtables-nft-multi",
