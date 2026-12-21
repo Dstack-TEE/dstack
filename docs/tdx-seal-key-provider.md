@@ -60,10 +60,11 @@ binds the app identity instead.
 ## Recovery
 
 The guest always derives the key for the running CPUSVN and TEE_TCB_SVN, read
-from its own TDREPORT. It stores no SVNs and takes none from the host, so a host
-cannot make a new disk be sealed to an older, vulnerable TCB, and a TCB that an
-update replaced cannot derive the key. Like any local sealing, it gives no
-rollback protection: the host can restore an older copy of the disk.
+from its own TDREPORT. It stores no SVNs and takes none from the host, so the
+host cannot make a new disk be sealed to an older, vulnerable TCB. A disk
+created after a TCB update cannot be unlocked by the older TCB, but a disk
+created before it stays bound to that older TCB. Like any local sealing, it
+gives no rollback protection: the host can restore an older copy of the disk.
 
 When a measured input in the table changes, the CVM derives a different key and
 the disk does not unlock. The data stays intact: restoring the original

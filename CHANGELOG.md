@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`sev-snp` and `tdx-seal` always seal to the current TCB.** The guest
+  derived its seed for TCB SVNs stored in host-controlled `.instance_info`, so
+  a host could make a new disk look initialized and have it sealed to an older
+  TCB. The guest now reads the SVNs from its own report on every boot and no
+  longer stores them (GHSA-r4xv-86gh-2vwg). A microcode, TDX module or SNP
+  firmware update that raises the TCB now changes the key; migrate state off
+  these CVMs before such an update.
+
 ## [0.6.8] - 2026-12-10
 
 ### Upgrade notes
@@ -207,12 +217,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **`sev-snp` and `tdx-seal` always seal to the running TCB.** The guest
-  derived its seed for TCB SVNs stored in host-controlled `.instance_info`, and
-  a host could make a new disk look initialized and have it sealed to an older
-  TCB that stays able to derive its key. The guest now reads the SVNs from its
-  own attestation report on every boot and no longer stores them, so a TCB
-  update changes the key (GHSA-r4xv-86gh-2vwg).
+- **A new `sev-snp` disk is sealed to the running TCB.** The guest used
+  sealing parameters the host had already stored in `.instance_info`, so a host
+  could seal a new disk to an older TCB that stays able to derive its key.
 - **Sysbox is updated to 0.7.2.** It fixes read-only bind mounts being made
   writable from inside a Sysbox container, and host files being reachable
   through symlinks while Sysbox syncs special volumes. See the

@@ -15,7 +15,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-pub const SVN_SIZE: usize = 16;
+const SVN_SIZE: usize = 16;
 
 const SEAL_KEY: u16 = 0;
 // 128-bit keys only, so a module that adds 256-bit keys keeps the same key.
@@ -36,7 +36,6 @@ const REPORT_TEE_TCB_SVN: usize = 256 + 8;
 const REPORT_ATTRIBUTES: usize = 512;
 
 /// The SVNs of the TCB a seed is derived for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SealingSvns {
     cpusvn: [u8; SVN_SIZE],
     tee_tcb_svn: [u8; SVN_SIZE],
@@ -77,8 +76,8 @@ fn report_svns(report: &[u8; 1024]) -> Result<SealingSvns> {
 
 /// Derive a 32-byte sealing seed bound to MRTD, MROWNER, RTMR0-3, the masked
 /// ATTRIBUTES and XFAM, the running CPUSVN and TEE_TCB_SVN, and the platform.
-/// The SVNs are never taken from outside the TD, so an older TCB cannot derive
-/// the seed; a TCB update changes it. Never logs the seed.
+/// The SVNs come from the TD's own TDREPORT, never from the host; a TCB update
+/// changes the seed. Never logs the seed.
 pub fn derive_sealing_seed() -> Result<Zeroizing<[u8; 32]>> {
     let report = crate::get_report(&[0; 64]).context("failed to get TDREPORT")?;
     // Rejects a debug, profiled or migratable TD before any key is derived.

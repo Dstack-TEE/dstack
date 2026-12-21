@@ -84,13 +84,14 @@ CVMs continue using `key_provider: kms` and the existing KMS API.
 
 The guest derives a seed through `SNP_GET_DERIVED_KEY` using legacy VCEK at
 VMPL0. The seed binds to launch measurement, guest policy, HOST_DATA, launch
-identity, and the committed TCB. The guest requires debugging disabled and encrypted
-storage, and verifies the configuration binding before deriving the seed.
+identity, and the committed TCB. The guest requires debugging disabled and
+encrypted storage, and verifies the configuration binding before deriving the
+seed.
 
 The guest always derives the seed for the committed TCB it reads from its own
-attestation report; it stores no TCB and takes none from the host, so a host
-cannot seal a new disk to an older TCB. Derivation or unlock failures stop
-startup.
+attestation report. It stores no TCB and takes none from the host, so the host
+cannot select a TCB below the platform's committed TCB. Derivation or unlock
+failures stop startup.
 
 Recovery requires the original hardware, the same committed TCB, and the bound
 launch inputs. A firmware or microcode update that raises the committed TCB
