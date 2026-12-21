@@ -67,6 +67,8 @@ impl Drop for KeyResponse {
 }
 
 const SNP_GET_DERIVED_KEY: libc::Ioctl = libc::_IOWR::<GuestRequest>(b'S' as u32, 1);
+const POLICY_MIGRATE_MA: u64 = 1 << 18;
+const POLICY_DEBUG: u64 = 1 << 19;
 
 fn committed_tcb(report: &[u8]) -> Result<u64> {
     if report.len() != SNP_REPORT_SIZE {
@@ -84,8 +86,12 @@ fn committed_tcb(report: &[u8]) -> Result<u64> {
     if report[0x30..0x34] != [0; 4] {
         bail!("snp sealing requires VMPL0");
     }
-    if read_u64(8) & (1 << 19) != 0 {
+    let policy = read_u64(8);
+    if policy & POLICY_DEBUG != 0 {
         bail!("snp sealing requires a guest with debugging disabled");
+    }
+    if policy & POLICY_MIGRATE_MA != 0 {
+        bail!("snp sealing requires a guest with migration disabled");
     }
     Ok(read_u64(0x1e0))
 }
@@ -176,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_report_and_debug_guest() {
+    fn rejects_invalid_or_unsealable_reports() {
         let mut report = vec![0; SNP_REPORT_SIZE];
         assert!(committed_tcb(&report).is_err());
         report[0] = 3;
@@ -185,8 +191,10 @@ mod tests {
         report[0x30] = 1;
         assert!(committed_tcb(&report).is_err());
         report[0x30] = 0;
-        report[8..16].copy_from_slice(&(1u64 << 19).to_le_bytes());
-        assert!(committed_tcb(&report).is_err());
+        for policy in [POLICY_MIGRATE_MA, POLICY_DEBUG] {
+            report[8..16].copy_from_slice(&policy.to_le_bytes());
+            assert!(committed_tcb(&report).is_err());
+        }
         assert!(committed_tcb(&report[..100]).is_err());
     }
 }

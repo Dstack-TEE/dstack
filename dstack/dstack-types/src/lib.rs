@@ -2593,6 +2593,13 @@ mod key_provider_tests {
         let info: InstanceInfo = serde_json::from_str(raw).unwrap();
         assert_eq!(info.instance_id_seed, [1, 2]);
         assert_eq!(serde_json::to_string(&info).unwrap(), raw);
+        let with_legacy_sealing = format!(
+            r#"{{"instance_id_seed":"0102","instance_id":"03","app_id":"04","snp_sealing":{{"version":1,"tcb_version":"257"}},"tdx_sealing":{{"version":1,"cpusvn":"{}","tee_tcb_svn":"{}"}}}}"#,
+            "08".repeat(16),
+            "09".repeat(16),
+        );
+        let migrated: InstanceInfo = serde_json::from_str(&with_legacy_sealing).unwrap();
+        assert_eq!(serde_json::to_string(&migrated).unwrap(), raw);
         let empty: InstanceInfo = serde_json::from_str("{}").unwrap();
         assert!(empty.app_id.is_empty());
     }
