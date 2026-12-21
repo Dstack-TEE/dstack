@@ -106,16 +106,6 @@ fn get_tcbs() -> Result<(u64, u64)> {
     report_tcbs(&report)
 }
 
-/// Choose a supported initial TCB. Persist it before using the sealing seed;
-/// subsequent boots must reuse it, including after firmware updates.
-pub fn initial_tcb_version() -> Result<u64> {
-    let (committed, launch) = get_tcbs()?;
-    if !tcb_not_newer(committed, launch) {
-        bail!("committed SNP TCB exceeds launch TCB");
-    }
-    Ok(committed)
-}
-
 fn check_status(exitinfo2: u64, status: u32) -> Result<()> {
     if exitinfo2 != 0 || status != 0 {
         bail!(
@@ -128,11 +118,13 @@ fn check_status(exitinfo2: u64, status: u32) -> Result<()> {
 }
 
 /// Derive a sealing seed bound to policy, launch measurement, HOST_DATA,
-/// launch identity, VMPL0, and the persisted TCB. Never logs the seed.
-pub fn derive_sealing_seed(tcb_version: u64) -> Result<Zeroizing<[u8; 32]>> {
-    let (_, launch) = get_tcbs()?;
+/// launch identity, VMPL0, and the committed TCB. The TCB is never taken from
+/// outside the guest, so an older TCB cannot derive the seed; a TCB update
+/// changes it. Never logs the seed.
+pub fn derive_sealing_seed() -> Result<Zeroizing<[u8; 32]>> {
+    let (tcb_version, launch) = get_tcbs()?;
     if !tcb_not_newer(tcb_version, launch) {
-        bail!("stored SNP sealing TCB exceeds launch TCB");
+        bail!("committed SNP TCB exceeds launch TCB");
     }
     let device = OpenOptions::new()
         .read(true)

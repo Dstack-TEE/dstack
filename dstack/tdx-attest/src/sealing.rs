@@ -35,13 +35,11 @@ const REPORT_CPUSVN: usize = 16;
 const REPORT_TEE_TCB_SVN: usize = 256 + 8;
 const REPORT_ATTRIBUTES: usize = 512;
 
-/// The SVNs of the TCB a seed is derived for. Requesting an older TCB is
-/// allowed, so a seed survives microcode updates. A TDX module update may still
-/// change it.
+/// The SVNs of the TCB a seed is derived for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SealingSvns {
-    pub cpusvn: [u8; SVN_SIZE],
-    pub tee_tcb_svn: [u8; SVN_SIZE],
+struct SealingSvns {
+    cpusvn: [u8; SVN_SIZE],
+    tee_tcb_svn: [u8; SVN_SIZE],
 }
 
 fn key_request(svns: &SealingSvns) -> [u8; 128] {
@@ -77,19 +75,15 @@ fn report_svns(report: &[u8; 1024]) -> Result<SealingSvns> {
     })
 }
 
-/// The SVNs of the running TCB. Persist them before using the sealing seed;
-/// later boots must reuse them.
-pub fn current_svns() -> Result<SealingSvns> {
-    let report = crate::get_report(&[0; 64]).context("failed to get TDREPORT")?;
-    report_svns(&report.0)
-}
-
 /// Derive a 32-byte sealing seed bound to MRTD, MROWNER, RTMR0-3, the masked
-/// ATTRIBUTES and XFAM, the given SVNs and the platform. Never logs the seed.
-pub fn derive_sealing_seed(svns: &SealingSvns) -> Result<Zeroizing<[u8; 32]>> {
+/// ATTRIBUTES and XFAM, the running CPUSVN and TEE_TCB_SVN, and the platform.
+/// The SVNs are never taken from outside the TD, so an older TCB cannot derive
+/// the seed; a TCB update changes it. Never logs the seed.
+pub fn derive_sealing_seed() -> Result<Zeroizing<[u8; 32]>> {
+    let report = crate::get_report(&[0; 64]).context("failed to get TDREPORT")?;
     // Rejects a debug, profiled or migratable TD before any key is derived.
-    current_svns()?;
-    let key = crate::get_key(&key_request(svns)).context("failed to derive TDX sealing key")?;
+    let svns = report_svns(&report.0)?;
+    let key = crate::get_key(&key_request(&svns)).context("failed to derive TDX sealing key")?;
     let mut seed = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, &key[..KEY_SIZE_BYTES])
         .expand(SEED_INFO, seed.as_mut())
