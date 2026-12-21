@@ -11,6 +11,7 @@ use rcgen::{
     SerialNumber,
 };
 use sev::firmware::guest::AttestationReport;
+use sev::parser::ByteParser;
 use sha2::{Digest, Sha384};
 use time::{Duration, OffsetDateTime};
 
@@ -128,17 +129,16 @@ impl SevSnpGenerator {
         host_data: [u8; 32],
         measurement: [u8; 48],
     ) -> Result<SevSnpEvidence> {
-        let mut encoded = Vec::new();
-        let mut report = AttestationReport {
+        let report = AttestationReport {
             version: 2,
             sig_algo: 1,
+            report_data,
+            measurement,
+            host_data,
+            chip_id: CHIP_ID,
             ..Default::default()
         };
-        *report.report_data = report_data;
-        *report.measurement = measurement;
-        *report.host_data = host_data;
-        *report.chip_id = CHIP_ID;
-        report.write_bytes(&mut encoded)?;
+        let mut encoded = report.to_bytes()?.to_vec();
         self.sign(&mut encoded)?;
         Ok(SevSnpEvidence {
             report: encoded,

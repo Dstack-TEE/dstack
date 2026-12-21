@@ -10,7 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use p256::pkcs8::EncodePrivateKey;
+use p256::pkcs8::EncodePrivateKey as _;
+use p384::pkcs8::EncodePrivateKey as _;
 use rcgen::KeyPair;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384};

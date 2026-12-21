@@ -331,8 +331,13 @@ async fn key_exchange_is_hybrid_post_quantum() {
         negotiated_group(port, rustls::crypto::aws_lc_rs::default_provider().into()).await,
         rustls::NamedGroup::X25519MLKEM768
     );
+    #[allow(deprecated)]
+    let ring = rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+        ..rustls::crypto::ring::default_provider()
+    };
     assert_eq!(
-        negotiated_group(port, rustls::crypto::ring::default_provider().into()).await,
+        negotiated_group(port, ring.into()).await,
         rustls::NamedGroup::X25519
     );
     server_task.abort();

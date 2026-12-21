@@ -106,9 +106,12 @@ impl ServerCertVerifier for CustomCertVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         // First, do standard certificate verification
-        let verifier = rustls::client::WebPkiServerVerifier::builder(self.root_store.clone())
-            .build()
-            .map_err(|e| rustls::Error::General(format!("failed to build verifier: {e}")))?;
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            self.root_store.clone(),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .map_err(|e| rustls::Error::General(format!("failed to build verifier: {e}")))?;
 
         verifier.verify_server_cert(end_entity, intermediates, server_name, &[], now)?;
 
@@ -238,11 +241,15 @@ impl HttpsClient {
         // accept any certificate the CA signed, which is every gateway in every cluster
         // that shares the CA.
         let verifier = CustomCertVerifier::new(tls.cert_validator.clone(), ca_cert)?;
-        let tls_config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_client_auth_cert(certs, key)
-            .context("failed to set client auth cert")?;
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .context("failed to set TLS protocol versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_auth_cert(certs, key)
+        .context("failed to set client auth cert")?;
 
         let https = HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
@@ -487,10 +494,14 @@ mod transport_tests {
     async fn serve(status: StatusCode, body: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> String {
         let certs = vec![rustls::pki_types::CertificateDer::from(cert)];
         let key = rustls::pki_types::PrivateKeyDer::try_from(key).expect("server key");
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server config");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
         let acceptor = TlsAcceptor::from(Arc::new(config));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -531,10 +542,14 @@ mod transport_tests {
     async fn serve_silently(cert: Vec<u8>, key: Vec<u8>) -> String {
         let certs = vec![rustls::pki_types::CertificateDer::from(cert)];
         let key = rustls::pki_types::PrivateKeyDer::try_from(key).expect("server key");
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server config");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
         let acceptor = TlsAcceptor::from(Arc::new(config));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
