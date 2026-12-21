@@ -94,23 +94,13 @@ impl TappdClient {
         path: &str,
         payload: &S,
     ) -> anyhow::Result<D> {
-        timed(self.timeout, path, self.post(path, payload)).await
-    }
-
-    /// One POST over whichever transport this client was built for.
-    ///
-    /// Shares `http_post` / `unix_post` with the v0 and v1 clients, so a refusal
-    /// reports its status and the agent's reason, and `Content-Type` goes on the
-    /// wire once.
-    async fn post<S: Serialize, D: DeserializeOwned>(
-        &self,
-        path: &str,
-        payload: &S,
-    ) -> anyhow::Result<D> {
-        let body = match &self.client {
-            TappdClientKind::Http => http_post(&self.base_url, path, payload).await?,
-            TappdClientKind::Unix => unix_post(&self.endpoint, path, payload).await?,
-        };
+        let body = timed(self.timeout, path, async {
+            match &self.client {
+                TappdClientKind::Http => http_post(&self.base_url, path, payload).await,
+                TappdClientKind::Unix => unix_post(&self.endpoint, path, payload).await,
+            }
+        })
+        .await?;
         serde_json::from_slice(&body).context("failed to parse the response")
     }
 
