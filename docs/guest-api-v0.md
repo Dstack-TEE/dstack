@@ -56,7 +56,8 @@ without them a v0 key from before a rotation would be unreachable.
 Two behaviour changes in 0.6.0 are sanctioned and do not alter the wire shape:
 `GetQuote` fails on a platform without Intel TDX instead of returning an empty
 quote, and `GetTlsKey` rejects a `not_before` that is not earlier than
-`not_after`. A third method, `EmitEvent`, always fails. Each is described in
+`not_after`. Two more methods, `EmitEvent` and `Worker.GetAttestationForAppKey`,
+always fail. Each is described in
 [The remaining methods](#the-remaining-methods).
 
 ## Transport and mounts
@@ -366,14 +367,12 @@ c8a3dcf06c4e95bd78a5d7a1c8fcff171fc5848cfae804c6fc11bda4dc5d4062
 ECDSA here is deterministic (RFC 6979), so this vector pins the whole encoding
 including the recovery byte. It is the only committed vector for a signature
 chain on this surface; the values above are asserted on every test run.
-[Report data](#report-data) has two of its own.
 
 ## Sign
 
 `Sign` signs a caller-supplied payload with a key the agent derives itself. The
 key is not chosen by the caller: `Sign` calls `GetKey` internally with
 `path = "vms"` and `purpose = "signing"`, always, and only `algorithm` varies.
-That is the same key `Worker.GetAttestationForAppKey` attests.
 
 `SignRequest.algorithm` goes through `normalize_algorithm` first, so `k256` is
 accepted as an alias for `secp256k1` here too. Unlike `GetKey`, `Sign` has **no
@@ -622,59 +621,18 @@ makes it the cheapest liveness probe on either listener.
 
 ### Worker.GetAttestationForAppKey
 
-On the external listener. Derives the application key for `algorithm`, builds
-report data committing to its public key, and returns a `GetQuoteResponse` over
-it. The caller cannot build that report data itself, because it does not know the
-public key until the agent derives it. That is why attesting an app key needs
-its own method rather than the caller-supplied `report_data` that `GetQuote` and
-`Attest` take.
-
-The key is `GetKey(path = "vms", purpose = "signing", algorithm)`, the same key
-`Sign` uses. `algorithm` goes through `normalize_algorithm`, and
-`secp256k1_prehashed` derives under `secp256k1` exactly as it does in `Sign`. An
-empty or unrecognised `algorithm` is an error.
-
-The report data is a DIP-1 tagged ASCII string, zero-padded on the right to 64
-bytes:
+**Removed; always fails.** It returned a quote over the public key of the `vms`
+signing key, to anyone who could reach the external listener, for every app
+whether or not the app ever published that key. The stub derives no key and is
+kept for the same reason as [`EmitEvent`](#emitevent): a caller with the
+`guest:attest-app-key` scope gets HTTP 400 with
 
 ```text
-report_data = prefix || base64url_nopad(public_key)   then right-padded with 0x00 to 64
+GetAttestationForAppKey was removed because it published the app's public key; an app attests its own key by committing it to report_data and calling Attest
 ```
 
-| `algorithm` | `prefix` | `public_key` | Total length |
-|---|---|---|---|
-| `secp256k1`, `k256`, `secp256k1_prehashed` | `dip1::secp256k1c-pk:` (20 bytes) | SEC1 compressed, 33 bytes | 20 + 44 = 64, no padding |
-| `ed25519` | `dip1::ed25519-pk:` (17 bytes) | RFC 8032 raw, 32 bytes | 17 + 43 = 60, padded with 4 zero bytes |
-
-The base64 alphabet is URL-safe and unpadded. The construction fails rather than
-truncating if it would exceed 64 bytes, so a commitment can never silently become
-a valid-looking commitment to a different key. Note that the secp256k1 form fills
-the field exactly: there is no trailing NUL to parse against, so a reader should
-stop at 64 bytes or at the first NUL, whichever comes first.
-
-The `c` in `secp256k1c` records that the point is compressed. A verifier that
-re-derives the commitment from an uncompressed point gets a different string.
-
-`app_key_report_data_matches_its_vectors` in
-`dstack/guest-agent/src/rpc_service.rs` pins both forms against the fixture app
-root key from [Test vector](#test-vector):
-
-```text
-ed25519    "dip1::ed25519-pk:5Pbre1Amf1hrp2V2bbfKlIfxpQb2pJAmrgmhxgVoG9s\0\0\0\0"
-secp256k1  "dip1::secp256k1c-pk:A6t_JdVkVdMAocH3f1f20WGT6JzdntxcXimUtEax8zc9"
-```
-
-`app_key_report_data_accepts_secp256k1_prehashed` asserts that
-`secp256k1_prehashed` produces the second one unchanged.
-
-Because it returns a `GetQuoteResponse`, this method answers on Intel TDX and
-fails everywhere else, exactly as `GetQuote` does.
-
-v1 ships no counterpart, on purpose: no v1 `GetKey(domain, algorithm)` can return
-the key this attests, so a v1 method would hand back an attestation of a public
-key whose private half the caller could not obtain. A v1 application attests its
-own key instead. See
-[There is no v1 AttestAppKey](./guest-api-v1.md#there-is-no-v1-attestappkey).
+An application that wants its key attested does so itself, as
+[v1 describes](./guest-api-v1.md#there-is-no-v1-attestappkey).
 
 ## Tappd
 

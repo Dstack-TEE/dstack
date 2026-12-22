@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cert_client::{kms_failure_kind, CertRequestClient};
 use dstack_attest::default_verifier;
 use dstack_guest_agent_rpc::v0::{
@@ -1168,88 +1167,14 @@ impl WorkerRpc for ExternalRpcHandler {
         })
     }
 
-    /// Legacy and frozen at the v0.5.11 shape. See the RPC's doc comment in
-    /// agent_rpc.proto.
-    ///
-    /// Returns a `GetQuoteResponse`, which only Intel TDX can fill, so this
-    /// fails on every other platform exactly as `GetQuote` does. v1 ships no
-    /// counterpart that lifts the limitation: a v1 application attests its own
-    /// key instead -- derive it at `/v1/GetKey`, commit the public key into
-    /// `report_data`, call `/v1/Attest`, and serve the result to relying
-    /// parties. See the `Worker` service comment in agent_rpc_v1.proto.
-    ///
-    /// The report data comes from `app_key_report_data`, which commits to the
-    /// key `Sign` derives -- same path, purpose and base algorithm -- so the
-    /// attested public key is the one that actually signs.
+    /// Removed, and kept only to say so, like `emit_event`.
     async fn get_attestation_for_app_key(
         self,
-        request: GetAttestationForAppKeyRequest,
+        _request: GetAttestationForAppKeyRequest,
     ) -> Result<GetQuoteResponse> {
-        let report_data = self.app_key_report_data(&request.algorithm).await?;
-        self.state.quote_response(report_data).await
-    }
-}
-
-impl ExternalRpcHandler {
-    /// Derive the app key for `algorithm` and build the DIP-1 report data that
-    /// commits to its public key.
-    ///
-    /// The caller cannot compute this itself -- it does not know the public key
-    /// until the key is derived here -- which is why attesting an app key needs
-    /// its own method instead of the caller-supplied report data `GetQuote`
-    /// and `Attest` take.
-    pub(crate) async fn app_key_report_data(&self, algorithm: &str) -> Result<[u8; 64]> {
-        let algorithm = normalize_algorithm(algorithm);
-        // Prehashing is a signing mode, not a key type: the same secp256k1 key
-        // signs both ways, so derive it under the base name. `Sign` does the
-        // same, and without this the prehashed name reaches `get_key` verbatim
-        // and comes back "Unsupported algorithm".
-        let key_algorithm = match algorithm {
-            "secp256k1_prehashed" => "secp256k1",
-            other => other,
-        };
-        let key_response = InternalRpcHandler {
-            state: self.state.clone(),
-        }
-        .get_key(GetKeyArgs {
-            path: "vms".to_string(),
-            purpose: "signing".to_string(),
-            algorithm: key_algorithm.to_string(),
-            ..Default::default()
-        })
-        .await?;
-
-        let (prefix, pubkey) = match algorithm {
-            "ed25519" => {
-                let key_bytes: [u8; 32] = key_response
-                    .key
-                    .try_into()
-                    .ok()
-                    .context("Key is incorrect")?;
-                let key = Ed25519SigningKey::from_bytes(&key_bytes);
-                ("dip1::ed25519-pk:", key.verifying_key().to_bytes().to_vec())
-            }
-            "secp256k1" | "secp256k1_prehashed" => {
-                let key = SigningKey::from_slice(&key_response.key)
-                    .context("Failed to parse secp256k1 key")?;
-                (
-                    "dip1::secp256k1c-pk:",
-                    key.verifying_key().to_sec1_bytes().to_vec(),
-                )
-            }
-            _ => return Err(anyhow::anyhow!("Unsupported algorithm")),
-        };
-
-        let report_string = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(pubkey));
-        let bytes = report_string.as_bytes();
-        let mut report_data = [0u8; 64];
-        // A longer public key encoding than the 64 bytes of report data would
-        // otherwise truncate into a valid-looking commitment to a different key.
-        if bytes.len() > report_data.len() {
-            anyhow::bail!("report data for {algorithm} does not fit in 64 bytes");
-        }
-        report_data[..bytes.len()].copy_from_slice(bytes);
-        Ok(report_data)
+        anyhow::bail!(
+            "GetAttestationForAppKey was removed because it published the app's public key; an app attests its own key by committing it to report_data and calling Attest"
+        )
     }
 }
 
@@ -1274,7 +1199,7 @@ pub(crate) mod tests {
         config::{AppComposeWrapper, Config},
     };
     use dstack_attest::attestation::AttestationVerifier;
-    use dstack_guest_agent_rpc::v0::{GetAttestationForAppKeyRequest, SignRequest};
+    use dstack_guest_agent_rpc::v0::SignRequest;
     use dstack_types::{AppCompose, AppKeys, EventLogVersion, KeyProvider};
     use ed25519_dalek::ed25519::signature::hazmat::PrehashVerifier;
     use ed25519_dalek::{
@@ -1296,26 +1221,10 @@ pub(crate) mod tests {
         0x1A, 0x2B,
     ];
 
-    fn extract_pubkey_from_report_data(report_data: &[u8], prefix: &str) -> Result<Vec<u8>> {
-        let end = report_data
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(report_data.len());
-        let report_str = std::str::from_utf8(&report_data[..end])?;
-
-        if let Some(base64_pk) = report_str.strip_prefix(prefix) {
-            URL_SAFE_NO_PAD
-                .decode(base64_pk)
-                .context("Failed to decode base64")
-        } else {
-            Err(anyhow::anyhow!("Prefix not found in report data"))
-        }
-    }
-
     /// The attestation embedded in a PEM certificate the agent issued, in the
     /// wire form it was embedded with.
     pub(crate) fn embedded_attestation(pem: &str) -> VersionedAttestation {
-        use base64::engine::general_purpose::STANDARD;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         let body: String = pem
             .lines()
             .filter(|line| !line.starts_with("-----"))
@@ -1761,11 +1670,7 @@ pNs85uhOZE8z2jr8Pg==
 
         let response = handler.sign(request).await.unwrap();
 
-        let report_data = ExternalRpcHandler::new(state)
-            .app_key_report_data("ed25519")
-            .await
-            .unwrap();
-        let pk_bytes = extract_pubkey_from_report_data(&report_data, "dip1::ed25519-pk:").unwrap();
+        let pk_bytes = response.public_key.clone();
 
         let public_key = Ed25519VerifyingKey::try_from(pk_bytes.as_slice()).unwrap();
         let signature = Ed25519Signature::try_from(response.signature.as_slice()).unwrap();
@@ -1786,12 +1691,7 @@ pNs85uhOZE8z2jr8Pg==
 
         let response = handler.sign(request).await.unwrap();
 
-        let report_data = ExternalRpcHandler::new(state)
-            .app_key_report_data("secp256k1")
-            .await
-            .unwrap();
-        let pk_bytes =
-            extract_pubkey_from_report_data(&report_data, "dip1::secp256k1c-pk:").unwrap();
+        let pk_bytes = response.public_key.clone();
 
         let public_key = VerifyingKey::from_sec1_bytes(&pk_bytes).unwrap();
         let signature = K256Signature::try_from(response.signature.as_slice()).unwrap();
@@ -1815,12 +1715,7 @@ pNs85uhOZE8z2jr8Pg==
 
         let response = handler.sign(request).await.unwrap();
 
-        let report_data = ExternalRpcHandler::new(state)
-            .app_key_report_data("secp256k1")
-            .await
-            .unwrap();
-        let pk_bytes =
-            extract_pubkey_from_report_data(&report_data, "dip1::secp256k1c-pk:").unwrap();
+        let pk_bytes = response.public_key.clone();
 
         let public_key = VerifyingKey::from_sec1_bytes(&pk_bytes).unwrap();
         let signature = K256Signature::try_from(response.signature.as_slice()).unwrap();
@@ -1866,80 +1761,6 @@ pNs85uhOZE8z2jr8Pg==
         assert_eq!(result.unwrap_err().to_string(), "Unsupported algorithm");
     }
 
-    const ED25519_REPORT_DATA: &str =
-        "dip1::ed25519-pk:5Pbre1Amf1hrp2V2bbfKlIfxpQb2pJAmrgmhxgVoG9s\0\0\0\0";
-    const SECP256K1_REPORT_DATA: &str =
-        "dip1::secp256k1c-pk:A6t_JdVkVdMAocH3f1f20WGT6JzdntxcXimUtEax8zc9";
-
-    /// The DIP-1 report data the frozen `Worker.GetAttestationForAppKey`
-    /// commits to, wrapped in a TDX quote. Pinned so the commitment format a
-    /// relying party parses cannot drift; v1 has no counterpart method, so
-    /// this is the only surface these bytes appear on.
-    #[tokio::test]
-    async fn app_key_report_data_matches_its_vectors() {
-        let (state, _guard) = setup_test_state().await;
-        for (algorithm, expected) in [
-            ("ed25519", ED25519_REPORT_DATA),
-            ("secp256k1", SECP256K1_REPORT_DATA),
-        ] {
-            let report_data = ExternalRpcHandler::new(state.clone())
-                .app_key_report_data(algorithm)
-                .await
-                .unwrap();
-            assert_eq!(expected.as_bytes(), report_data.as_slice(), "{algorithm}");
-        }
-    }
-
-    /// Prehashing changes how a key signs, not which key it is, so it must
-    /// commit to the same public key as the plain name.
-    #[tokio::test]
-    async fn app_key_report_data_accepts_secp256k1_prehashed() {
-        let (state, _guard) = setup_test_state().await;
-        let prehashed = ExternalRpcHandler::new(state.clone())
-            .app_key_report_data("secp256k1_prehashed")
-            .await
-            .expect("secp256k1_prehashed must be accepted");
-        let plain = ExternalRpcHandler::new(state)
-            .app_key_report_data("secp256k1")
-            .await
-            .unwrap();
-        assert_eq!(prehashed, plain);
-    }
-
-    #[tokio::test]
-    async fn app_key_report_data_rejects_an_unsupported_algorithm() {
-        let (state, _guard) = setup_test_state().await;
-        let result = ExternalRpcHandler::new(state)
-            .app_key_report_data("ecdsa")
-            .await;
-        assert_eq!(result.unwrap_err().to_string(), "Unsupported algorithm");
-    }
-
-    /// The frozen method returns a `GetQuoteResponse`, which only Intel TDX can
-    /// fill. That limitation is why v1 replaced the method with the
-    /// attest-your-own-key flow rather than porting it, so it has to stay
-    /// observable here.
-    #[tokio::test]
-    async fn get_attestation_for_app_key_is_tdx_only() {
-        let (state, _guard) = setup_test_state_with_platform(Some(PlatformEvidence::SevSnp {
-            report: vec![0u8; 1184],
-            cert_chain: Vec::new(),
-            mr_config: String::new(),
-        }))
-        .await;
-
-        let err = ExternalRpcHandler::new(state)
-            .get_attestation_for_app_key(GetAttestationForAppKeyRequest {
-                algorithm: "ed25519".to_string(),
-            })
-            .await
-            .expect_err("the frozen method cannot answer without a TDX quote");
-        assert!(
-            err.to_string().contains("Intel TDX only"),
-            "unexpected error: {err}"
-        );
-    }
-
     /// v0 `GetTlsKey` embeds the attestation in the legacy form it always
     /// did, both in the CSR the KMS decodes and in the certificate it signs.
     #[tokio::test]
@@ -1974,19 +1795,6 @@ pNs85uhOZE8z2jr8Pg==
         let attestation = VersionedAttestation::from_bytes(&response.attestation).unwrap();
         assert!(matches!(attestation, VersionedAttestation::V0 { .. }));
         assert_eq!(&attestation.into_v1().report_data().unwrap()[..5], b"hello");
-    }
-
-    #[tokio::test]
-    async fn get_attestation_for_app_key_answers_on_tdx() {
-        let (state, _guard) = setup_test_state().await;
-        let response = ExternalRpcHandler::new(state)
-            .get_attestation_for_app_key(GetAttestationForAppKeyRequest {
-                algorithm: "ed25519".to_string(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(ED25519_REPORT_DATA.as_bytes(), response.report_data);
-        assert!(!response.quote.is_empty());
     }
 
     /// The frozen v0 signature chain, pinned byte for byte.
@@ -2366,6 +2174,19 @@ pNs85uhOZE8z2jr8Pg==
 
         let err = result.unwrap_err().to_string();
         assert!(err.contains("removed in dstack 0.6.0"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_attestation_for_app_key_reports_its_removal() {
+        let (state, _guard) = setup_test_state().await;
+        let err = ExternalRpcHandler::new(state)
+            .get_attestation_for_app_key(GetAttestationForAppKeyRequest {
+                algorithm: "ed25519".to_string(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("was removed"), "{err}");
     }
 
     /// A quote must not park the runtime. On a single-threaded runtime the

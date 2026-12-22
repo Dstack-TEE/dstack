@@ -995,11 +995,9 @@ mod tests {
         let v0 = WorkerV0Server::<crate::rpc_service::ExternalRpcHandler>::supported_methods();
         let v1 = WorkerV1Server::<ExternalV1RpcHandler>::supported_methods();
 
-        // Closed at v0.5.11. `Health` is post-0.5.11 and never released, so it
-        // lives only on v1. There is no v1 `AttestAppKey`: it would attest the
-        // v0-KDF `vms` key, which no v1 `GetKey(domain, algorithm)` can return,
-        // so a pure-v1 app could never hold the attested private key. A v1 app
-        // attests its own key through `/v1/Attest`.
+        // Closed at v0.5.11, where `GetAttestationForAppKey` is now a failing
+        // stub. `Health` is post-0.5.11 and never released, so it lives only on
+        // v1. A v1 app attests its own key through `/v1/Attest`.
         assert_eq!(
             v0,
             &["Info", "Version", "GetAttestationForAppKey"],
