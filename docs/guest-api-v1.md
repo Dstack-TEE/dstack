@@ -237,7 +237,7 @@ Joining with `:` or `/` is not sufficient here and is not what v1 does.
 
 ```text
 salt = "dstack-guest-v1"                (15 bytes, ASCII; v0 uses "RATLS")
-IKM  = app root secp256k1 private key   (32 bytes, `k256_key` from .appkeys.json)
+IKM  = app key seed                     (32 bytes, see below)
 info = LP("dstack-guest-v1-key") || LP(algorithm) || LP(domain)
 L    = 32
 
@@ -247,6 +247,11 @@ key = HKDF-SHA256(salt, IKM, info, L)   (RFC 5869: extract, then expand)
 `algorithm` is bound as its canonical name, one of the four above, never as the
 string the caller sent. Every algorithm therefore derives from its own `info`, and
 no two algorithms share key material under the same domain.
+
+The app key seed is `app_key_seed` from `.appkeys.json` where it is set, which
+KMS root epochs of [key format v2](app-key-epochs.md#key-formats) do, and the app
+root secp256k1 private key (`k256_key`) otherwise. v0 derives from the same
+seed. The app root secp256k1 key signs the first chain link either way.
 
 The primitive is unchanged from v0, which also used HKDF-SHA256 over the same
 input key material. Two things changed. The `info` now binds the algorithm and a

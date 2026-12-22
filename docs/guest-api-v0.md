@@ -145,12 +145,15 @@ and there is no BIP-32-style hierarchy. The empty string is a valid `path`.
 
 ```text
 salt = "RATLS"                          (5 bytes, ASCII: 52 41 54 4c 53)
-IKM  = app root secp256k1 private key   (32 bytes, of the selected key epochs)
+IKM  = app key seed                     (32 bytes, of the selected key epochs)
 info = path                             (the caller's bytes, verbatim)
 L    = 32
 
 key = HKDF-SHA256(salt, IKM, info, L)   (RFC 5869: extract, then expand)
 ```
+
+The app key seed is the one [v1 defines](guest-api-v1.md#the-kdf): the app root
+secp256k1 private key, or `app_key_seed` under KMS root epochs of key format v2.
 
 `ra_tls::kdf::derive_key` is the implementation. It takes `context_data` as a
 slice of byte slices and hands that slice straight to ring's HKDF `expand`, which
@@ -703,9 +706,9 @@ it to be exactly 64 bytes.
 
 `DeriveKey` is the one method with no counterpart: it derives a **P-256** key
 pair at `path` and issues a certificate for it. Unlike `GetTlsKey`, whose key is
-random, this key is derived from the app root key through the same
+random, this key is derived from the app key seed through the same
 HKDF-SHA256/`RATLS` construction, so it is stable across calls, unless
-`random_seed` is set, which replaces the app root key with 32 fresh random bytes
+`random_seed` is set, which replaces the seed with 32 fresh random bytes
 and makes the result unreproducible. It always requests `ext_app_info = false`
 and takes no validity window.
 
