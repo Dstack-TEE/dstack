@@ -69,14 +69,18 @@ pub fn derive_p256_key_pair_from_bytes(sk_bytes: &[u8], context_data: &[&[u8]]) 
         derive_key(sk_bytes, context_data, 32).or(Err(anyhow!("failed to derive key")))?;
     let derived_sk = p256::SecretKey::from_slice(&derived_sk_bytes)
         .context("failed to decode derived secret key")?;
-    let derived_sk_der = derived_sk
+    p256_key_pair(&derived_sk)
+}
+
+/// The rcgen key pair of a P-256 secret key.
+pub fn p256_key_pair(sk: &p256::SecretKey) -> Result<KeyPair> {
+    let der = sk
         .to_pkcs8_der()
         .context("failed to encode derived secret key")?;
-    let der = PrivateKeyDer::try_from(derived_sk_der.as_bytes())
+    let der = PrivateKeyDer::try_from(der.as_bytes())
         .map_err(|err| anyhow!("failed to decode derived secret key: {err}"))?;
-    let key = KeyPair::from_der_and_sign_algo(&der, &PKCS_ECDSA_P256_SHA256)
-        .context("failed to create derived key pair")?;
-    Ok(key)
+    KeyPair::from_der_and_sign_algo(&der, &PKCS_ECDSA_P256_SHA256)
+        .context("failed to create derived key pair")
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {

@@ -13,7 +13,7 @@ use dstack_kms_rpc::{
     kms_client::KmsClient,
     onboard_server::{OnboardRpc, OnboardServer},
     AttestationInfoResponse, BootstrapRequest, BootstrapResponse, GetKmsKeyRequest, KmsKeyResponse,
-    OnboardRequest, OnboardResponse, SetupStatusResponse,
+    KmsKeys, OnboardRequest, OnboardResponse, SetupStatusResponse,
 };
 use fs_err as fs;
 use k256::ecdsa::SigningKey;
@@ -35,6 +35,7 @@ use tracing::info;
 
 use crate::{
     config::{KmsConfig, RootKeyPaths},
+    crypto::RootSeed,
     main_service::{
         build_boot_info_for_attestation, read_root_attestation, read_root_epoch, root_chain_hashes,
         servable_epoch,
@@ -42,6 +43,7 @@ use crate::{
             app_attest, dstack_client, ensure_kms_allowed, ensure_self_kms_allowed, pad64,
             RootEpochRegistration, RootEpochRegistry,
         },
+        RootSecret,
     },
 };
 
@@ -114,15 +116,12 @@ fn setup_status(cfg: &KmsConfig) -> Result<SetupStatusResponse> {
         return Ok(SetupStatusResponse::default());
     }
     let root = cfg.root_key_paths(read_root_epoch(cfg)?);
-    let ca_key =
-        KeyPair::from_pem(&fs::read_to_string(&root.ca_key)?).context("failed to parse CA key")?;
-    let k256_key =
-        SigningKey::from_slice(&fs::read(&root.k256_key)?).context("failed to parse k256 key")?;
+    let RootSecret { ca_key, k256, .. } = RootSecret::load(&root)?;
     let attestation = read_root_attestation(&root)?;
     Ok(SetupStatusResponse {
         provisioned: true,
         ready: cfg.keys_exists(),
-        k256_pubkey: k256_key.verifying_key().to_sec1_bytes().to_vec(),
+        k256_pubkey: k256.verifying_key().to_sec1_bytes().to_vec(),
         ca_pubkey: ca_key.public_key_der(),
         attestation,
     })
@@ -289,7 +288,6 @@ mod tests {
         compute_expected_measurement, MeasurementInput, OvmfSectionParam,
     };
     use crate::main_service::upgrade_authority::CurrentRootEpoch;
-    use dstack_kms_rpc::KmsKeys;
     use sha2::Digest;
 
     fn hex_of(byte: u8, len: usize) -> String {
@@ -500,8 +498,8 @@ mod tests {
 
         bootstrap_keys(&cfg, &verifier).await.unwrap();
         let root = cfg.root_key_paths(0);
-        let root_ca_key = fs::read(&root.ca_key).unwrap();
-        let k256_key = fs::read(&root.k256_key).unwrap();
+        let seed = fs::read(&root.seed).unwrap();
+        assert!(!root.ca_key.exists() && !root.k256_key.exists());
 
         // A single missing certificate is enough to make `keys_exists()` false,
         // which is what sends the KMS back into onboarding on the next start.
@@ -513,8 +511,7 @@ mod tests {
             format!("{err:#}").contains("already been bootstrapped"),
             "unexpected error: {err:#}"
         );
-        assert_eq!(fs::read(&root.ca_key).unwrap(), root_ca_key);
-        assert_eq!(fs::read(&root.k256_key).unwrap(), k256_key);
+        assert_eq!(fs::read(&root.seed).unwrap(), seed);
     }
 
     #[rocket::async_test]
@@ -531,7 +528,7 @@ mod tests {
 
         bootstrap_keys(&cfg, &verifier).await.unwrap();
         assert!(cfg.keys_exists());
-        assert_ne!(fs::read(&root.ca_key).unwrap(), b"stale");
+        assert!(!root.ca_key.exists());
     }
 
     #[test]
@@ -558,6 +555,7 @@ mod tests {
                         .to_bytes()
                         .to_vec(),
                     attestation: vec![epoch as u8; 4],
+                    root_seed: Vec::new(),
                 })
                 .collect(),
         }
@@ -673,6 +671,36 @@ mod tests {
     }
 
     #[rocket::async_test]
+    async fn a_v2_epoch_is_handed_over_and_stored_as_its_seed() {
+        let cert_dir = tempfile::tempdir().unwrap();
+        let cfg = auto_bootstrap_config(cert_dir.path());
+        let mut res = handover(1);
+        let seed = RootSeed::generate();
+        res.keys.push(KmsKeys {
+            root_seed: seed.as_bytes().to_vec(),
+            ..Default::default()
+        });
+
+        let keys = onboard(&cfg, res, false, unregistered(RootEpochRegistry::Unchecked))
+            .await
+            .unwrap();
+        keys.store(&cfg).unwrap();
+
+        assert!(RootSecret::load(&cfg.root_key_paths(0))
+            .unwrap()
+            .seed
+            .is_none());
+        let paths = cfg.root_key_paths(1);
+        assert!(!paths.ca_key.exists() && !paths.k256_key.exists());
+        let loaded = RootSecret::load(&paths).unwrap();
+        assert_eq!(loaded.seed.unwrap().as_bytes(), seed.as_bytes());
+        assert_eq!(
+            loaded.ca_key.public_key_der(),
+            seed.ca_key().unwrap().public_key_der()
+        );
+    }
+
+    #[rocket::async_test]
     async fn rotation_imports_the_keyring_and_generates_the_next_epoch() {
         let cert_dir = tempfile::tempdir().unwrap();
         let cfg = auto_bootstrap_config(cert_dir.path());
@@ -685,8 +713,8 @@ mod tests {
         keys.store(&cfg).unwrap();
 
         assert_eq!(fs::read(cfg.root_key_paths(1).k256_key).unwrap(), sent[1]);
-        let current = fs::read(cfg.root_key_paths(2).k256_key).unwrap();
-        assert!(!sent.contains(&current));
+        let current = cfg.root_key_paths(2);
+        assert!(current.seed.exists() && !current.k256_key.exists());
     }
 
     #[rocket::async_test]
@@ -907,9 +935,9 @@ mod tests {
         fs::remove_file(cfg.rpc_cert()).unwrap();
         assert!(!setup_status(&cfg).unwrap().ready);
 
-        fs::write(cfg.root_key_paths(0).k256_key, b"invalid key").unwrap();
+        fs::write(cfg.root_key_paths(0).seed, b"invalid seed").unwrap();
         let err = setup_status(&cfg).unwrap_err();
-        assert!(format!("{err:#}").contains("failed to parse k256 key"));
+        assert!(format!("{err:#}").contains("the root seed must be 32 bytes"));
     }
 
     #[test]
@@ -928,27 +956,40 @@ struct EpochRoot {
     ca_key: KeyPair,
     ca_cert: Certificate,
     k256_key: SigningKey,
+    seed: Option<RootSeed>,
     /// Evidence produced when the keys were generated; empty if there is none.
     attestation: Vec<u8>,
 }
 
 impl EpochRoot {
-    fn new(ca_key: KeyPair, k256_key: SigningKey, attestation: Vec<u8>) -> Result<Self> {
-        let ca_cert = self_signed_root_ca(&ca_key)?;
+    fn new(secret: RootSecret, attestation: Vec<u8>) -> Result<Self> {
+        let ca_cert = self_signed_root_ca(&secret.ca_key)?;
         Ok(Self {
-            ca_key,
+            ca_key: secret.ca_key,
             ca_cert,
-            k256_key,
+            k256_key: secret.k256,
+            seed: secret.seed,
             attestation,
         })
     }
 
+    /// New roots are always of key format v2; v1 roots only arrive by handover.
     fn generate() -> Result<Self> {
-        Self::new(
-            KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?,
-            SigningKey::random(&mut rand::rngs::OsRng),
-            Vec::new(),
-        )
+        Self::new(RootSecret::from_seed(RootSeed::generate())?, Vec::new())
+    }
+
+    fn from_handover(keys: KmsKeys) -> Result<Self> {
+        let secret = if keys.root_seed.is_empty() {
+            RootSecret {
+                ca_key: KeyPair::from_pem(&keys.ca_key).context("Failed to parse CA key")?,
+                k256: SigningKey::from_slice(&keys.k256_key)
+                    .context("Failed to parse ECDSA key")?,
+                seed: None,
+            }
+        } else {
+            RootSecret::from_seed(RootSeed::from_slice(&keys.root_seed)?)?
+        };
+        Self::new(secret, keys.attestation)
     }
 
     fn k256_pubkey(&self) -> Vec<u8> {
@@ -969,17 +1010,30 @@ impl EpochRoot {
 
     fn store(&self, paths: &RootKeyPaths) -> Result<()> {
         safe_write(&paths.ca_cert, self.ca_cert.pem())?;
+        // An interrupted attempt may have left files for other keys.
         if !self.attestation.is_empty() {
             safe_write(&paths.attestation, &self.attestation)?;
-        } else if let Err(err) = fs::remove_file(&paths.attestation) {
-            // An interrupted attempt may have left one for other keys.
-            if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(err.into());
-            }
+        } else {
+            remove_if_exists(&paths.attestation)?;
         }
-        safe_write_with_mode(&paths.ca_key, self.ca_key.serialize_pem(), 0o600)?;
-        safe_write_with_mode(&paths.k256_key, self.k256_key.to_bytes(), 0o600)?;
+        // A v2 epoch has no root key files, so a KMS predating v2 fails to load it.
+        if let Some(seed) = &self.seed {
+            remove_if_exists(&paths.ca_key)?;
+            remove_if_exists(&paths.k256_key)?;
+            safe_write_with_mode(&paths.seed, seed.as_bytes(), 0o600)?;
+        } else {
+            remove_if_exists(&paths.seed)?;
+            safe_write_with_mode(&paths.ca_key, self.ca_key.serialize_pem(), 0o600)?;
+            safe_write_with_mode(&paths.k256_key, self.k256_key.to_bytes(), 0o600)?;
+        }
         Ok(())
+    }
+}
+
+fn remove_if_exists(path: &std::path::Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
     }
 }
 
@@ -1133,12 +1187,7 @@ impl Keys {
         let mut history = keys_res
             .keys
             .into_iter()
-            .map(|keys| {
-                let ca_key = KeyPair::from_pem(&keys.ca_key).context("Failed to parse CA key")?;
-                let k256_key =
-                    SigningKey::from_slice(&keys.k256_key).context("Failed to parse ECDSA key")?;
-                EpochRoot::new(ca_key, k256_key, keys.attestation)
-            })
+            .map(EpochRoot::from_handover)
             .collect::<Result<Vec<_>>>()?;
         if history.is_empty() {
             bail!("source KMS handed over no keys");
@@ -1239,7 +1288,7 @@ pub(crate) fn ensure_temp_ca(cfg: &KmsConfig) -> Result<CaCert> {
 pub(crate) async fn update_certs(cfg: &KmsConfig, epoch: u32) -> Result<()> {
     ensure_temp_ca(cfg)?;
     let root = cfg.root_key_paths(epoch);
-    let ca_key = KeyPair::from_pem(&fs::read_to_string(&root.ca_key)?)?;
+    let ca_key = RootSecret::load(&root)?.ca_key;
     let rpc_key = KeyPair::from_pem(&fs::read_to_string(cfg.rpc_key())?)?;
 
     let domain = if cfg.onboard.auto_bootstrap_domain.is_empty() {
