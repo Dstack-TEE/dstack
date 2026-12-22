@@ -2464,6 +2464,10 @@ pub struct AppKeys {
     pub k256_key: Vec<u8>,
     #[serde(with = "hex_bytes")]
     pub k256_signature: Vec<u8>,
+    /// The root of every guest-derived key, from KMS root epochs of key format
+    /// v2; empty otherwise. See [`Self::key_seed`].
+    #[serde(with = "hex_bytes", default)]
+    pub app_key_seed: Vec<u8>,
     pub gateway_app_id: String,
     pub ca_cert: String,
     pub key_provider: KeyProvider,
@@ -2477,6 +2481,16 @@ impl AppKeys {
             1 => &self.sealed_env_key,
             2 => &self.sealed_env_xwing_key,
             _ => &[],
+        }
+    }
+
+    /// The root of every guest-derived key: `app_key_seed` where there is one,
+    /// else the app k256 key, whose public key is published.
+    pub fn key_seed(&self) -> &[u8] {
+        if self.app_key_seed.is_empty() {
+            &self.k256_key
+        } else {
+            &self.app_key_seed
         }
     }
 

@@ -182,6 +182,18 @@ struct KeyParams {
 struct AppRoot {
     k256_key: Vec<u8>,
     k256_signature: Vec<u8>,
+    /// The derivation root of key format v2 epochs; empty for v1.
+    app_key_seed: Vec<u8>,
+}
+
+impl AppRoot {
+    fn key_seed(&self) -> &[u8] {
+        if self.app_key_seed.is_empty() {
+            &self.k256_key
+        } else {
+            &self.app_key_seed
+        }
+    }
 }
 
 struct AppState {
@@ -246,6 +258,7 @@ impl AppState {
             return Ok(AppRoot {
                 k256_key: self.keys.k256_key.clone(),
                 k256_signature: self.keys.k256_signature.clone(),
+                app_key_seed: self.keys.app_key_seed.clone(),
             });
         }
         if let Some(root) = self.roots.lock().await.get(&(root_epoch, app_epoch)) {
@@ -258,6 +271,7 @@ impl AppState {
             root_epoch: Some(root_epoch),
             app_epoch: Some(app_epoch),
             launch_ticket: self.sys.launch_ticket.clone().unwrap_or_default(),
+            app_key_seed: true,
         };
         let cert_pair = generate_self_signed_ra_cert(None)
             .context("failed to generate the self-issued RA-TLS certificate")?;
@@ -285,6 +299,7 @@ impl AppState {
         let root = AppRoot {
             k256_key: response.k256_key,
             k256_signature: response.k256_signature,
+            app_key_seed: response.app_key_seed,
         };
         self.roots
             .lock()
@@ -321,8 +336,8 @@ impl AppState {
     ) -> Result<KeyResult> {
         let root = self.app_root(root_epoch, app_epoch).await?;
         let (key, public_key, link0) = match api {
-            Api::V0 => derive_v0(&root.k256_key, name, purpose, algorithm)?,
-            Api::V1 => derive_v1(&root.k256_key, name, algorithm)?,
+            Api::V0 => derive_v0(&root, name, purpose, algorithm)?,
+            Api::V1 => derive_v1(&root, name, algorithm)?,
         };
         Ok(KeyResult {
             api,
@@ -415,16 +430,16 @@ fn public_key_bytes(secret: &[u8], algorithm: &str) -> Result<Vec<u8>> {
 
 /// Frozen v0 derivation. Returns `(key, public_key, signature_chain[0])`.
 fn derive_v0(
-    app_root: &[u8],
+    app_root: &AppRoot,
     path: &str,
     purpose: &str,
     algorithm: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let derived =
-        derive_key(app_root, &[path.as_bytes()], 32).context("failed to derive the v0 key")?;
+    let derived = derive_key(app_root.key_seed(), &[path.as_bytes()], 32)
+        .context("failed to derive the v0 key")?;
     let public_key = public_key_bytes(&derived, algorithm)?;
-    let app_signing_key =
-        SigningKey::from_slice(app_root).context("app root k256 key is not a valid scalar")?;
+    let app_signing_key = SigningKey::from_slice(&app_root.k256_key)
+        .context("app root k256 key is not a valid scalar")?;
     let link0 = sign_recoverable_keccak256(
         &app_signing_key,
         format!("{purpose}:{}", hex::encode(&public_key)).as_bytes(),
@@ -434,16 +449,16 @@ fn derive_v0(
 
 /// v1 derivation. Returns `(key, public_key, signature_chain[0])`.
 fn derive_v1(
-    app_root: &[u8],
+    app_root: &AppRoot,
     domain: &str,
     algorithm: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let algorithm = KeyAlgorithm::parse(algorithm)?;
-    let secret = derive_app_key(app_root, domain, algorithm)?;
+    let secret = derive_app_key(app_root.key_seed(), domain, algorithm)?;
     let public_key = app_public_key(algorithm, &secret)?;
     let claim = key_claim(algorithm, domain, &public_key)?;
-    let app_signing_key =
-        SigningKey::from_slice(app_root).context("app root k256 key is not a valid scalar")?;
+    let app_signing_key = SigningKey::from_slice(&app_root.k256_key)
+        .context("app root k256 key is not a valid scalar")?;
     let link0 = sign_recoverable_keccak256(&app_signing_key, &claim)?;
     Ok((secret.to_vec(), public_key, link0))
 }
@@ -653,12 +668,20 @@ mod tests {
         0x1A, 0x2B,
     ];
 
+    fn v1_root() -> AppRoot {
+        AppRoot {
+            k256_key: DUMMY_K256_KEY.to_vec(),
+            k256_signature: Vec::new(),
+            app_key_seed: Vec::new(),
+        }
+    }
+
     /// The same vector `get_key_pins_the_frozen_chain_link` asserts in the
     /// guest agent: path "test", purpose "signing", secp256k1.
     #[test]
     fn v0_matches_the_frozen_vector() {
         let (key, public_key, link0) =
-            derive_v0(&DUMMY_K256_KEY, "test", "signing", "secp256k1").unwrap();
+            derive_v0(&v1_root(), "test", "signing", "secp256k1").unwrap();
         assert_eq!(
             hex::encode(&key),
             "52786aa123b0971e283af97f32e25767483d099d66e6c40afeb3a49046b5379e"
@@ -677,8 +700,8 @@ mod tests {
     /// v0 ignored `purpose` in the KDF, so the key is the same with or without it.
     #[test]
     fn v0_purpose_does_not_change_the_key() {
-        let (a, _, _) = derive_v0(&DUMMY_K256_KEY, "test", "", "secp256k1").unwrap();
-        let (b, _, _) = derive_v0(&DUMMY_K256_KEY, "test", "signing", "secp256k1").unwrap();
+        let (a, _, _) = derive_v0(&v1_root(), "test", "", "secp256k1").unwrap();
+        let (b, _, _) = derive_v0(&v1_root(), "test", "signing", "secp256k1").unwrap();
         assert_eq!(a, b);
     }
 
@@ -686,7 +709,7 @@ mod tests {
     #[test]
     fn v1_matches_the_documented_vector() {
         let (key, public_key, _) =
-            derive_v1(&DUMMY_K256_KEY, "storage-encryption", "secp256k1").unwrap();
+            derive_v1(&v1_root(), "storage-encryption", "secp256k1").unwrap();
         assert_eq!(
             hex::encode(&key),
             "5510330f86902ddae38c6d89c93a8408019332c17a429e1abd01c4a28d1544a6"
@@ -700,15 +723,15 @@ mod tests {
     /// v1 and v0 must not collide for the same name.
     #[test]
     fn v0_and_v1_differ() {
-        let (v0, _, _) = derive_v0(&DUMMY_K256_KEY, "test", "", "secp256k1").unwrap();
-        let (v1, _, _) = derive_v1(&DUMMY_K256_KEY, "test", "secp256k1").unwrap();
+        let (v0, _, _) = derive_v0(&v1_root(), "test", "", "secp256k1").unwrap();
+        let (v1, _, _) = derive_v1(&v1_root(), "test", "secp256k1").unwrap();
         assert_ne!(v0, v1);
     }
 
     /// ed25519 reads the same 32 bytes as an RFC 8032 seed.
     #[test]
     fn ed25519_uses_the_same_kdf_output() {
-        let (key, public_key, _) = derive_v0(&DUMMY_K256_KEY, "test", "", "ed25519").unwrap();
+        let (key, public_key, _) = derive_v0(&v1_root(), "test", "", "ed25519").unwrap();
         let seed: [u8; 32] = key.as_slice().try_into().unwrap();
         let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
         assert_eq!(public_key, sk.verifying_key().to_bytes());

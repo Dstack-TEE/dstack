@@ -170,7 +170,7 @@ impl V1RpcHandler {
     ) -> Result<(AppKey, Vec<Vec<u8>>, u32, u32)> {
         let algorithm = Algorithm::parse(algorithm)?;
         let root = self.state.app_root(root_epoch, app_epoch).await?;
-        let key = AppKey::derive(&root.k256_key, domain, algorithm)?;
+        let key = AppKey::derive(&root.key_seed, domain, algorithm)?;
         let chain = vec![key.claim_signature(&root.signing_key)?, root.kms_signature];
         Ok((key, chain, root.epoch, root.app_epoch))
     }
@@ -393,10 +393,10 @@ mod tests {
         let (state, _guard) = state().await;
         let key = crate::rpc_service::tests::HISTORICAL_K256_KEY.to_vec();
         state
-            .insert_historical_root(1, key.clone(), vec![0xab; 65])
+            .insert_historical_root(1, key.clone(), vec![], vec![0xab; 65])
             .await;
         let root = state.historical_root(1, 0).await.unwrap();
-        assert_eq!(root.k256_key, key);
+        assert_eq!(root.key_seed, key);
         assert_eq!(root.kms_signature, [0xab; 65]);
         // An uncached epoch needs the KMS, which a local key provider lacks.
         assert!(state.historical_root(2, 0).await.is_err());

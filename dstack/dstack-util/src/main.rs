@@ -843,6 +843,7 @@ async fn cmd_get_keys(args: GetKeysArgs) -> Result<()> {
             vm_config: String::new(),
             root_epoch: None,
             launch_ticket,
+            app_key_seed: true,
         },
         cert_pair,
         get_keys_verifier()?,
@@ -867,6 +868,7 @@ async fn cmd_get_keys(args: GetKeysArgs) -> Result<()> {
         sealed_env_xwing_key: response.sealed_env_xwing_key,
         k256_key: response.k256_key,
         k256_signature: response.k256_signature,
+        app_key_seed: response.app_key_seed,
         gateway_app_id: response.gateway_app_id,
         key_provider: KeyProvider::Kms {
             app_epoch: response.app_epoch,
@@ -1463,6 +1465,7 @@ fn make_app_keys(
         sealed_env_xwing_key: vec![],
         k256_key: k256_key.to_bytes().to_vec(),
         k256_signature: vec![],
+        app_key_seed: vec![],
         gateway_app_id: "".to_string(),
         ca_cert: cert.pem(),
         key_provider,
