@@ -2935,7 +2935,9 @@ impl<'a> Stage0<'a> {
                     }
                 }
             }
-            if opts.storage_encrypted {
+            // An ephemeral disk keeps the label: its key is gone after this
+            // boot, so a boot without `ephemeral_data_disk` initializes it again.
+            if opts.storage_encrypted && !ephemeral {
                 let device = &self.args.device;
                 cmd!(cryptsetup config --label= $device)
                     .context("failed to clear the LUKS initializing label")?;
@@ -3035,6 +3037,17 @@ impl<'a> Stage0<'a> {
     }
 
     async fn luks_setup(&self, keys: &AppKeys, name: &str, discard: bool) -> Result<()> {
+        // An ephemeral disk is never opened again, so nothing has to be able
+        // to derive its key: no header of an earlier boot unlocks with it.
+        let ephemeral_keys = self
+            .shared
+            .app_compose
+            .ephemeral_data_disk()
+            .then(|| AppKeys {
+                disk_crypt_key: rand::thread_rng().gen::<[u8; 32]>().to_vec(),
+                ..keys.clone()
+            });
+        let keys = ephemeral_keys.as_ref().unwrap_or(keys);
         let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         let root_hd = &self.args.device;
         let sector_offset = PAYLOAD_OFFSET / 512;
