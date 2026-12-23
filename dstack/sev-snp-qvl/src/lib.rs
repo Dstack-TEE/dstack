@@ -1430,6 +1430,21 @@ mod tests {
     }
 
     #[test]
+    fn venice_report_without_bootloader_and_microcode_svns_is_rejected() {
+        let mut report = base_report();
+        report.version = 5;
+        report.cpuid_fam_id = Some(0x1a);
+        report.cpuid_mod_id = Some(0x50);
+
+        let err = decode_amd_snp_report(&report.to_bytes().unwrap()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("lacks a bootloader or microcode SVN"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
     fn malformed_report_fails_closed_before_success() {
         let cert_chain = vec![b"not ask".to_vec(), b"not vcek".to_vec()];
         let expected_report_data = [0u8; 64];

@@ -894,16 +894,13 @@ mod tests {
             } else {
                 &[&version::TLS13]
             };
-            use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
-            let provider = rustls::crypto::CryptoProvider {
-                kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519],
-                ..default_provider()
-            };
-            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_protocol_versions(versions)
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth()
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
         };
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let app = || DstInfo {
@@ -931,7 +928,7 @@ mod tests {
         assert_eq!(counted(), (1, 0));
         assert_eq!(
             proxied_handshake(&state, app(), &backend, client(true)).await,
-            Some(NamedGroup::X25519)
+            Some(NamedGroup::secp384r1)
         );
         assert_eq!(counted(), (1, 1));
         assert!(proxied_handshake(&state, health, &backend, client(false))
