@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`requirements.unsafe_allow_disk_migration`) changes the validated in-memory
   copy of the LUKS header and writes it to the disk, instead of changing the
   header on the disk and reading it again.
+- **`dstack-util` in the guest OS is statically linked**, so it also runs in
+  containers with another libc. The parts that need NVML moved to a new
+  `dstack-gpu` binary, and `dstack-util gpu-info` is now `dstack-gpu info`.
 
 ## [0.6.8] - 2026-12-10
 
