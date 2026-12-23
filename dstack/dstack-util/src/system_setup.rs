@@ -1747,6 +1747,13 @@ mod gpu {
         devices: &[GpuDeviceState],
         policy: &GpuPolicy,
     ) -> Result<()> {
+        if devices.len() != claims.len() {
+            bail!(
+                "gpu state count mismatch: expected {}, got {}",
+                claims.len(),
+                devices.len()
+            );
+        }
         for (index, device) in devices.iter().enumerate() {
             if !device.cc_enabled {
                 bail!("gpu at index {index} does not enable confidential compute mode");
@@ -1980,6 +1987,7 @@ mod gpu {
                 devtools: false,
             }];
             verify_claim_policy(&claims.parsed, &production, &GpuPolicy::default()).unwrap();
+            assert!(verify_claim_policy(&claims.parsed, &[], &GpuPolicy::default()).is_err());
 
             let non_cc = [GpuDeviceState {
                 cc_enabled: false,

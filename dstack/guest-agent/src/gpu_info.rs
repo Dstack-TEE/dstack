@@ -468,7 +468,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_collector_is_reported_as_an_error() {
         let _guard = test_support::exclusive().await;
-        test_support::set_collector("/nonexistent/dstack-util");
+        test_support::set_collector("/nonexistent/dstack-gpu");
         let error = collect().await.expect_err("must fail");
         assert!(
             error.to_string().contains("not installed"),
