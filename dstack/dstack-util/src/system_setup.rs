@@ -660,7 +660,7 @@ impl<'a> GatewayContext<'a> {
         gateway_app_id: &str,
     ) -> Result<GatewayClient<RaClient>> {
         let url = gateway_rpc_url(gateway_url);
-        let any = gateway_app_id == "any";
+        let app_ids = gateway_app_ids(gateway_app_id)?;
         // The KMS root also anchors every other app's CA, so the chain alone
         // admits any app; the app id is checked at the handshake so the agent
         // token is never sent to one.
@@ -670,8 +670,8 @@ impl<'a> GatewayContext<'a> {
             .tls_client_key(client_key.to_string())
             .tls_ca_cert(self.keys.ca_cert.clone())
             .tls_built_in_root_certs(false)
-            .tls_skip_ca_verification(any)
-            .maybe_tls_server_app_ids((!any).then(|| gateway_app_ids(gateway_app_id)))
+            .tls_skip_ca_verification(app_ids.is_none())
+            .maybe_tls_server_app_ids(app_ids)
             .verify_server_attestation(false)
             .build()
             .into_client()
@@ -869,9 +869,7 @@ impl<'a> GatewayContext<'a> {
             info!("dstack-gateway is not enabled");
             return Ok(());
         }
-        if self.keys.gateway_app_id.is_empty() {
-            bail!("Missing allowed dstack-gateway app id");
-        }
+        gateway_app_ids(&self.keys.gateway_app_id)?;
 
         let targets = self.gateway_targets()?;
         let uses_explicit_clusters = !self.shared.sys_config.gateway_clusters.is_empty();
@@ -2401,9 +2399,7 @@ impl GatewayRefresher {
     /// waiting. These are deployment mistakes, not outages, so callers that
     /// retry should give up instead of looping forever.
     pub fn check_config(&self) -> Result<()> {
-        if self.keys.gateway_app_id.is_empty() {
-            bail!("Missing allowed dstack-gateway app id");
-        }
+        gateway_app_ids(&self.keys.gateway_app_id)?;
         if self.shared.sys_config.gateway_urls.is_empty()
             && self.shared.sys_config.gateway_clusters.is_empty()
         {
@@ -2426,13 +2422,23 @@ pub async fn cmd_gateway_refresh(args: GatewayRefreshArgs) -> Result<()> {
         .await
 }
 
-/// `allowed` may list several gateway app ids (e.g. `"<id1>,<id2>"`).
-fn gateway_app_ids(allowed: &str) -> Vec<Vec<u8>> {
-    allowed
+/// `allowed` may list several gateway app ids (e.g. `"<id1>,<id2>"`), or be
+/// `"any"`, for which this returns `None`.
+fn gateway_app_ids(allowed: &str) -> Result<Option<Vec<Vec<u8>>>> {
+    if allowed == "any" {
+        return Ok(None);
+    }
+    // The KMS only issues certificates with 20-byte app ids, so any other
+    // length is a typo, or a fragment of an id split at one.
+    let app_ids: Vec<_> = allowed
         .split(|c: char| !c.is_ascii_hexdigit())
-        .filter(|id| !id.is_empty())
         .filter_map(|id| hex::decode(id).ok())
-        .collect()
+        .filter(|id| id.len() == 20)
+        .collect();
+    if app_ids.is_empty() {
+        bail!("no valid dstack-gateway app id in {allowed:?}");
+    }
+    Ok(Some(app_ids))
 }
 
 struct AppInfo {
@@ -4456,9 +4462,19 @@ mod gateway_registration_refresh_tests {
     fn gateway_app_ids_accept_a_list() {
         let (a, b) = ("aa".repeat(20), "BB".repeat(20));
         assert_eq!(
-            gateway_app_ids(&format!("0x{a}, {b}")),
-            [vec![0xaa; 20], vec![0xbb; 20]]
+            gateway_app_ids(&format!("0x{a}, {b}")).unwrap(),
+            Some(vec![vec![0xaa; 20], vec![0xbb; 20]])
         );
+        assert_eq!(gateway_app_ids("any").unwrap(), None);
+    }
+
+    #[test]
+    fn gateway_app_ids_reject_a_value_without_a_valid_id() {
+        // A mistyped character splits the id into fragments that may still be hex.
+        let mistyped = format!("0x{}g{}", "a".repeat(10), "a".repeat(29));
+        for value in ["", &"a".repeat(39), &mistyped] {
+            assert!(gateway_app_ids(value).is_err(), "{value:?}");
+        }
     }
 
     #[test]
