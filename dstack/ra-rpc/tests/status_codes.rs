@@ -11,6 +11,10 @@
 
 use anyhow::{anyhow, Context, Result};
 use ra_rpc::{CallContext, ErrorExt, RpcCall};
+use ra_tls::{
+    oids::{PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO},
+    rcgen::{CertificateParams, CustomExtension, KeyPair},
+};
 use rocket::local::asynchronous::Client;
 
 /// A foreign error type that keeps its source in the chain, like `thiserror`.
@@ -278,4 +282,22 @@ async fn a_rejection_does_not_echo_the_whole_offending_value() {
     );
     assert!(body.contains("invalid type"), "{body}");
     assert!(body.contains("expected a sequence"), "{body}");
+}
+
+#[tokio::test]
+async fn a_malformed_cert_extension_does_not_fail_a_method_that_ignores_it() {
+    let mut params = CertificateParams::default();
+    params.custom_extensions = [PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO]
+        .map(|oid| CustomExtension::from_oid_content(oid, b"not der".to_vec()))
+        .into();
+    let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+
+    let client = client().await;
+    let response = client
+        .post("/Demo.Echo?json")
+        .identity(cert.pem().as_bytes())
+        .body("{}")
+        .dispatch()
+        .await;
+    assert_eq!(response.status().code, 200);
 }
