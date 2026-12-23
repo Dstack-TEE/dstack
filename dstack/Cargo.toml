@@ -146,7 +146,7 @@ chrono = "0.4.40"
 clap = { version = "4.5.32", features = ["derive", "string"] }
 dashmap = "6.1.0"
 fs-err = "3.1.0"
-fuser = "0.16.0"
+fuser = "0.23.0"
 path-absolutize = "3.1.1"
 futures = "0.3.31"
 libc = "0.2.189"
@@ -180,7 +180,7 @@ hpke = { version = "0.15.1", default-features = false, features = ["alloc", "get
 hex-literal = "1.0.0"
 prost = "0.13.5"
 prost-types = "0.13.5"
-sev = { version = "=6.3.1", default-features = false, features = ["snp", "crypto_nossl"] }
+sev = { version = "=9.0.0", default-features = false, features = ["snp", "crypto_nossl"] }
 scale = { version = "3.7.4", package = "parity-scale-codec", features = [
     "derive",
 ] }
@@ -197,7 +197,7 @@ serde_json = { version = "1.0.140", default-features = false }
 serde_ini = "0.2.0"
 toml = "0.8.20"
 toml_edit = { version = "0.22.24", features = ["serde"] }
-yasna = "0.5.2"
+yasna = { version = "0.6.0", features = ["std"] }
 bytes = "1.11.1"
 nom = "7.1"
 figment = "0.10.19"
@@ -249,7 +249,7 @@ elliptic-curve = { version = "0.13.8", features = ["pkcs8"] }
 getrandom = "0.3.1"
 hkdf = "0.12.4"
 hmac = "0.12.1"
-p256 = "0.13.2"
+p256 = "0.14.0"
 p384 = "0.13"
 rsa = "0.9"
 ring = "0.17.14"

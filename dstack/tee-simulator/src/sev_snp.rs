@@ -5,15 +5,16 @@
 use std::{
     ffi::OsStr,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result};
 use dstack_types::TeeSimulatorConfig;
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyWrite, Request,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
+    Mode, OpenFlags, Owner, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyWrite, Request, SecurityContext, WriteFlags,
 };
 use mock_attestation::sev_snp::SevSnpGenerator;
 
@@ -29,11 +30,15 @@ const TTL: Duration = Duration::ZERO;
 
 pub(crate) struct SevSnpFs {
     generator: Arc<SevSnpGenerator>,
-    report: Vec<u8>,
-    certs: Vec<u8>,
+    evidence: Mutex<Evidence>,
     uid: u32,
     gid: u32,
     host_data: [u8; 32],
+}
+
+struct Evidence {
+    report: Vec<u8>,
+    certs: Vec<u8>,
 }
 
 impl SevSnpFs {
@@ -44,13 +49,19 @@ impl SevSnpFs {
     ) -> Result<Self> {
         let evidence = generator.attest_with_measurement([0; 64], host_data, measurement)?;
         Ok(Self {
+            evidence: Mutex::new(Evidence {
+                certs: encode_cert_table(&evidence.cert_chain)?,
+                report: evidence.report,
+            }),
             generator,
-            report: evidence.report,
-            certs: encode_cert_table(&evidence.cert_chain)?,
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
             host_data,
         })
+    }
+
+    fn evidence(&self) -> std::sync::MutexGuard<'_, Evidence> {
+        self.evidence.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     fn attr(&self, ino: u64) -> Option<FileAttr> {
@@ -58,12 +69,20 @@ impl SevSnpFs {
             ROOT | ENTRY => (FileType::Directory, 0o755, 0),
             PROVIDER => (FileType::RegularFile, 0o444, 10),
             INBLOB => (FileType::RegularFile, 0o200, 0),
-            OUTBLOB => (FileType::RegularFile, 0o400, self.report.len() as u64),
-            CERTS => (FileType::RegularFile, 0o400, self.certs.len() as u64),
+            OUTBLOB => (
+                FileType::RegularFile,
+                0o400,
+                self.evidence().report.len() as u64,
+            ),
+            CERTS => (
+                FileType::RegularFile,
+                0o400,
+                self.evidence().certs.len() as u64,
+            ),
             _ => return None,
         };
         Some(FileAttr {
-            ino,
+            ino: INodeNo(ino),
             size,
             blocks: 0,
             atime: SystemTime::UNIX_EPOCH,
@@ -92,11 +111,12 @@ impl SevSnpFs {
         }
     }
 
-    fn update_report(&mut self, data: &[u8]) -> Result<()> {
+    fn update_report(&self, data: &[u8]) -> Result<()> {
         let report_data: [u8; 64] = data
             .try_into()
             .context("SEV-SNP report data must be exactly 64 bytes")?;
-        let measurement: [u8; 48] = self
+        let mut current = self.evidence();
+        let measurement: [u8; 48] = current
             .report
             .get(0x90..0xc0)
             .context("SEV-SNP report does not contain a measurement")?
@@ -106,73 +126,73 @@ impl SevSnpFs {
             self.generator
                 .attest_with_measurement(report_data, self.host_data, measurement)?;
         let certs = encode_cert_table(&evidence.cert_chain)?;
-        self.report = evidence.report;
-        self.certs = certs;
+        *current = Evidence {
+            report: evidence.report,
+            certs,
+        };
         Ok(())
     }
 }
 
-fn bounded_read(data: &[u8], offset: i64, size: u32) -> Result<&[u8], i32> {
-    if offset < 0 {
-        return Err(libc::EINVAL);
-    }
-    let start = offset as usize;
-    Ok(data
-        .get(start..start.saturating_add(size as usize).min(data.len()))
-        .unwrap_or_default())
+fn bounded_read(data: &[u8], offset: u64, size: u32) -> &[u8] {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    data.get(start..start.saturating_add(size as usize).min(data.len()))
+        .unwrap_or_default()
 }
 
 impl Filesystem for SevSnpFs {
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        match Self::child(parent, name).and_then(|ino| self.attr(ino).map(|attr| (ino, attr))) {
-            Some((_, attr)) => reply.entry(&TTL, &attr, 0),
-            None => reply.error(libc::ENOENT),
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        match Self::child(parent.0, name).and_then(|ino| self.attr(ino)) {
+            Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            None => reply.error(Errno::ENOENT),
         }
     }
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        match self.attr(ino) {
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        match self.attr(ino.0) {
             Some(attr) => reply.attr(&TTL, &attr),
-            None => reply.error(libc::ENOENT),
+            None => reply.error(Errno::ENOENT),
         }
     }
     fn mkdir(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        _mode: Mode,
+        _umask: Mode,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        if parent == ROOT
+        if parent.0 == ROOT
             && name
                 .to_str()
                 .is_some_and(|name| name.starts_with("dstack-"))
         {
             match self.attr(ENTRY) {
-                Some(attr) => reply.entry(&TTL, &attr, 0),
-                None => reply.error(libc::EIO),
+                Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
+                None => reply.error(Errno::EIO),
             }
         } else {
-            reply.error(libc::EACCES);
+            reply.error(Errno::EACCES);
         }
     }
-    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, _name: &OsStr, reply: ReplyEmpty) {
-        if parent == ROOT {
+    fn rmdir(&self, _req: &Request, parent: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        if parent.0 == ROOT {
             reply.ok();
         } else {
-            reply.error(libc::EACCES);
+            reply.error(Errno::EACCES);
         }
     }
     fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let entries: &[(u64, FileType, &str)] = match ino {
+        let entries: &[(u64, FileType, &str)] = match ino.0 {
             ROOT => &[
                 (ROOT, FileType::Directory, "."),
                 (ROOT, FileType::Directory, ".."),
@@ -187,87 +207,101 @@ impl Filesystem for SevSnpFs {
                 (CERTS, FileType::RegularFile, "certs"),
             ],
             _ => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
-        for (index, entry) in entries.iter().enumerate().skip(offset.max(0) as usize) {
-            if reply.add(entry.0, (index + 1) as i64, entry.1, entry.2) {
+        for (index, entry) in entries.iter().enumerate().skip(offset as usize) {
+            if reply.add(INodeNo(entry.0), (index + 1) as u64, entry.1, entry.2) {
                 break;
             }
         }
         reply.ok();
     }
-    fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-        if matches!(ino, PROVIDER | INBLOB | OUTBLOB | CERTS) {
-            reply.opened(0, 1);
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        if matches!(ino.0, PROVIDER | INBLOB | OUTBLOB | CERTS) {
+            reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO);
         } else {
-            reply.error(libc::ENOENT);
+            reply.error(Errno::ENOENT);
         }
     }
     fn create(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
+        _mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        match Self::child(parent, name).filter(|ino| *ino == INBLOB) {
+        match Self::child(parent.0, name).filter(|ino| *ino == INBLOB) {
             Some(ino) => match self.attr(ino) {
-                Some(attr) => reply.created(&TTL, &attr, 0, 0, 1),
-                None => reply.error(libc::EIO),
+                Some(attr) => reply.created(
+                    &TTL,
+                    &attr,
+                    Generation(0),
+                    FileHandle(0),
+                    FopenFlags::FOPEN_DIRECT_IO,
+                ),
+                None => reply.error(Errno::EIO),
             },
-            None => reply.error(libc::EACCES),
+            None => reply.error(Errno::EACCES),
         }
     }
     fn read(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         size: u32,
-        _flags: i32,
-        _lock: Option<u64>,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let data: &[u8] = match ino {
+        let evidence = self.evidence();
+        let data: &[u8] = match ino.0 {
             PROVIDER => b"sev_guest\n",
-            OUTBLOB => &self.report,
-            CERTS => &self.certs,
+            OUTBLOB => &evidence.report,
+            CERTS => &evidence.certs,
             _ => {
-                reply.error(libc::EACCES);
+                reply.error(Errno::EACCES);
                 return;
             }
         };
-        match bounded_read(data, offset, size) {
-            Ok(data) => reply.data(data),
-            Err(errno) => reply.error(errno),
-        }
+        reply.data(bounded_read(data, offset, size));
     }
     fn write(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
-        _lock: Option<u64>,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        if ino != INBLOB || offset != 0 {
-            reply.error(libc::EINVAL);
+        if ino.0 != INBLOB || offset != 0 {
+            reply.error(Errno::EINVAL);
             return;
         }
         match self.update_report(data) {
             Ok(()) => reply.written(data.len() as u32),
-            Err(_) if data.len() != 64 => reply.error(libc::EINVAL),
-            Err(_) => reply.error(libc::EIO),
+            Err(_) if data.len() != 64 => reply.error(Errno::EINVAL),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 }
@@ -356,12 +390,12 @@ mod tests {
 
     #[test]
     fn report_update_is_verified_and_failure_atomic() {
-        let (generator, mut fs) = fixture();
-        let original_report = fs.report.clone();
-        let original_certs = fs.certs.clone();
+        let (generator, fs) = fixture();
+        let original_report = fs.evidence().report.clone();
+        let original_certs = fs.evidence().certs.clone();
         assert!(fs.update_report(&[0x11; 63]).is_err());
-        assert_eq!(fs.report, original_report);
-        assert_eq!(fs.certs, original_certs);
+        assert_eq!(fs.evidence().report, original_report);
+        assert_eq!(fs.evidence().certs, original_certs);
 
         let report_data = [0x55; 64];
         fs.update_report(&report_data).unwrap();
@@ -374,12 +408,12 @@ mod tests {
             generator.root_ca_pem().into_bytes(),
         );
         verifier
-            .verify(&fs.report, &evidence.cert_chain, &report_data)
+            .verify(&fs.evidence().report, &evidence.cert_chain, &report_data)
             .unwrap();
 
-        let first_report = fs.report.clone();
+        let first_report = fs.evidence().report.clone();
         fs.update_report(&[0x77; 64]).unwrap();
-        assert_ne!(fs.report, first_report);
+        assert_ne!(fs.evidence().report, first_report);
     }
 
     #[test]
@@ -397,11 +431,9 @@ mod tests {
         assert_eq!(fs.attr(INBLOB).unwrap().perm, 0o200);
         assert_eq!(fs.attr(OUTBLOB).unwrap().perm, 0o400);
         assert_eq!(fs.attr(CERTS).unwrap().perm, 0o400);
-        assert_eq!(bounded_read(&fs.report, -1, 1), Err(libc::EINVAL));
-        assert_eq!(bounded_read(&fs.report, 0, 8).unwrap(), &fs.report[..8]);
-        assert!(bounded_read(&fs.report, i64::MAX, u32::MAX)
-            .unwrap()
-            .is_empty());
+        let report = &fs.evidence().report;
+        assert_eq!(bounded_read(report, 0, 8), &report[..8]);
+        assert!(bounded_read(report, u64::MAX, u32::MAX).is_empty());
         assert_eq!(SevSnpFs::child(ENTRY, OsStr::new("unknown")), None);
     }
 

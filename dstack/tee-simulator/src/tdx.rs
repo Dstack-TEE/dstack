@@ -4,14 +4,15 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use dstack_types::{TeeSimulatorConfig, VmConfig};
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyWrite, Request, TimeOrNow,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
+    OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite,
+    Request, SetAttr, WriteFlags,
 };
 use mock_attestation::tdx::TdxGenerator;
 use sha2::{Digest, Sha384};
@@ -21,7 +22,6 @@ use crate::TeeBackend;
 const TDX_DEFAULT_MOUNTPOINT: &str = "/sys/kernel/config/tsm/report";
 const PROVIDER_NAME: &str = "com.intel.dcap";
 const PROVIDER_VALUE: &[u8] = b"tdx_guest\n";
-const DIRECT_IO: u32 = 1;
 const TTL: Duration = Duration::ZERO;
 
 const ROOT_INO: u64 = 1;
@@ -252,18 +252,22 @@ fn replay_boot_rtmrs(ccel: &[u8]) -> Result<[[u8; 48]; 4]> {
 }
 
 pub(crate) struct TdxSimulatorFs {
-    state: SimulatorState,
+    state: Mutex<SimulatorState>,
     uid: u32,
     gid: u32,
 }
 
 impl TdxSimulatorFs {
-    fn new(generator: Arc<TdxGenerator>) -> Result<Self> {
+    fn new(generator: Arc<TdxGenerator>, vm_config: Option<&str>) -> Result<Self> {
         Ok(Self {
-            state: SimulatorState::new(generator, CCEL_FIXTURE, None)?,
+            state: Mutex::new(SimulatorState::new(generator, CCEL_FIXTURE, vm_config)?),
             uid: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
         })
+    }
+
+    fn state(&self) -> MutexGuard<'_, SimulatorState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     fn attr(&self, ino: u64) -> Option<FileAttr> {
@@ -272,14 +276,14 @@ impl TdxSimulatorFs {
             PROVIDER_INO | OUTBLOB_INO | GENERATION_INO | CCEL_INO => (
                 FileType::RegularFile,
                 0o400,
-                self.state.content(ino)?.len() as u64,
+                self.state().content(ino)?.len() as u64,
             ),
             INBLOB_INO => (FileType::RegularFile, 0o200, 0),
             RTMR0_INO..=11 => (FileType::RegularFile, 0o600, 48),
             _ => return None,
         };
         Some(FileAttr {
-            ino,
+            ino: INodeNo(ino),
             size,
             blocks: 0,
             atime: SystemTime::UNIX_EPOCH,
@@ -316,71 +320,56 @@ impl TdxSimulatorFs {
 }
 
 impl Filesystem for TdxSimulatorFs {
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let Some(ino) = Self::lookup_ino(parent, name) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        let Some(attr) = self.attr(ino) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        reply.entry(&TTL, &attr, 0);
-    }
-
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        match self.attr(ino) {
-            Some(attr) => reply.attr(&TTL, &attr),
-            None => reply.error(libc::ENOENT),
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        match Self::lookup_ino(parent.0, name).and_then(|ino| self.attr(ino)) {
+            Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            None => reply.error(Errno::ENOENT),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        match self.attr(ino.0) {
+            Some(attr) => reply.attr(&TTL, &attr),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
     fn setattr(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
-        _fh: Option<u64>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        flags: Option<u32>,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        changes: SetAttr,
+        _fh: Option<FileHandle>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let ino = ino.0;
         let truncatable = ino == INBLOB_INO || (RTMR0_INO..=11).contains(&ino);
         if truncatable
-            && size == Some(0)
-            && mode.is_none()
-            && uid.is_none()
-            && gid.is_none()
-            && flags.is_none()
+            && changes.size == Some(0)
+            && changes.mode.is_none()
+            && changes.uid.is_none()
+            && changes.gid.is_none()
+            && changes.flags.is_none()
         {
-            if let Some(attr) = self.attr(ino) {
-                reply.attr(&TTL, &attr);
-            } else {
-                reply.error(libc::ENOENT);
+            match self.attr(ino) {
+                Some(attr) => reply.attr(&TTL, &attr),
+                None => reply.error(Errno::ENOENT),
             }
         } else {
-            reply.error(libc::EACCES);
+            reply.error(Errno::EACCES);
         }
     }
 
     fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let entries: Vec<(u64, FileType, &str)> = match ino {
+        let entries: Vec<(u64, FileType, &str)> = match ino.0 {
             ROOT_INO => vec![
                 (ROOT_INO, FileType::Directory, "."),
                 (ROOT_INO, FileType::Directory, ".."),
@@ -405,45 +394,52 @@ impl Filesystem for TdxSimulatorFs {
                 (RTMR0_INO + 3, FileType::RegularFile, "rtmr3:sha384"),
             ],
             _ => {
-                reply.error(libc::ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
         };
 
         for (index, (entry_ino, kind, name)) in
-            entries.into_iter().enumerate().skip(offset.max(0) as usize)
+            entries.into_iter().enumerate().skip(offset as usize)
         {
-            if reply.add(entry_ino, (index + 1) as i64, kind, name) {
+            if reply.add(INodeNo(entry_ino), (index + 1) as u64, kind, name) {
                 break;
             }
         }
         reply.ok();
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-        if self.attr(ino).is_none() {
-            reply.error(libc::ENOENT);
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        if self.attr(ino.0).is_none() {
+            reply.error(Errno::ENOENT);
         } else {
-            reply.opened(0, DIRECT_IO);
+            reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO);
         }
     }
 
     fn read(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let Some(data) = self.state.content(ino) else {
-            reply.error(libc::EISDIR);
+        let Some(data) = self.state().content(ino.0) else {
+            reply.error(Errno::EISDIR);
             return;
         };
-        let start = offset.max(0) as usize;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
         if start >= data.len() {
             reply.data(&[]);
             return;
@@ -453,41 +449,41 @@ impl Filesystem for TdxSimulatorFs {
     }
 
     fn write(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
         if offset != 0 {
-            reply.error(libc::EINVAL);
+            reply.error(Errno::EINVAL);
             return;
         }
-        let result = match ino {
-            INBLOB_INO => self.state.request_quote(data),
-            RTMR0_INO..=11 => self.state.extend_rtmr((ino - RTMR0_INO) as usize, data),
+        let result = match ino.0 {
+            INBLOB_INO => self.state().request_quote(data),
+            ino @ RTMR0_INO..=11 => self.state().extend_rtmr((ino - RTMR0_INO) as usize, data),
             _ => {
-                reply.error(libc::EACCES);
+                reply.error(Errno::EACCES);
                 return;
             }
         };
         match result {
             Ok(()) => reply.written(data.len() as u32),
-            Err(_) => reply.error(libc::EINVAL),
+            Err(_) => reply.error(Errno::EINVAL),
         }
     }
 
     fn flush(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        _fh: u64,
-        _lock_owner: u64,
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
         reply.ok();
@@ -572,14 +568,7 @@ impl TeeBackend for TdxBackend {
         let generator = Arc::new(TdxGenerator::from_seed(mock_attestation::parse_seed(
             seed,
         )?)?);
-        let mut fs = TdxSimulatorFs::new(generator)?;
-        let ccel = ccel_for_config(CCEL_FIXTURE, config.vm_config.as_deref())?;
-        let (mrtd, rtmrs) = measurements_for_config(&ccel, config.vm_config.as_deref())?;
-        fs.state.ccel = ccel;
-        fs.state.mrtd = mrtd;
-        fs.state.rtmrs = rtmrs;
-        fs.state.outblob = fs.state.make_quote([0; 64])?;
-        Ok(fs)
+        TdxSimulatorFs::new(generator, config.vm_config.as_deref())
     }
 
     fn prepare_mountpoint(mountpoint: &Path) -> Result<()> {

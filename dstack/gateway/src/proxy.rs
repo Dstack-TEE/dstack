@@ -928,7 +928,7 @@ mod tests {
         assert_eq!(counted(), (1, 0));
         assert_eq!(
             proxied_handshake(&state, app(), &backend, client(true)).await,
-            Some(NamedGroup::X25519)
+            Some(NamedGroup::secp384r1)
         );
         assert_eq!(counted(), (1, 1));
         assert!(proxied_handshake(&state, health, &backend, client(false))

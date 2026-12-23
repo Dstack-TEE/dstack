@@ -19,6 +19,7 @@ use std::fmt;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sev::certs::snp::{builtin, ca, Certificate, Chain, Verifiable};
 use sev::firmware::{guest::AttestationReport, host::TcbVersion};
+use sev::parser::ByteParser;
 
 #[cfg(feature = "kds")]
 mod kds;
@@ -329,10 +330,10 @@ impl From<TcbVersion> for AmdSnpTcbVersion {
     fn from(value: TcbVersion) -> Self {
         Self {
             fmc: value.fmc,
-            bootloader: value.bootloader,
+            bootloader: value.bootloader.unwrap_or_default(),
             tee: value.tee,
             snp: value.snp,
-            microcode: value.microcode,
+            microcode: value.microcode.unwrap_or_default(),
         }
     }
 }
@@ -466,14 +467,12 @@ pub fn verify_amd_snp_attestation(
 }
 
 /// Decode an attestation report, rejecting anything that is not report-sized
-/// first.
+/// first, and reports whose TCBs lack a bootloader or microcode SVN.
 ///
-/// `AttestationReport::from_bytes` indexes `bytes[0..4]` and, for a version it
-/// does not know, `bytes[392]`, without looking at the length: a report shorter
-/// than that aborts the process, because release builds are `panic = "abort"`
-/// (`dstack/Cargo.toml`). The report arrives in an unverified attestation blob,
-/// so the length has to be checked on every path that reaches this parser, not
-/// on the three that happened to.
+/// The report arrives in an unverified attestation blob, so the length is
+/// checked on every path that reaches this parser rather than trusting the
+/// parser to do it. Venice TCBs encode neither SVN, and `AmdSnpTcbVersion`
+/// and the VCEK binding rely on both.
 fn decode_amd_snp_report(report_bytes: &[u8]) -> Result<AttestationReport> {
     if report_bytes.len() != AMD_SNP_REPORT_LEN {
         bail!(
@@ -481,8 +480,20 @@ fn decode_amd_snp_report(report_bytes: &[u8]) -> Result<AttestationReport> {
             report_bytes.len()
         );
     }
-    AttestationReport::from_bytes(report_bytes)
-        .map_err(|err| anyhow!("failed to parse amd sev-snp report: {err}"))
+    let report = AttestationReport::from_bytes(report_bytes)
+        .map_err(|err| anyhow!("failed to parse amd sev-snp report: {err}"))?;
+    let tcbs = [
+        report.current_tcb,
+        report.reported_tcb,
+        report.committed_tcb,
+        report.launch_tcb,
+    ];
+    ensure!(
+        tcbs.iter()
+            .all(|tcb| tcb.bootloader.is_some() && tcb.microcode.is_some()),
+        "unsupported amd sev-snp report: TCB lacks a bootloader or microcode SVN"
+    );
+    Ok(report)
 }
 
 /// Decode an attestation report's fields without checking its authenticity.
@@ -669,7 +680,7 @@ fn verify_vcek_binds_report(
         parsed.with_context(|| format!("invalid VCEK {name} extension"))
     };
 
-    if report.chip_id.0 == [0; 64] {
+    if report.chip_id == [0; 64] {
         bail!("amd sev-snp report masks CHIP_ID, so it cannot be bound to its VCEK");
     }
     // Turin VCEKs may carry only the first 8 bytes of CHIP_ID, as in the KDS
@@ -686,11 +697,11 @@ fn verify_vcek_binds_report(
             _ => bail!("invalid VCEK hwID extension"),
         },
     };
-    if !hw_id_lens.contains(&hw_id.len()) || report.chip_id.0[..hw_id.len()] != *hw_id {
+    if !hw_id_lens.contains(&hw_id.len()) || report.chip_id[..hw_id.len()] != *hw_id {
         bail!("VCEK hwID does not match the report chip_id");
     }
 
-    let tcb = report.reported_tcb;
+    let tcb = AmdSnpTcbVersion::from(report.reported_tcb);
     let mut expected = vec![
         ("1.3.6.1.4.1.3704.1.3.1", "blSPL", tcb.bootloader),
         ("1.3.6.1.4.1.3704.1.3.2", "teeSPL", tcb.tee),
@@ -1119,14 +1130,14 @@ mod tests {
             let mut report = AttestationReport {
                 reported_tcb: TcbVersion {
                     fmc: Some(5),
-                    bootloader: 1,
+                    bootloader: Some(1),
                     tee: 2,
                     snp: 3,
-                    microcode: 200,
+                    microcode: Some(200),
                 },
                 ..Default::default()
             };
-            report.chip_id.0 = CHIP_ID;
+            report.chip_id = CHIP_ID;
             report
         }
 
@@ -1175,7 +1186,7 @@ mod tests {
             }
 
             let mut masked = report;
-            masked.chip_id.0 = [0; 64];
+            masked.chip_id = [0; 64];
             assert!(check(&turin_vcek(vec![0; 8], Some(5)), &masked).contains("masks CHIP_ID"));
             let no_fmc = AttestationReport {
                 reported_tcb: TcbVersion {
@@ -1415,6 +1426,21 @@ mod tests {
                 AmdSnpProduct::Milan,
                 AmdSnpProduct::Turin
             ]
+        );
+    }
+
+    #[test]
+    fn venice_report_without_bootloader_and_microcode_svns_is_rejected() {
+        let mut report = base_report();
+        report.version = 5;
+        report.cpuid_fam_id = Some(0x1a);
+        report.cpuid_mod_id = Some(0x50);
+
+        let err = decode_amd_snp_report(&report.to_bytes().unwrap()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("lacks a bootloader or microcode SVN"),
+            "unexpected error: {err:#}"
         );
     }
 

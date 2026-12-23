@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use dstack_attest::{attestation::RootCaPaths, trust_anchors};
 use dstack_types::{TeeSimulatorConfig, TeeVariant};
-use fuser::{Filesystem, MountOption, Session};
+use fuser::{Config, Filesystem, MountOption, Session};
 use tracing::info;
 
 mod nsm;
@@ -88,18 +88,16 @@ fn run_backend<B: TeeBackend>(
     B::prepare_mountpoint(mountpoint)?;
 
     let fs = B::create_filesystem(config)?;
-    let mut session = Session::new(
-        fs,
-        mountpoint,
-        &[
-            MountOption::FSName(format!("dstack-tee-simulator-{}", B::PLATFORM)),
-            MountOption::DefaultPermissions,
-            MountOption::NoSuid,
-            MountOption::NoDev,
-            MountOption::NoExec,
-        ],
-    )
-    .with_context(|| format!("failed to mount FUSE at {}", mountpoint.display()))?;
+    let mut options = Config::default();
+    options.mount_options = vec![
+        MountOption::FSName(format!("dstack-tee-simulator-{}", B::PLATFORM)),
+        MountOption::DefaultPermissions,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+        MountOption::NoExec,
+    ];
+    let session = Session::new(fs, mountpoint, &options)
+        .with_context(|| format!("failed to mount FUSE at {}", mountpoint.display()))?;
 
     info!(
         platform = B::PLATFORM,

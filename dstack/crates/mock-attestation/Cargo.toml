@@ -21,7 +21,7 @@ fs-err.workspace = true
 rcgen.workspace = true
 ciborium.workspace = true
 p384 = { workspace = true, features = ["ecdsa", "pkcs8"] }
-p256 = { workspace = true, features = ["ecdsa", "pkcs8"] }
+p256 = { workspace = true, features = ["ecdsa", "getrandom", "pkcs8"] }
 sha2.workspace = true
 sev.workspace = true
 sev-snp-qvl.workspace = true

@@ -113,6 +113,8 @@ pub(crate) fn create_acceptor_with_cert_resolver(
 ) -> Result<TlsAcceptor> {
     let provider = match proxy_config.tls_crypto_provider {
         CryptoProvider::AwsLcRs => rustls::crypto::aws_lc_rs::default_provider(),
+        // Operator opt-in; ring lacks post-quantum key exchange.
+        #[allow(deprecated)]
         CryptoProvider::Ring => rustls::crypto::ring::default_provider(),
     };
     // Stateless session tickets. TLS 1.2 resumption already works via the
