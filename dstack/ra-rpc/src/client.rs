@@ -80,7 +80,8 @@ impl RaClientConfig {
         }
         if self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some() {
             // Without TLS, or past a redirect, the request skips the pin.
-            if !self.remote_uri.starts_with("https://") {
+            let url = reqwest::Url::parse(&self.remote_uri).context("invalid remote URL")?;
+            if url.scheme() != "https" {
                 bail!("a pinned server certificate requires an https URL");
             }
             builder = builder.redirect(reqwest::redirect::Policy::none());

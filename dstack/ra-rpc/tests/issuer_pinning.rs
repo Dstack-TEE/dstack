@@ -107,6 +107,7 @@ fn a_pinned_issuer_requires_https() {
             .into_client()
     };
     assert!(client("https://kms").is_ok());
+    assert!(client("HTTPS://kms").is_ok());
     assert!(client("http://kms").is_err());
 }
 
