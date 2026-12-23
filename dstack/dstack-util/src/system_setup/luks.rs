@@ -21,6 +21,7 @@ use safe_write::safe_write_with_mode;
 use scopeguard::defer;
 use serde::{de::IgnoredAny, Deserialize};
 use serde_with::{serde_as, DisplayFromStr};
+use sha2::{Digest, Sha256};
 use tracing::info;
 
 /// Size of the binary header that precedes each JSON area.
@@ -30,10 +31,27 @@ struct LuksHeader {
     pub magic: [u8; 6],
     pub version: u16,
     pub hdr_size: u64,
+    pub seqid: u64,
     pub label: [u8; 48],
     pub csum_alg: [u8; 32],
     pub subsystem: [u8; 48],
     pub hdr_offset: u64,
+    pub csum: [u8; 64],
+}
+
+/// Where the binary header stores its checksum.
+const CSUM_RANGE: Range<usize> = 448..512;
+
+/// The SHA-256 checksum of a header copy, as stored in its `csum` field.
+fn luks_header_checksum(binary: &[u8], json_area: &[u8]) -> [u8; 64] {
+    let mut hasher = Sha256::new();
+    hasher.update(&binary[..CSUM_RANGE.start]);
+    hasher.update([0; CSUM_RANGE.end - CSUM_RANGE.start]);
+    hasher.update(&binary[CSUM_RANGE.end..]);
+    hasher.update(json_area);
+    let mut csum = [0; 64];
+    csum[..32].copy_from_slice(&hasher.finalize());
+    csum
 }
 
 impl LuksHeader {
@@ -49,10 +67,12 @@ impl LuksHeader {
             magic: field(data, 0)?,
             version: u16::from_be_bytes(field(data, 6)?),
             hdr_size: u64::from_be_bytes(field(data, 8)?),
+            seqid: u64::from_be_bytes(field(data, 16)?),
             label: field(data, 24)?,
             csum_alg: field(data, 72)?,
             subsystem: field(data, 208)?,
             hdr_offset: u64::from_be_bytes(field(data, 256)?),
+            csum: field(data, CSUM_RANGE.start)?,
         })
     }
 }
@@ -460,19 +480,22 @@ pub(super) struct LuksHeaderState {
     pub(super) volume_key_digest: (String, String),
 }
 
+/// Both header copies must be intact and the same, so that cryptsetup has no
+/// reason to use anything but what is validated here.
 pub(super) fn validate_luks2_headers(mut reader: impl std::io::Read) -> Result<LuksHeaderState> {
     let primary = validate_single_luks2_header(&mut reader, 0)?;
     let secondary = validate_single_luks2_header(&mut reader, 1)?;
     if primary != secondary {
         bail!("LUKS header copies disagree");
     }
-    Ok(primary)
+    Ok(primary.0)
 }
 
+/// Returns the state of a header copy with its size, sequence id and JSON area.
 fn validate_single_luks2_header(
     mut reader: impl std::io::Read,
     hdr_ind: u64,
-) -> Result<LuksHeaderState> {
+) -> Result<(LuksHeaderState, u64, u64, Vec<u8>)> {
     let mut hdr_data = vec![0u8; BINARY_HEADER_SIZE as usize];
     reader
         .read_exact(&mut hdr_data)
@@ -481,10 +504,12 @@ fn validate_single_luks2_header(
         magic,
         version,
         hdr_size,
+        seqid,
         label,
         csum_alg,
         subsystem,
         hdr_offset,
+        csum,
     } = LuksHeader::parse(&hdr_data).context("Failed to decode LUKS header")?;
 
     let expected_magic = match hdr_ind {
@@ -511,7 +536,8 @@ fn validate_single_luks2_header(
     if hdr_offset != hdr_ind * hdr_size {
         bail!("Invalid LUKS header offset: {hdr_offset}");
     }
-    if !(4096..=1024 * 1024 * 16).contains(&hdr_size) {
+    // The sizes cryptsetup accepts; it looks for the secondary copy at these.
+    if !hdr_size.is_power_of_two() || !(0x4000..=0x40_0000).contains(&hdr_size) {
         bail!("Invalid LUKS header size: {hdr_size}");
     }
 
@@ -521,11 +547,13 @@ fn validate_single_luks2_header(
     reader
         .read_exact(&mut jsn_data)
         .context("Failed to read LUKS JSON")?;
+    if csum != luks_header_checksum(&hdr_data, &jsn_data) {
+        bail!("Invalid LUKS header checksum");
+    }
     let json_end = jsn_data
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(jsn_data.len());
-    jsn_data.truncate(json_end);
 
     let LuksJson {
         keyslots,
@@ -538,7 +566,7 @@ fn validate_single_luks2_header(
                 flags,
                 requirements,
             },
-    } = serde_json::from_slice(&jsn_data).context("Failed to decode LUKS JSON")?;
+    } = serde_json::from_slice(&jsn_data[..json_end]).context("Failed to decode LUKS JSON")?;
 
     let mut keyslot_ids: Vec<u8> = keyslots.keys().copied().collect();
     keyslot_ids.sort_unstable();
@@ -683,14 +711,45 @@ fn validate_single_luks2_header(
         }
         (salt.clone(), digest.clone())
     };
-    Ok(LuksHeaderState {
+    let state = LuksHeaderState {
         initializing,
         root_epoch,
         app_epoch,
         token_keyslot,
         keyslots: keyslot_ids,
         volume_key_digest,
-    })
+    };
+    Ok((state, hdr_size, seqid, jsn_data))
+}
+
+/// Recompute the checksum of both header copies after a test changed them.
+#[cfg(test)]
+fn seal_luks_header(header: &mut [u8]) {
+    let hdr_size = LuksHeader::parse(header).unwrap().hdr_size as usize;
+    for copy in header[..2 * hdr_size].chunks_mut(hdr_size) {
+        let (binary, json_area) = copy.split_at_mut(BINARY_HEADER_SIZE as usize);
+        let csum = luks_header_checksum(binary, json_area);
+        binary[CSUM_RANGE].copy_from_slice(&csum);
+    }
+}
+
+#[test]
+fn test_validate_luks2_header_rejects_copies_cryptsetup_would_not_use() {
+    let good = include_bytes!("../../tests/fixtures/luks_header_good").to_vec();
+    let hdr_size = LuksHeader::parse(&good).unwrap().hdr_size as usize;
+    for copy in [0, hdr_size] {
+        let mut header = good.clone();
+        header[copy + CSUM_RANGE.start] ^= 1;
+        let error = validate_luks2_headers(&mut &header[..]).unwrap_err();
+        assert!(error.to_string().contains("Invalid LUKS header checksum"));
+
+        // A newer sequence id makes cryptsetup prefer this copy.
+        let mut header = good.clone();
+        header[copy + 23] ^= 1;
+        seal_luks_header(&mut header);
+        let error = validate_luks2_headers(&mut &header[..]).unwrap_err();
+        assert!(error.to_string().contains("LUKS header copies disagree"));
+    }
 }
 
 #[test]
@@ -717,6 +776,7 @@ fn test_validate_luks2_header() {
         header_data[copy + 24..copy + 24 + LUKS_INITIALIZING_LABEL.len()]
             .copy_from_slice(LUKS_INITIALIZING_LABEL.as_bytes());
     }
+    seal_luks_header(&mut header_data);
     assert!(
         validate_luks2_headers(&mut &header_data[..])
             .expect("Failed to validate LUKS2 header")
@@ -762,6 +822,7 @@ fn patch_luks_json(header: &mut [u8], needle: &[u8], replacement: &[u8]) -> usiz
         patched += 1;
         i += replacement.len();
     }
+    seal_luks_header(header);
     patched
 }
 
