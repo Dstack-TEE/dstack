@@ -64,7 +64,8 @@ value is refused.
 
 ### Compatibility
 
-The VMM forwards `xwing_public_key`, `kem`, and `enc` unchanged.
+The VMM checks the length of `xwing_public_key`, then forwards it, `kem`, and
+`enc` unchanged.
 
 | Guest | VMM | Provider | Result |
 | --- | --- | --- | --- |

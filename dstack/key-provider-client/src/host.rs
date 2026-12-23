@@ -11,6 +11,8 @@ use tokio::{
     net::TcpStream,
 };
 
+use crate::sealing::XWING_PUBLIC_KEY_SIZE;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QuoteRequest {
     pub quote: Vec<u8>,
@@ -37,6 +39,14 @@ pub struct QuoteResponse {
 pub async fn get_key(request: &QuoteRequest, address: IpAddr, port: u16) -> Result<QuoteResponse> {
     if request.quote.len() > 1024 * 1024 {
         bail!("Quote is too long");
+    }
+    if let Some(key) = &request.xwing_public_key {
+        if key.len() != XWING_PUBLIC_KEY_SIZE {
+            bail!(
+                "X-Wing public key is {} bytes; expected {XWING_PUBLIC_KEY_SIZE}",
+                key.len()
+            );
+        }
     }
     let mut tcp_stream = TcpStream::connect((address, port))
         .await
