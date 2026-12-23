@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key, and a boot that turns the option off initializes the disk again. A disk
   last formatted by 0.6.3 to 0.6.8 still opens with its old data; boot this
   release once with the option on before turning it off.
+- Guest: a data disk key epoch migration
+  (`requirements.unsafe_allow_disk_migration`) changes the validated in-memory
+  copy of the LUKS header and writes it to the disk, instead of changing the
+  header on the disk and reading it again.
 
 ## [0.6.8] - 2026-12-10
 

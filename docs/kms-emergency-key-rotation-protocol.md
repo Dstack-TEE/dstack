@@ -164,17 +164,25 @@ copy the header to tmpfs -> validate the copy
           unsafe_allow_disk_migration
           -> old keys of epoch token_or_0
           -> check they unlock the recorded slot (token slot, else slot 0)
-          -> luksKillSlot any other slot
+          -> luksKillSlot any other slot of the copy
           -> luksAddKey (old key authorizes the new key in the free slot)
-          -> recopy and validate -> finish
+          -> validate the copy -> write it to the disk -> finish
   finish: token import (current epochs, surviving slot) -> luksKillSlot others
-          -> recopy, validate, and check the result -> open with the copy
+          -> validate the copy and check the result -> write it to the disk
+          -> open with the copy
 ```
 
-Each step is one LUKS2 metadata commit, which cryptsetup keeps crash-consistent
-across both header copies. Whatever step a crash interrupts, the next boot
-finds either the old key alone or a keyslot the current key already unlocks,
-so trying the current key first resumes the migration. If another rotation
+cryptsetup only ever changes the copy. A migration reads the disk once, for
+the first copy, and only writes it afterwards, so the header the disk is opened
+with is always one that was validated. Validation also refuses a copy whose
+volume key digest changed.
+
+Each write to the disk stores the two header copies one at a time, then the
+keyslot areas, flushing in between. One valid copy survives a crash, and a
+header on the disk never names a keyslot whose area is already wiped. Whatever
+write a crash interrupts, the next boot finds either a keyslot the old key
+still unlocks or one the current key already unlocks, so trying the current key
+first resumes the migration. If another rotation
 happens before that boot, the current key unlocks neither of the two keyslots
 an interrupted migration leaves; the token still names the slot of the recorded
 epochs, so the other slot is dropped, but only once the recorded epochs' key is
