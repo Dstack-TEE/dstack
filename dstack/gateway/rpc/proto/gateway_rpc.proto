@@ -1011,7 +1011,10 @@ message WgPresharedKeyConfig {
   // Use the pre-shared key a CVM sends at registration. Setting it to true
   // fails while any gateway node does not support it: such a node would not
   // tell the CVM to use the key its peers render.
-  bool use_preshared_keys = 1;
+  //
+  // Required, and `optional` only so that the server can reject an absent
+  // value instead of reading it as false (see `SetInstanceReadyRequest.ready`).
+  optional bool use_preshared_keys = 1;
 }
 
 // ==================== Per-Instance Port Policy Override Messages ====================

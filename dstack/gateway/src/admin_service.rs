@@ -948,14 +948,17 @@ impl AdminRpc for AdminRpcHandler {
     async fn get_wg_preshared_key_config(self) -> Result<WgPresharedKeyConfig> {
         let stored = self.state.kv_store().get_wg_preshared_key_config()?;
         Ok(WgPresharedKeyConfig {
-            use_preshared_keys: stored.is_some_and(|c| c.use_preshared_keys),
+            use_preshared_keys: Some(stored.is_some_and(|c| c.use_preshared_keys)),
         })
     }
 
     async fn set_wg_preshared_key_config(self, request: WgPresharedKeyConfig) -> Result<()> {
-        let subject = format!("use_preshared_keys {}", request.use_preshared_keys);
+        let subject = format!("use_preshared_keys {:?}", request.use_preshared_keys);
         let result = async {
-            if request.use_preshared_keys {
+            let use_preshared_keys = request
+                .use_preshared_keys
+                .context("`use_preshared_keys` is required")?;
+            if use_preshared_keys {
                 let unsupported = self.state.kv_store().nodes_without_wg_preshared_keys();
                 ensure!(
                     unsupported.is_empty(),
@@ -963,11 +966,9 @@ impl AdminRpc for AdminRpcHandler {
                      upgrade or remove them first"
                 );
             }
-            let config = GlobalWgPresharedKeyConfig {
-                use_preshared_keys: request.use_preshared_keys,
-            };
-            self.state.kv_store().set_wg_preshared_key_config(&config)?;
-            Ok(())
+            self.state
+                .kv_store()
+                .set_wg_preshared_key_config(&GlobalWgPresharedKeyConfig { use_preshared_keys })
         }
         .await;
         self.audit("set_wg_preshared_key_config", &subject, result)

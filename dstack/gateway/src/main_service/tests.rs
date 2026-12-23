@@ -3258,14 +3258,18 @@ mod wg_preshared_key_policy {
             AdminRpcHandler::construct(CallContext::builder().state(&state.proxy).build()).unwrap()
         };
         let get = || async { admin().get_wg_preshared_key_config().await.unwrap() };
-        assert!(!get().await.use_preshared_keys);
+        assert_eq!(get().await.use_preshared_keys, Some(false));
         admin()
             .set_wg_preshared_key_config(WgPresharedKeyConfig {
-                use_preshared_keys: true,
+                use_preshared_keys: Some(true),
             })
             .await
             .unwrap();
-        assert!(get().await.use_preshared_keys);
+        assert!(admin()
+            .set_wg_preshared_key_config(serde_json::from_str("{}").unwrap())
+            .await
+            .is_err());
+        assert_eq!(get().await.use_preshared_keys, Some(true));
         assert!(state.use_wg_preshared_keys());
     }
 
@@ -3282,7 +3286,9 @@ mod wg_preshared_key_policy {
         let admin = || {
             AdminRpcHandler::construct(CallContext::builder().state(&state.proxy).build()).unwrap()
         };
-        let config = |use_preshared_keys| WgPresharedKeyConfig { use_preshared_keys };
+        let config = |on| WgPresharedKeyConfig {
+            use_preshared_keys: Some(on),
+        };
         let boot_old_build = || {
             state
                 .kv_store
