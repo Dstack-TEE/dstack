@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Migrate existing `sev-snp` and `tdx-seal` CVMs before upgrading the VMM.**
+  Guest OS releases 0.6.4 to 0.6.8 need the sealing parameters stored in
+  `.instance_info` to unlock their disk. The new VMM does not keep them, so
+  these CVMs can fail to start after the VMM upgrade, and rolling the VMM back
+  does not restore the parameters. Move their state, such as KMS roots, to a
+  new CVM on the new guest OS first. Changing the OS image of an existing CVM
+  in place changes its key and does not unlock the old disk.
+
+### Security
+
+- **`sev-snp` and `tdx-seal` always seal to the current TCB.** The guest
+  derived its seed for TCB SVNs stored in host-controlled `.instance_info`, so
+  a host could make a new disk look initialized and have it sealed to an older
+  TCB. The guest now reads the SVNs from its own report on every boot and no
+  longer stores them (GHSA-r4xv-86gh-2vwg). A microcode, TDX module or SNP
+  firmware update that raises the TCB now changes the key; migrate state off
+  these CVMs before such an update.
+
 ## [0.6.8] - 2026-12-10
 
 ### Upgrade notes

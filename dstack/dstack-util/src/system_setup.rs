@@ -2645,42 +2645,14 @@ impl<'a> Stage0<'a> {
         }
         Ok(())
     }
-    /// Whether the encrypted disk a hardware sealing seed unlocks already exists.
-    fn sealed_disk_initialized(&self, provider: KeyProviderKind) -> Result<bool> {
-        let provider = provider.measurement_name();
+    fn require_encrypted_storage(&self, provider: KeyProviderKind) -> Result<()> {
         if !parse_dstack_options(&self.shared)?.storage_encrypted {
-            bail!("the {provider} key provider requires encrypted storage");
+            bail!(
+                "the {} key provider requires encrypted storage",
+                provider.measurement_name()
+            );
         }
-        let status = Command::new("cryptsetup")
-            .arg("isLuks")
-            .arg(&self.args.device)
-            .status()
-            .with_context(|| format!("failed to inspect disk before {provider} sealing"))?;
-        match status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => bail!("failed to inspect disk before {provider} sealing: {status}"),
-        }
-    }
-
-    /// Persist public sealing parameters before the seed unlocks the disk. The
-    /// share is read-only in the guest, so use the acknowledged per-VM
-    /// persistence operation, and stop if it cannot persist.
-    async fn persist_sealing_parameters(
-        &self,
-        provider: KeyProviderKind,
-        instance_info: &InstanceInfo,
-    ) -> Result<()> {
-        let provider = provider.measurement_name();
-        self.shared
-            .sys_config
-            .host_api_url
-            .as_ref()
-            .with_context(|| format!("{provider} sealing requires host API persistence"))?;
-        self.vmm
-            .notify("instance.info", &serde_json::to_string(instance_info)?)
-            .await
-            .with_context(|| format!("failed to persist {provider} sealing parameters"))
+        Ok(())
     }
 
     fn get_tpm_seed(&self) -> Result<Zeroizing<[u8; 32]>> {
@@ -2718,7 +2690,7 @@ impl<'a> Stage0<'a> {
         Ok(seed)
     }
 
-    async fn request_app_keys(&self, app_info: &mut AppInfo) -> Result<AppKeys> {
+    async fn request_app_keys(&self, app_info: &AppInfo) -> Result<AppKeys> {
         let key_provider = self.shared.app_compose.key_provider();
         validate_key_provider_inputs(key_provider, &self.shared.sys_config.kms_urls)?;
         let (seed, provider_id) = match key_provider {
@@ -2731,8 +2703,8 @@ impl<'a> Stage0<'a> {
                     .context("failed to get SGX sealing key")?;
                 (provision.sk, Some(provision.mr.to_vec()))
             }
-            KeyProviderKind::SevSnp => (self.get_snp_seed(app_info).await?, None),
-            KeyProviderKind::TdxSeal => (self.get_tdx_seal_seed(app_info).await?, None),
+            KeyProviderKind::SevSnp => (self.get_snp_seed(app_info)?, None),
+            KeyProviderKind::TdxSeal => (self.get_tdx_seal_seed(app_info)?, None),
             KeyProviderKind::Tpm => (self.get_tpm_seed()?, None),
             KeyProviderKind::None => {
                 info!("no key provider is enabled, generating temporary app keys");
@@ -2822,17 +2794,27 @@ impl<'a> Stage0<'a> {
         Ok(())
     }
 
-    fn is_disk_initialized(&self, opts: &DstackOptions) -> bool {
+    fn is_disk_initialized(&self, opts: &DstackOptions) -> Result<bool> {
         let device = &self.args.device;
 
         // For encrypted storage, just check if LUKS header exists
         // The filesystem check happens after the LUKS device is opened
         let has_luks = if opts.storage_encrypted {
-            let result = cmd!(cryptsetup isLuks $device).is_ok();
-            if result {
-                info!("LUKS header detected on {}", device.display());
+            let status = Command::new("cryptsetup")
+                .arg("isLuks")
+                .arg(device)
+                .status()
+                .context("failed to run cryptsetup isLuks")?;
+            // Any other status says nothing about the header, and a disk
+            // reported as uninitialized is formatted.
+            match status.code() {
+                Some(0) => {
+                    info!("LUKS header detected on {}", device.display());
+                    true
+                }
+                Some(1) => false,
+                _ => bail!("failed to inspect {}: {status}", device.display()),
             }
-            result
         } else {
             false
         };
@@ -2879,7 +2861,7 @@ impl<'a> Stage0<'a> {
         if !initialized {
             info!("No existing filesystem detected on {}", device.display());
         }
-        initialized
+        Ok(initialized)
     }
 
     async fn mount_data_disk(&self, keys: &AppKeys, opts: &DstackOptions) -> Result<()> {
@@ -2899,7 +2881,7 @@ impl<'a> Stage0<'a> {
         if ephemeral {
             info!("discarding previous data disk contents (requirements.ephemeral_data_disk)");
         }
-        let disk_initialized = !ephemeral && self.is_disk_initialized(opts);
+        let disk_initialized = !ephemeral && self.is_disk_initialized(opts)?;
 
         let has_filesystem = if opts.storage_encrypted && disk_initialized {
             info!("Mounting encrypted data disk");
@@ -3353,8 +3335,18 @@ impl<'a> Stage0<'a> {
         Ok(())
     }
 
+    async fn persist_instance_info(&self, instance_info: &InstanceInfo) -> Result<()> {
+        if self.shared.sys_config.host_api_url.is_none() {
+            bail!("persisting the instance info requires the host API");
+        }
+        self.vmm
+            .notify("instance.info", &serde_json::to_string(instance_info)?)
+            .await
+            .context("failed to persist the instance info")
+    }
+
     async fn setup_fs(self) -> Result<Stage1<'a>> {
-        let mut app_info = self
+        let app_info = self
             .measure_app_info()
             .await
             .context("Failed to measure app info")?;
@@ -3365,7 +3357,7 @@ impl<'a> Stage0<'a> {
             .notify_q("boot.progress", "requesting app keys")
             .await;
         let app_keys = self
-            .request_app_keys(&mut app_info)
+            .request_app_keys(&app_info)
             .await
             .context("Failed to request app keys")?;
         if app_keys.disk_crypt_key.is_empty() {
@@ -3402,6 +3394,13 @@ impl<'a> Stage0<'a> {
             opts.storage_encrypted, opts.storage_fs
         );
 
+        // The tdx-seal key is bound to the instance id, so a seed generated on
+        // this boot must reach the host before it is used to format the disk.
+        if self.shared.app_compose.key_provider() == KeyProviderKind::TdxSeal
+            && self.shared.instance_info.instance_id_seed.is_empty()
+        {
+            self.persist_instance_info(&app_info.instance_info).await?;
+        }
         self.mount_data_disk(&app_keys, &opts).await?;
         self.setup_swap(self.shared.app_compose.swap_size, &opts)
             .await?;

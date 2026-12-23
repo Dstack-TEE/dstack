@@ -84,18 +84,28 @@ CVMs continue using `key_provider: kms` and the existing KMS API.
 
 The guest derives a seed through `SNP_GET_DERIVED_KEY` using legacy VCEK at
 VMPL0. The seed binds to launch measurement, guest policy, HOST_DATA, launch
-identity, and a pinned TCB. The guest requires debugging disabled and encrypted
-storage, and verifies the configuration binding before deriving the seed.
+identity, and the committed TCB. The guest requires debugging and migration
+disabled and encrypted storage, and verifies the configuration binding before
+deriving the seed.
 
-Before initializing a new disk, the guest persists public derivation parameters
-in `.instance_info` through the host API. Preserve this file, the encrypted
-disk, and the original launch configuration together. Missing parameters for
-an existing disk, unknown versions, or derivation/unlock failures stop startup.
+The guest always derives the seed for the committed TCB it reads from its own
+attestation report. It stores no TCB and takes none from the host, so the host
+cannot select a TCB below the platform's committed TCB. Derivation or unlock
+failures stop startup.
 
-Recovery requires the original hardware and bound launch inputs. For OS or
-compose changes, or hardware replacement, preserve KMS roots through the
-existing onboarding/replication flow. Firmware updates must support the stored
-derivation TCB and satisfy attestation policy.
+Preserve `.instance_info`, the encrypted disk, and the original launch
+configuration together. `.instance_info` holds the app ID and the seed of the
+instance ID, which HOST_DATA covers, so the disk may not unlock without it.
+
+Recovery requires the original hardware, the same committed TCB, and the bound
+launch inputs. A firmware or microcode update that raises the committed TCB
+changes the seed. For such updates, OS or compose changes, or hardware
+replacement, preserve KMS roots through the existing onboarding/replication
+flow.
+
+CVMs on guest OS 0.6.8 or earlier depend on a TCB stored in `.instance_info`,
+which newer VMMs do not keep. Before upgrading the VMM, move their KMS roots to
+a new CVM on a newer guest OS through the same flow.
 
 The entire KMS CVM, including its OS, is trusted. Protect KMS root and sealing
 keys by keeping the KMS OS and workload under operator control. Application

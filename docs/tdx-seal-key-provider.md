@@ -3,8 +3,8 @@
 The `tdx-seal` key provider derives a CVM's app keys and disk key from the TDX
 module's hardware sealing key (`TDG.MR.KEY.GET`). No KMS, SGX enclave, or other
 service is involved. The same CVM on the same host gets the same keys after every
-restart, as long as the host's TDX module is not updated (see
-[TDX module updates](#tdx-module-updates)). Use it for CVMs that must recover
+restart, as long as the host's TCB (CPU microcode and TDX module) is not
+updated (see [TCB updates](#tcb-updates)). Use it for CVMs that must recover
 their encrypted state on their own, such as a KMS CVM. Application CVMs normally
 keep using `key_provider: kms`.
 
@@ -46,7 +46,7 @@ for simulated or `no_tee` CVMs.
 | RTMR3 at `boot-mr-done` | The app id, compose hash, init scripts, GPU policy, or instance id changes |
 | MROWNER | The host sets a different MROWNER |
 | ATTRIBUTES and XFAM | TD attributes (for example DEBUG) or XSAVE features change |
-| CPUSVN and TEE_TCB_SVN | Fixed at first boot, see [Recovery](#recovery) |
+| CPUSVN and TEE_TCB_SVN | A microcode or TDX module update changes the running TCB |
 
 The guest refuses to derive the key in a debug, profiled, or migratable TD.
 Containers given
@@ -59,19 +59,18 @@ binds the app identity instead.
 
 ## Recovery
 
-When it formats a new disk, the guest seals it to the running CPUSVN and
-TEE_TCB_SVN, and stores them in `.instance_info` (`tdx_sealing`) through the
-host API. Later boots derive the key for the stored SVNs, so a microcode update
-that raises CPUSVN keeps the key. The stored values are host-supplied, but they
-only select a key: values that differ from the first boot derive a key that does
-not unlock the disk. Keep `.instance_info`, the encrypted disk, and the launch
-configuration together. If the parameters are missing for an existing disk, or
-their version is unknown, startup stops.
+The guest always derives the key for the running CPUSVN and TEE_TCB_SVN, read
+from its own TDREPORT. It stores no SVNs and takes none from the host, so the
+host cannot make a new disk be sealed to an older, vulnerable TCB. A disk
+created after a TCB update cannot be unlocked by the older TCB, but a disk
+created before it stays bound to that older TCB. Like any local sealing, it
+gives no rollback protection: the host can restore an older copy of the disk.
 
-This pinning is a trade-off. The TCB the disk was first sealed to can derive the
-key for the disk's lifetime, even after a later update fixes a vulnerability in
-it. Like any local sealing, it gives no rollback protection either: the host can
-restore an older copy of the disk together with its `.instance_info`.
+Keep `.instance_info`, the encrypted disk, and the launch configuration
+together. `.instance_info` holds the app id and the seed of the instance id,
+which RTMR3 covers, so the disk may not unlock without it. The guest stops
+before formatting a new disk if the host does not acknowledge storing a newly
+generated seed.
 
 When a measured input in the table changes, the CVM derives a different key and
 the disk does not unlock. The data stays intact: restoring the original
@@ -79,16 +78,14 @@ configuration on the same host restores the key. Hardware replacement, OS
 upgrades, compose changes, and VM resizing therefore need a migration path
 outside this provider, such as the KMS onboarding and replication flow.
 
-## TDX module updates
+CVMs on guest OS 0.6.8 or earlier depend on SVNs stored in `.instance_info`,
+which newer VMMs do not keep. Before upgrading the VMM, move their state to a
+new CVM on a newer guest OS through the same flow.
 
-Treat every TDX module update on a host that runs `tdx-seal` CVMs as a key-loss
-event, and migrate state such as KMS roots off those CVMs first. Intel only
-specifies that sealing keys are bound to the platform; it does not promise that
-they survive a module update, and the stored SVNs cannot recover a key the new
-module derives differently. Two known cases:
+## TCB updates
 
-- Module 2.0.20 (and 1.5.36) mixes the key policy into the derivation, while
-  2.0.18 (and 1.5.34) does not. The SVNs stay the same, but every key changes.
-- Module 2.0.18 refuses a request for a lower module major SVN
-  (`TEE_TCB_SVN[1]`), although it accepts a lower CPUSVN and a lower minor SVN
-  (`TEE_TCB_SVN[0]`). An update that raises the major SVN loses the key.
+Treat every microcode or TDX module update on a host that runs `tdx-seal` CVMs
+as a key-loss event, and migrate state such as KMS roots off those CVMs first.
+An update that raises CPUSVN or TEE_TCB_SVN changes the key. A module update can
+change it even when the SVNs stay the same: module 2.0.20 (and 1.5.36) mixes the
+key policy into the derivation, while 2.0.18 (and 1.5.34) does not.

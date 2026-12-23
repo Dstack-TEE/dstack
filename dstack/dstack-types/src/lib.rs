@@ -780,7 +780,7 @@ pub enum KeyProviderKind {
     TdxSeal,
 }
 
-/// Instance identity and public recovery metadata shared by the VMM and guest.
+/// Instance identity shared by the VMM and guest.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct InstanceInfo {
     #[serde(default, with = "hex_bytes")]
@@ -789,34 +789,6 @@ pub struct InstanceInfo {
     pub instance_id: Vec<u8>,
     #[serde(default, with = "hex_bytes")]
     pub app_id: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snp_sealing: Option<SnpSealingParameters>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tdx_sealing: Option<TdxSealingParameters>,
-}
-
-/// Public parameters needed to reproduce the SNP sealing seed after a restart.
-/// Version 1 fixes the root, guest fields, VMPL, and guest SVN in the provider.
-#[serde_with::serde_as]
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SnpSealingParameters {
-    pub version: u32,
-    // A string preserves all 64 bits through JSON consumers using IEEE doubles.
-    #[serde_as(as = "serde_with::DisplayFromStr")]
-    pub tcb_version: u64,
-}
-
-/// Public parameters needed to reproduce the TDX sealing seed after a restart.
-/// Version 1 fixes the key policy, masks and salt in the provider.
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct TdxSealingParameters {
-    pub version: u32,
-    #[serde(with = "hex_bytes")]
-    pub cpusvn: [u8; 16],
-    #[serde(with = "hex_bytes")]
-    pub tee_tcb_svn: [u8; 16],
 }
 
 impl KeyProviderKind {
@@ -2620,61 +2592,26 @@ mod key_provider_tests {
         let raw = r#"{"instance_id_seed":"0102","instance_id":"03","app_id":"04"}"#;
         let info: InstanceInfo = serde_json::from_str(raw).unwrap();
         assert_eq!(info.instance_id_seed, [1, 2]);
-        assert!(info.snp_sealing.is_none());
         assert_eq!(serde_json::to_string(&info).unwrap(), raw);
+        let with_legacy_sealing = format!(
+            r#"{{"instance_id_seed":"0102","instance_id":"03","app_id":"04","snp_sealing":{{"version":1,"tcb_version":"257"}},"tdx_sealing":{{"version":1,"cpusvn":"{}","tee_tcb_svn":"{}"}}}}"#,
+            "08".repeat(16),
+            "09".repeat(16),
+        );
+        let migrated: InstanceInfo = serde_json::from_str(&with_legacy_sealing).unwrap();
+        assert_eq!(serde_json::to_string(&migrated).unwrap(), raw);
         let empty: InstanceInfo = serde_json::from_str("{}").unwrap();
         assert!(empty.app_id.is_empty());
     }
 
     #[test]
-    fn snp_metadata_preserves_full_tcb_precision() {
-        let metadata = SnpSealingParameters {
-            version: 1,
-            tcb_version: u64::MAX - 1,
-        };
-        let encoded = serde_json::to_value(metadata).unwrap();
-        assert_eq!(encoded["tcb_version"], (u64::MAX - 1).to_string());
-        assert_eq!(
-            serde_json::from_value::<SnpSealingParameters>(encoded).unwrap(),
-            metadata
-        );
-        assert!(
-            serde_json::from_str::<SnpSealingParameters>(r#"{"version":1,"tcb_version":1}"#)
-                .is_err()
-        );
-        assert!(serde_json::from_str::<SnpSealingParameters>(
-            r#"{"version":1,"tcb_version":"1","root_key_select":0}"#
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn tdx_seal_provider_and_metadata_encoding() {
+    fn tdx_seal_provider_encoding() {
         let compose: AppCompose = serde_json::from_value(serde_json::json!({
             "name": "tdx-seal-test", "runner": "docker-compose", "manifest_version": "3", "docker_compose_file": "", "key_provider": "tdx-seal"
         }))
         .unwrap();
         assert_eq!(compose.key_provider(), KeyProviderKind::TdxSeal);
         assert_eq!(compose.key_provider().measurement_name(), "tdx-seal");
-        let raw = format!(
-            r#"{{"instance_id_seed":"","instance_id":"","app_id":"","tdx_sealing":{{"version":1,"cpusvn":"{}","tee_tcb_svn":"{}"}}}}"#,
-            "08".repeat(16),
-            "09".repeat(16)
-        );
-        let info: InstanceInfo = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            info.tdx_sealing,
-            Some(TdxSealingParameters {
-                version: 1,
-                cpusvn: [8; 16],
-                tee_tcb_svn: [9; 16],
-            })
-        );
-        assert_eq!(serde_json::to_string(&info).unwrap(), raw);
-        assert!(serde_json::from_str::<TdxSealingParameters>(
-            r#"{"version":1,"cpusvn":"00","tee_tcb_svn":"00"}"#
-        )
-        .is_err());
     }
 
     #[test]

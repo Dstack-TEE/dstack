@@ -67,16 +67,10 @@ impl Drop for KeyResponse {
 }
 
 const SNP_GET_DERIVED_KEY: libc::Ioctl = libc::_IOWR::<GuestRequest>(b'S' as u32, 1);
+const POLICY_MIGRATE_MA: u64 = 1 << 18;
+const POLICY_DEBUG: u64 = 1 << 19;
 
-fn tcb_not_newer(requested: u64, available: u64) -> bool {
-    requested
-        .to_le_bytes()
-        .iter()
-        .zip(available.to_le_bytes())
-        .all(|(requested, available)| *requested <= available)
-}
-
-fn report_tcbs(report: &[u8]) -> Result<(u64, u64)> {
+fn committed_tcb(report: &[u8]) -> Result<u64> {
     if report.len() != SNP_REPORT_SIZE {
         bail!("invalid SNP sealing report length");
     }
@@ -92,28 +86,22 @@ fn report_tcbs(report: &[u8]) -> Result<(u64, u64)> {
     if report[0x30..0x34] != [0; 4] {
         bail!("snp sealing requires VMPL0");
     }
-    if read_u64(8) & (1 << 19) != 0 {
+    let policy = read_u64(8);
+    if policy & POLICY_DEBUG != 0 {
         bail!("snp sealing requires a guest with debugging disabled");
     }
-    Ok((read_u64(0x1e0), read_u64(0x1f0)))
+    if policy & POLICY_MIGRATE_MA != 0 {
+        bail!("snp sealing requires a guest with migration disabled");
+    }
+    Ok(read_u64(0x1e0))
 }
 
-fn get_tcbs() -> Result<(u64, u64)> {
+fn get_committed_tcb() -> Result<u64> {
     let mut firmware = Firmware::open().context("failed to open SNP guest device")?;
     let report = firmware
         .get_report(Some(1), Some([0; 64]), Some(0))
         .map_err(|err| anyhow::anyhow!("failed to get SNP sealing report: {err}"))?;
-    report_tcbs(&report)
-}
-
-/// Choose a supported initial TCB. Persist it before using the sealing seed;
-/// subsequent boots must reuse it, including after firmware updates.
-pub fn initial_tcb_version() -> Result<u64> {
-    let (committed, launch) = get_tcbs()?;
-    if !tcb_not_newer(committed, launch) {
-        bail!("committed SNP TCB exceeds launch TCB");
-    }
-    Ok(committed)
+    committed_tcb(&report)
 }
 
 fn check_status(exitinfo2: u64, status: u32) -> Result<()> {
@@ -128,12 +116,11 @@ fn check_status(exitinfo2: u64, status: u32) -> Result<()> {
 }
 
 /// Derive a sealing seed bound to policy, launch measurement, HOST_DATA,
-/// launch identity, VMPL0, and the persisted TCB. Never logs the seed.
-pub fn derive_sealing_seed(tcb_version: u64) -> Result<Zeroizing<[u8; 32]>> {
-    let (_, launch) = get_tcbs()?;
-    if !tcb_not_newer(tcb_version, launch) {
-        bail!("stored SNP sealing TCB exceeds launch TCB");
-    }
+/// launch identity, VMPL0, and the committed TCB read from the guest's own
+/// report, so the host cannot select a TCB below it. Committing a newer TCB
+/// changes the seed. Never logs the seed.
+pub fn derive_sealing_seed() -> Result<Zeroizing<[u8; 32]>> {
+    let tcb_version = get_committed_tcb()?;
     let device = OpenOptions::new()
         .read(true)
         .write(true)
@@ -195,26 +182,19 @@ mod tests {
     }
 
     #[test]
-    fn tcb_comparison_is_componentwise() {
-        assert!(tcb_not_newer(0x0101, 0x0202));
-        assert!(tcb_not_newer(0x0202, 0x0202));
-        assert!(!tcb_not_newer(0x0103, 0x0202));
-        assert!(!tcb_not_newer(0x0301, 0x0202));
-    }
-
-    #[test]
-    fn rejects_invalid_report_and_debug_guest() {
+    fn rejects_invalid_or_unsealable_reports() {
         let mut report = vec![0; SNP_REPORT_SIZE];
-        assert!(report_tcbs(&report).is_err());
+        assert!(committed_tcb(&report).is_err());
         report[0] = 3;
         report[0x1e0..0x1e8].copy_from_slice(&1u64.to_le_bytes());
-        report[0x1f0..0x1f8].copy_from_slice(&2u64.to_le_bytes());
-        assert_eq!(report_tcbs(&report).unwrap(), (1, 2));
+        assert_eq!(committed_tcb(&report).unwrap(), 1);
         report[0x30] = 1;
-        assert!(report_tcbs(&report).is_err());
+        assert!(committed_tcb(&report).is_err());
         report[0x30] = 0;
-        report[8..16].copy_from_slice(&(1u64 << 19).to_le_bytes());
-        assert!(report_tcbs(&report).is_err());
-        assert!(report_tcbs(&report[..100]).is_err());
+        for policy in [POLICY_MIGRATE_MA, POLICY_DEBUG] {
+            report[8..16].copy_from_slice(&policy.to_le_bytes());
+            assert!(committed_tcb(&report).is_err());
+        }
+        assert!(committed_tcb(&report[..100]).is_err());
     }
 }
