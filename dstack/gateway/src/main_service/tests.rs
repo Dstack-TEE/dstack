@@ -3130,3 +3130,52 @@ mod wg_key_proof_policy {
         handler.ensure_from_gateway().unwrap();
     }
 }
+
+mod client_cert_extensions {
+    use super::*;
+    use ra_tls::{
+        oids::{PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO},
+        rcgen::{CertificateParams, CustomExtension, KeyPair},
+    };
+
+    fn handler(state: &TestState, extensions: Vec<CustomExtension>) -> RpcHandler {
+        let mut params = CertificateParams::default();
+        params.custom_extensions = extensions;
+        let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        RpcHandler::construct(
+            CallContext::builder()
+                .state(&state.proxy)
+                .client_cert(ClientCert::new(cert.der().to_vec()))
+                .build(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn malformed_app_info_does_not_fall_back_to_attestation() {
+        let state = create_test_state().await;
+        let malformed =
+            CustomExtension::from_oid_content(PHALA_RATLS_APP_INFO, b"not der".to_vec());
+        let err = handler(&state, vec![malformed])
+            .register_cvm(RegisterCvmRequest::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to get extension"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_app_id_is_rejected() {
+        let state = create_test_state().await;
+        let octet_string = [&[4, state.my_app_id.len() as u8], &state.my_app_id[..]].concat();
+        let app_id = CustomExtension::from_oid_content(PHALA_RATLS_APP_ID, octet_string);
+        handler(&state, vec![app_id.clone()])
+            .ensure_from_gateway()
+            .unwrap();
+        handler(&state, vec![app_id.clone(), app_id])
+            .ensure_from_gateway()
+            .unwrap_err();
+    }
+}
