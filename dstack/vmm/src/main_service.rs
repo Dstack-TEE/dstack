@@ -1096,7 +1096,7 @@ impl VmmRpc for RpcHandler {
         vm_work_dir
             .put_manifest(&manifest)
             .context("Failed to write manifest")?;
-        let work_dir = self.prepare_work_dir(&id, &request, &app_id)?;
+        let work_dir = self.prepare_work_dir(&id, &request)?;
         if let Err(err) = vm_work_dir.set_started(!request.stopped) {
             warn!("Failed to set started: {}", err);
         }

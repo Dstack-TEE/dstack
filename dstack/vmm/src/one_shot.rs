@@ -275,7 +275,6 @@ Compose file content (first 200 chars):
         manifest: manifest.clone(),
         image,
         cid: one_shot_cid, // Avoid conflict with existing VMs
-        workdir: workdir_path.clone(),
         gateway_enabled: app_compose.gateway_enabled(),
     };
 

@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use base64::prelude::*;
 use dstack_kms_rpc::{kms_client::KmsClient, SealedEnvPubKeyRequest};
 use dstack_types::mr_config::{MrConfig, MrConfigV3};
-use dstack_types::{gpu_policy_hash, AppCompose, TeeVariant};
+use dstack_types::{gpu_policy_hash, AppCompose, InstanceInfo, TeeVariant};
 use fs_err as fs;
 use ra_rpc::client::RaClient;
 use sha2::{Digest, Sha256};
@@ -235,10 +235,13 @@ impl VmWorkDir {
         app_compose: &AppCompose,
         app_epoch: Option<u32>,
     ) -> Result<Option<String>> {
-        match launch_mr_config_version(manifest, config, app_compose)? {
+        let version = launch_mr_config_version(manifest, config, app_compose)?;
+        let instance_info = self.prepare_instance_info(&manifest.app_id, app_compose)?;
+        match version {
             Some(MrConfigVersion::V3) => self
                 .prepare_mr_config_v3(
                     app_compose,
+                    instance_info,
                     manifest.gpus.as_ref().is_some_and(GpuConfig::has_gpus),
                     app_epoch,
                 )
@@ -247,9 +250,60 @@ impl VmWorkDir {
         }
     }
 
+    /// Fill in and store the identity the guest boots with. Only the VMM
+    /// writes it.
+    fn prepare_instance_info(
+        &self,
+        manifest_app_id: &str,
+        app_compose: &AppCompose,
+    ) -> Result<InstanceInfo> {
+        let manifest_app_id = manifest_app_id
+            .strip_prefix("0x")
+            .unwrap_or(manifest_app_id);
+        let manifest_app_id = hex::decode(manifest_app_id).context("invalid app ID")?;
+        let mut instance_info = self
+            .instance_info_or_default()
+            .context("failed to read instance info")?;
+        if instance_info.app_id.is_empty() {
+            instance_info.app_id = if manifest_app_id.is_empty() {
+                self.app_compose_hash()
+                    .context("failed to get compose hash")?[..20]
+                    .to_vec()
+            } else {
+                manifest_app_id
+            };
+        } else if !manifest_app_id.is_empty() && instance_info.app_id != manifest_app_id {
+            bail!("instance info app ID does not match the manifest");
+        }
+        if instance_info.app_id.len() != 20 {
+            bail!(
+                "invalid app ID length: expected 20 bytes, got {}",
+                instance_info.app_id.len()
+            );
+        }
+        if instance_info.instance_id_seed.is_empty() {
+            instance_info.instance_id_seed = vec![0_u8; 20];
+            getrandom::fill(&mut instance_info.instance_id_seed)
+                .context("failed to generate instance ID seed")?;
+        }
+        instance_info.instance_id = if app_compose.no_instance_id {
+            Vec::new()
+        } else {
+            let id_path = [&instance_info.instance_id_seed[..], &instance_info.app_id].concat();
+            Sha256::digest(id_path)[..20].to_vec()
+        };
+        safe_write::safe_write(
+            self.instance_info_path(),
+            serde_json::to_string(&instance_info).context("failed to serialize instance info")?,
+        )
+        .context("failed to write instance info")?;
+        Ok(instance_info)
+    }
+
     fn prepare_mr_config_v3(
         &self,
         app_compose: &AppCompose,
+        instance_info: InstanceInfo,
         has_gpus: bool,
         app_epoch: Option<u32>,
     ) -> Result<String> {
@@ -267,55 +321,17 @@ impl VmWorkDir {
         } else {
             None
         };
-        let mut instance_info = self
-            .instance_info_or_default()
-            .context("failed to get instance info")?;
-        let app_id = if instance_info.app_id.is_empty() {
-            compose_hash[..20].to_vec()
-        } else {
-            instance_info.app_id.clone()
-        };
-        if app_id.len() != 20 {
-            bail!(
-                "invalid app ID length: expected 20 bytes, got {}",
-                app_id.len()
-            );
-        }
-
-        let disk_reusable = !app_compose.key_provider().is_none();
-        if !disk_reusable || instance_info.instance_id_seed.is_empty() {
-            instance_info.instance_id_seed = {
-                let mut seed = vec![0_u8; 20];
-                getrandom::fill(&mut seed).context("failed to generate instance ID seed")?;
-                seed
-            };
-        }
-
-        let instance_id = if app_compose.no_instance_id {
-            Vec::new()
-        } else {
-            let mut id_path = instance_info.instance_id_seed.clone();
-            id_path.extend_from_slice(&app_id);
-            Sha256::digest(id_path)[..20].to_vec()
-        };
-        instance_info.app_id = app_id.clone();
-        instance_info.instance_id = instance_id.clone();
-        safe_write::safe_write(
-            self.instance_info_path(),
-            serde_json::to_string(&instance_info).context("failed to serialize instance info")?,
-        )
-        .context("failed to write instance info")?;
 
         // Manifest v3 is the fail-closed capability signal: older guests
         // reject its string version instead of seeing an unknown MrConfigV3
         // field generated by a newer VMM.
         let mr_config = MrConfigV3::new(
-            app_id,
+            instance_info.app_id,
             compose_hash.to_vec(),
             gpu_policy_hash,
             app_compose.key_provider(),
             app_compose.key_provider_id.clone(),
-            instance_id,
+            instance_info.instance_id,
         )
         .with_app_epoch(app_epoch);
         Ok(bind_init_script_hashes(mr_config, app_compose).to_canonical_json())
@@ -326,6 +342,68 @@ impl VmWorkDir {
 mod tests {
     use super::*;
     use dstack_types::KeyProviderKind;
+
+    fn new_workdir(temp: &tempfile::TempDir) -> VmWorkDir {
+        let workdir = VmWorkDir::new(temp.path());
+        fs::create_dir_all(workdir.shared_dir()).unwrap();
+        workdir
+    }
+
+    #[test]
+    fn launch_rederives_the_instance_id_of_a_stored_instance_info() {
+        let temp = tempfile::tempdir().unwrap();
+        let workdir = new_workdir(&temp);
+        let stored = serde_json::json!({
+            "instance_id_seed": "11".repeat(20),
+            "instance_id": "",
+            "app_id": "33".repeat(20),
+        });
+        fs::write(workdir.instance_info_path(), stored.to_string()).unwrap();
+        let compose = app_compose(serde_json::json!("3"));
+        let info = workdir
+            .prepare_instance_info(&"33".repeat(20), &compose)
+            .unwrap();
+        let id_path = [[0x11; 20], [0x33; 20]].concat();
+        assert_eq!(info.instance_id_seed, vec![0x11; 20]);
+        assert_eq!(info.instance_id, Sha256::digest(id_path)[..20].to_vec());
+        assert!(workdir
+            .prepare_instance_info(&"44".repeat(20), &compose)
+            .is_err());
+    }
+
+    #[test]
+    fn launch_persists_a_seed_for_an_instance_info_without_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let workdir = new_workdir(&temp);
+        let stored = serde_json::json!({ "app_id": "33".repeat(20) });
+        fs::write(workdir.instance_info_path(), stored.to_string()).unwrap();
+        let compose = app_compose(serde_json::json!("3"));
+        let info = workdir
+            .prepare_instance_info(&"33".repeat(20), &compose)
+            .unwrap();
+        assert_eq!(info.instance_id_seed.len(), 20);
+        let again = workdir
+            .prepare_instance_info(&"33".repeat(20), &compose)
+            .unwrap();
+        assert_eq!(again.instance_id, info.instance_id);
+    }
+
+    #[test]
+    fn first_launch_derives_the_instance_info_from_the_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let workdir = new_workdir(&temp);
+        let compose = app_compose(serde_json::json!("3"));
+        let info = workdir
+            .prepare_instance_info(&format!("0x{}", "33".repeat(20)), &compose)
+            .unwrap();
+        let id_path = [&info.instance_id_seed[..], &[0x33; 20]].concat();
+        assert_eq!(info.app_id, vec![0x33; 20]);
+        assert_eq!(info.instance_id, Sha256::digest(id_path)[..20].to_vec());
+        assert_eq!(
+            workdir.instance_info().unwrap().instance_id,
+            info.instance_id
+        );
+    }
 
     fn app_compose(manifest_version: serde_json::Value) -> AppCompose {
         serde_json::from_value(serde_json::json!({
