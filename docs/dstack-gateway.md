@@ -223,6 +223,11 @@ symmetric pre-shared key mixed into each handshake. Each CVM generates a random
 over RA-TLS, so the key never travels over WireGuard itself. The CVM keeps the
 key as long as it keeps its WireGuard key: until it reboots.
 
+Gateways up to 0.6.7 have no post-quantum TLS key exchange, so a CVM that
+registered with one sent its key over a classical handshake and keeps using that
+key. Once every node runs a newer release, reboot such CVMs to get a key that
+protects against a quantum computer.
+
 Both ends of a tunnel must agree. If only one side has the key, every
 handshake fails. Whether the gateway uses the key is one cluster-wide switch
 in the replicated KV, read with `GetWgPresharedKeyConfig` and toggled at
