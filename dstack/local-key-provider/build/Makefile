@@ -26,10 +26,14 @@ ifeq ($(SGX),1)
 all: $(MANIFEST).sgx local-key-provider.sig
 endif
 
-PROVIDER_SOURCES := $(shell find $(PROVIDER_DIR)/src -type f -name '*.rs')
+# The provider and the workspace crates it builds from.
+PROVIDER_CRATES := $(PROVIDER_DIR) \
+	$(addprefix $(WORKSPACE_DIR)/,key-provider-client dstack-types size-parser)
+PROVIDER_SOURCES := $(addsuffix /Cargo.toml,$(PROVIDER_CRATES)) \
+	$(shell find $(addsuffix /src,$(PROVIDER_CRATES)) -type f -name '*.rs')
 
 $(SELF_EXE): $(WORKSPACE_DIR)/Cargo.toml $(WORKSPACE_DIR)/Cargo.lock \
-	$(PROVIDER_DIR)/Cargo.toml $(PROVIDER_SOURCES)
+	$(PROVIDER_SOURCES)
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) \
 	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 	CARGO_PROFILE_RELEASE_LTO=true \
