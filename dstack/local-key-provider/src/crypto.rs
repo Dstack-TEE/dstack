@@ -188,7 +188,7 @@ mod tests {
         );
         assert_eq!(sealed.report_data[32..], response_binding(&sealed.enc));
         assert_eq!(
-            keys.open(&sealed.enc, &sealed.encrypted_key).unwrap(),
+            *keys.open(&sealed.enc, &sealed.encrypted_key).unwrap(),
             b"derived key"
         );
     }

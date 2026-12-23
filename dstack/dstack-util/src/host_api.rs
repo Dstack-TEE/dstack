@@ -17,12 +17,13 @@ use key_provider_client::sealing::{public_key_binding, response_binding, XWingKe
 use ra_tls::attestation::validate_tcb;
 use sodiumbox::{generate_keypair, open_sealed_box, PublicKey, StaticSecret, PUBLICKEYBYTES};
 use tracing::warn;
+use zeroize::Zeroizing;
 
 const HOST_API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const PCCS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) struct KeyProvision {
-    pub sk: [u8; 32],
+    pub sk: Zeroizing<[u8; 32]>,
     pub mr: [u8; 32],
 }
 
@@ -197,7 +198,7 @@ impl SealingKeyRequestKeys {
         &self,
         response: &GetSealingKeyResponse,
         provider_report_data: &[u8; 64],
-    ) -> Result<[u8; 32]> {
+    ) -> Result<Zeroizing<[u8; 32]>> {
         if provider_report_data[..32] != sha256(&response.encrypted_key) {
             bail!("Invalid key hash");
         }
@@ -224,14 +225,16 @@ impl SealingKeyRequestKeys {
                     &self.x25519_public,
                     &self.x25519_secret,
                 )
+                .map(Zeroizing::new)
                 .ok()
                 .context("Failed to open sealing key")?
             }
             kem => bail!("unsupported sealing key KEM: {kem}"),
         };
         sealing_key
+            .as_slice()
             .try_into()
-            .ok()
+            .map(Zeroizing::new)
             .context("Invalid sealing key length")
     }
 }
@@ -290,7 +293,7 @@ mod tests {
     fn opens_an_xwing_sealed_key() {
         let keys = SealingKeyRequestKeys::generate();
         let (response, report_data) = xwing_response(&keys);
-        assert_eq!(keys.open(&response, &report_data).unwrap(), SEALING_KEY);
+        assert_eq!(*keys.open(&response, &report_data).unwrap(), SEALING_KEY);
     }
 
     #[test]
@@ -304,7 +307,7 @@ mod tests {
             encrypted_key,
             ..Default::default()
         };
-        assert_eq!(keys.open(&response, &report_data).unwrap(), SEALING_KEY);
+        assert_eq!(*keys.open(&response, &report_data).unwrap(), SEALING_KEY);
     }
 
     #[test]

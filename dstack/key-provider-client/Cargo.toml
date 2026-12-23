@@ -18,3 +18,4 @@ serde_json = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["net", "io-util"] }
 hpke.workspace = true
 sha2.workspace = true
+zeroize.workspace = true

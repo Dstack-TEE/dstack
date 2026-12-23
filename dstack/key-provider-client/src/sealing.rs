@@ -22,6 +22,7 @@ use hpke::{
     OpModeS, Serializable,
 };
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// The `kem` value of a response sealed with HPKE X-Wing. An empty value
 /// means the legacy libsodium sealed box.
@@ -80,7 +81,7 @@ impl XWingKeyPair {
     }
 
     /// Open a key the provider sealed with [`seal`].
-    pub fn open(&self, enc: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, HpkeError> {
+    pub fn open(&self, enc: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
         let enc = XWingEnc::from_bytes(enc)?;
         hpke::single_shot_open::<AesGcm256, HkdfSha256, XWing>(
             &OpModeR::Base,
@@ -90,6 +91,7 @@ impl XWingKeyPair {
             ciphertext,
             &[],
         )
+        .map(Zeroizing::new)
     }
 }
 
@@ -116,7 +118,7 @@ mod tests {
         assert_eq!(keys.public_key().len(), XWING_PUBLIC_KEY_SIZE);
         let (enc, ciphertext) = seal(keys.public_key(), b"sealing key").unwrap();
         assert_eq!(enc.len(), XWING_ENC_SIZE);
-        assert_eq!(keys.open(&enc, &ciphertext).unwrap(), b"sealing key");
+        assert_eq!(*keys.open(&enc, &ciphertext).unwrap(), b"sealing key");
     }
 
     #[test]

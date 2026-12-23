@@ -2614,6 +2614,7 @@ dependencies = [
  "vfio-ioctls",
  "wait-timeout",
  "which 7.0.3",
+ "zeroize",
 ]
 
 [[package]]
@@ -4433,6 +4434,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
