@@ -3392,11 +3392,8 @@ mod wg_preshared_key_policy {
                 Default::default(),
             )
             .unwrap();
-        assert!(!state
-            .lock()
-            .generate_wg_config()
-            .unwrap()
-            .contains("PresharedKey"));
+        let no_key = format!("PresharedKey = {}=\n", "A".repeat(43));
+        assert!(state.lock().generate_wg_config().unwrap().contains(&no_key));
 
         let mut record = state.kv_store.load_all_instances().decoded["synced"].clone();
         record.wg_preshared_key = Some(psk(3));
@@ -3440,7 +3437,7 @@ mod wg_preshared_key_policy {
                 .lock()
                 .generate_wg_config()
                 .unwrap()
-                .contains("PresharedKey")
+                .contains(&psk(4).to_base64())
         };
         state
             .lock()

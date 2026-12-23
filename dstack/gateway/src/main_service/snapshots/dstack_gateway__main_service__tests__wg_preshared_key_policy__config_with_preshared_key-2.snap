@@ -15,5 +15,6 @@ PersistentKeepalive = 25
 
 [Peer]
 PublicKey = cHNrLXB1YmtleS0xcHNrLXB1YmtleS0xcHNrLXB1Yms=
+PresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 AllowedIPs = 10.0.0.3/32
 PersistentKeepalive = 25

@@ -79,7 +79,7 @@ pub struct InstanceInfo {
     /// needs none.
     pub agent_token: Option<String>,
     /// WireGuard pre-shared key for this peer, which the CVM was told to use.
-    /// `None` renders no `PresharedKey`. Its `Debug` is redacted.
+    /// `None` renders the all-zero `PresharedKey`. Its `Debug` is redacted.
     pub wg_preshared_key: Option<WgPresharedKey>,
     pub connections: Arc<AtomicU64>,
 }
