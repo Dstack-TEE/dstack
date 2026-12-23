@@ -103,6 +103,10 @@ changes the seed. For such updates, OS or compose changes, or hardware
 replacement, preserve KMS roots through the existing onboarding/replication
 flow.
 
+CVMs on guest OS 0.6.8 or earlier depend on a TCB stored in `.instance_info`,
+which newer VMMs do not keep. Before upgrading the VMM, move their KMS roots to
+a new CVM on a newer guest OS through the same flow.
+
 The entire KMS CVM, including its OS, is trusted. Protect KMS root and sealing
 keys by keeping the KMS OS and workload under operator control. Application
 key release continues to follow the existing KMS authorization policy.

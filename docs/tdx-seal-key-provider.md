@@ -78,6 +78,10 @@ configuration on the same host restores the key. Hardware replacement, OS
 upgrades, compose changes, and VM resizing therefore need a migration path
 outside this provider, such as the KMS onboarding and replication flow.
 
+CVMs on guest OS 0.6.8 or earlier depend on SVNs stored in `.instance_info`,
+which newer VMMs do not keep. Before upgrading the VMM, move their state to a
+new CVM on a newer guest OS through the same flow.
+
 ## TCB updates
 
 Treat every microcode or TDX module update on a host that runs `tdx-seal` CVMs
