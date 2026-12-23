@@ -950,6 +950,19 @@ async fn test_luks_epoch_zero_disk_is_left_untouched() {
 }
 
 #[test]
+fn test_luks_initializing_label_is_detected() {
+    let Some(disk) = TestDisk::new("random", None) else {
+        return;
+    };
+    assert!(!disk.state().initializing);
+    let status = cryptsetup(&["config", "--label", LUKS_INITIALIZING_LABEL], &disk.image)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(disk.state().initializing);
+}
+
+#[test]
 fn test_validate_luks2_header_root_epoch_token() {
     let with_token = |token: &str| {
         let mut header = include_bytes!("../../tests/fixtures/luks_header_good").to_vec();
