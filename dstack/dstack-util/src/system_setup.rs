@@ -2811,17 +2811,27 @@ impl<'a> Stage0<'a> {
         Ok(())
     }
 
-    fn is_disk_initialized(&self, opts: &DstackOptions) -> bool {
+    fn is_disk_initialized(&self, opts: &DstackOptions) -> Result<bool> {
         let device = &self.args.device;
 
         // For encrypted storage, just check if LUKS header exists
         // The filesystem check happens after the LUKS device is opened
         let has_luks = if opts.storage_encrypted {
-            let result = cmd!(cryptsetup isLuks $device).is_ok();
-            if result {
-                info!("LUKS header detected on {}", device.display());
+            let status = Command::new("cryptsetup")
+                .arg("isLuks")
+                .arg(device)
+                .status()
+                .context("failed to run cryptsetup isLuks")?;
+            // Any other status says nothing about the header, and a disk
+            // reported as uninitialized is formatted.
+            match status.code() {
+                Some(0) => {
+                    info!("LUKS header detected on {}", device.display());
+                    true
+                }
+                Some(1) => false,
+                _ => bail!("failed to inspect {}: {status}", device.display()),
             }
-            result
         } else {
             false
         };
@@ -2868,7 +2878,7 @@ impl<'a> Stage0<'a> {
         if !initialized {
             info!("No existing filesystem detected on {}", device.display());
         }
-        initialized
+        Ok(initialized)
     }
 
     async fn mount_data_disk(&self, keys: &AppKeys, opts: &DstackOptions) -> Result<()> {
@@ -2888,7 +2898,7 @@ impl<'a> Stage0<'a> {
         if ephemeral {
             info!("discarding previous data disk contents (requirements.ephemeral_data_disk)");
         }
-        let disk_initialized = !ephemeral && self.is_disk_initialized(opts);
+        let disk_initialized = !ephemeral && self.is_disk_initialized(opts)?;
 
         let has_filesystem = if opts.storage_encrypted && disk_initialized {
             info!("Mounting encrypted data disk");
