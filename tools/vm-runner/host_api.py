@@ -24,21 +24,27 @@ class QuoteError(Exception):
 class QuoteResponse:
     encrypted_key: bytes
     provider_quote: bytes
+    kem: str
+    enc: bytes
 
     @classmethod
     def from_json(cls, data: dict) -> 'QuoteResponse':
         return cls(
             encrypted_key=bytes(data['encrypted_key']),
-            provider_quote=bytes(data['provider_quote'])
+            provider_quote=bytes(data['provider_quote']),
+            kem=data.get('kem', ''),
+            enc=bytes(data.get('enc', []))
         )
 
 
-def get_key(quote: bytes, address: str, port: int) -> QuoteResponse:
+def get_key(quote: bytes, xwing_public_key: bytes, address: str, port: int) -> QuoteResponse:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.connect((address, port))
 
     try:
         payload = {"quote": list(quote)}
+        if xwing_public_key:
+            payload["xwing_public_key"] = list(xwing_public_key)
         serialized = json.dumps(payload).encode()
         length = len(serialized)
 
@@ -79,11 +85,17 @@ class QuoteHandler(BaseHTTPRequestHandler):
 
         match parsed_path.path:
             case "/api/GetSealingKey":
-                quote = json.loads(body)
-                response = get_key(bytes.fromhex(quote['quote']), self.config.kp_address, self.config.kp_port)
+                request = json.loads(body)
+                response = get_key(
+                    bytes.fromhex(request['quote']),
+                    bytes.fromhex(request.get('xwing_public_key', '')),
+                    self.config.kp_address,
+                    self.config.kp_port)
                 response_data = {
                     'encrypted_key': response.encrypted_key.hex(),
-                    'provider_quote': response.provider_quote.hex()
+                    'provider_quote': response.provider_quote.hex(),
+                    'kem': response.kem,
+                    'enc': response.enc.hex()
                 }
                 response_bytes = json.dumps(response_data).encode()
             case "/api/Notify":

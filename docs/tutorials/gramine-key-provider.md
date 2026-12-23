@@ -32,15 +32,18 @@ Gramine release, 1.9, on the Ubuntu Noble image.
 
 ## Security Flow
 
-1. The guest places an ephemeral X25519 public key in its TDX report data.
+1. The guest places an ephemeral X25519 public key and the hash of an
+   ephemeral X-Wing (ML-KEM-768 + X25519) public key in its TDX report data.
 2. The VMM forwards the TDX quote to `local-key-provider` over the host-only TCP
    listener.
 3. The provider verifies the TDX quote and checks that its SGX quote carries
    the same quoting-enclave ID.
 4. Inside SGX it derives
    `SHA-256(SGX sealing key || MRTD || RTMR0 || RTMR1 || RTMR2 || RTMR3)`.
-5. It encrypts the derived key to the guest using the libsodium sealed-box wire
-   format.
+5. It encrypts the derived key to the guest's X-Wing key with HPKE, so a
+   recorded ciphertext stays safe against a future quantum computer. Guests
+   that predate X-Wing get the libsodium sealed box instead; see the
+   [provider README](https://github.com/Dstack-TEE/dstack/blob/next/dstack/local-key-provider/README.md#sealing-key-transport).
 6. It returns the ciphertext and an SGX quote whose report data binds the
    ciphertext hash.
 

@@ -2746,7 +2746,7 @@ impl<'a> Stage0<'a> {
                     .get_sealing_key()
                     .await
                     .context("failed to get SGX sealing key")?;
-                (Zeroizing::new(provision.sk), Some(provision.mr.to_vec()))
+                (provision.sk, Some(provision.mr.to_vec()))
             }
             KeyProviderKind::SevSnp => (self.get_snp_seed(app_info).await?, None),
             KeyProviderKind::TdxSeal => (self.get_tdx_seal_seed(app_info).await?, None),

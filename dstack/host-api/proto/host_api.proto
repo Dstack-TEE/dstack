@@ -20,11 +20,19 @@ message Notification {
 
 message GetSealingKeyRequest {
   bytes quote = 1;
+  // The guest's X-Wing (ML-KEM-768 + X25519) public key, bound to the quote by
+  // report_data[32..64]. Empty asks for the legacy X25519 sealed box only.
+  bytes xwing_public_key = 2;
 }
 
 message GetSealingKeyResponse {
   bytes encrypted_key = 1;
   bytes provider_quote = 2;
+  // How encrypted_key is sealed: empty for the legacy libsodium sealed box,
+  // "xwing" for HPKE X-Wing / HKDF-SHA256 / AES-256-GCM.
+  string kem = 3;
+  // The HPKE encapsulated key; empty for the legacy format.
+  bytes enc = 4;
 }
 
 // The env the guest re-encrypted to the current KMS root epoch at boot; empty
