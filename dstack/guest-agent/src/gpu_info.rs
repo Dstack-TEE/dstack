@@ -10,7 +10,7 @@
 //!    for a CVM's lifetime -- the VMM assigns GPUs through VFIO when QEMU
 //!    starts and never hot-plugs -- so the scan runs once and every later
 //!    request is an atomic load returning a constant.
-//! 2. **NVML never runs in this process.** `dstack-util gpu-info` samples in a
+//! 2. **NVML never runs in this process.** `dstack-gpu info` samples in a
 //!    short-lived child that can be killed when a driver call wedges. Nothing
 //!    stays resident between samples, and each sample re-initializes NVML, so a
 //!    driver that loads late is picked up instead of being cached as "no GPU".
@@ -20,7 +20,7 @@
 //!    TTL -- which is every realistic scrape interval -- never sees a single
 //!    GPU series.
 //!
-//! The cache is not here because sampling is slow. One `dstack-util gpu-info`
+//! The cache is not here because sampling is slow. One `dstack-gpu info`
 //! run, fork to exit, measured 94-99 ms on a single H200 in CC mode. It is here
 //! because that number describes the healthy path only, and three things do not
 //! follow from it:
@@ -74,7 +74,7 @@ const SAMPLE_TTL: Duration = Duration::from_secs(5);
 /// Long enough to stop hammering, short enough that a recovered driver is
 /// picked up while an operator is still looking at the dashboard.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
-/// Upper bound on one `dstack-util gpu-info` run. Finite because the whole
+/// Upper bound on one `dstack-gpu info` run. Finite because the whole
 /// point of the child process is that a wedged driver can be abandoned.
 ///
 /// A measured run on a single H200 in CC mode takes 94-99 ms, so this is two
@@ -84,7 +84,7 @@ const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The collector, installed into the rootfs alongside this agent.
-const DSTACK_UTIL: &str = "/usr/bin/dstack-util";
+const DSTACK_GPU: &str = "/usr/bin/dstack-gpu";
 /// Set by tests to point at a stub collector.
 #[cfg(test)]
 static COLLECTOR_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
@@ -249,7 +249,7 @@ async fn sample_into_cache() {
     }
 }
 
-/// Spawns `dstack-util gpu-info` and parses its stdout.
+/// Spawns `dstack-gpu info` and parses its stdout.
 ///
 /// `kill_on_drop` matters: the timeout above drops this future, and a wedged
 /// NVML call inside the child must not outlive it.
@@ -259,12 +259,12 @@ async fn collect() -> Result<GpuInfoResponse> {
         bail!("{collector} is not installed");
     }
     let output = Command::new(&collector)
-        .arg("gpu-info")
+        .arg("info")
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output()
         .await
-        .with_context(|| format!("failed to run {collector} gpu-info"))?;
+        .with_context(|| format!("failed to run {collector} info"))?;
     // The collector logs to stderr and reserves stdout for the document, so
     // anything here is diagnostics worth keeping rather than protocol noise.
     if !output.stderr.is_empty() {
@@ -288,7 +288,7 @@ fn collector_path() -> String {
     {
         return path;
     }
-    DSTACK_UTIL.to_string()
+    DSTACK_GPU.to_string()
 }
 
 /// The guest has no NVIDIA hardware. Empty devices with no error is the

@@ -1568,11 +1568,13 @@ async fn do_sys_setup(stage0: Stage0<'_>) -> Result<()> {
 mod gpu {
     use super::*;
 
+    const DSTACK_GPU: &str = "/usr/bin/dstack-gpu";
     const EVENT_VERSION: u32 = 3;
     const POLICY_ENTRYPOINT: &str = "data.policy.nv_match";
     /// Bound Rego evaluation so a runaway application policy cannot hang boot.
     const POLICY_TIMEOUT: Duration = Duration::from_secs(10);
 
+    use dstack_types::GpuDeviceState;
     use lspci::sysfs::GpuInventory;
 
     #[derive(Debug, Serialize)]
@@ -1615,32 +1617,11 @@ mod gpu {
 
         pub(super) fn verify_claim_policy(
             &self,
-            state: &GpuState,
+            devices: &[GpuDeviceState],
             policy: &GpuPolicy,
         ) -> Result<()> {
-            verify_claim_policy(&self.parsed_claims, &state.devices, policy)
+            verify_claim_policy(&self.parsed_claims, devices, policy)
         }
-    }
-
-    pub(super) struct GpuState {
-        nvml: nvml_wrapper::Nvml,
-        devices: Vec<GpuDeviceState>,
-    }
-
-    impl GpuState {
-        pub(super) fn any_devtools(&self) -> bool {
-            self.devices.iter().any(|device| device.devtools)
-        }
-
-        pub(super) fn set_ready(&self) -> Result<()> {
-            set_gpu_ready_state_with_nvml(&self.nvml)
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    struct GpuDeviceState {
-        cc_enabled: bool,
-        devtools: bool,
     }
 
     #[derive(Deserialize)]
@@ -1695,59 +1676,33 @@ mod gpu {
         Ok(inventory.nvidia)
     }
 
-    fn init_nvml(expected_devices: u32) -> Result<nvml_wrapper::Nvml> {
-        let nvml = nvml_wrapper::Nvml::init().context("failed to initialize NVML")?;
-        let devices = nvml
-            .device_count()
-            .context("failed to get NVML GPU count")?;
-        if devices != expected_devices {
-            bail!("nvml GPU count mismatch: expected {expected_devices}, got {devices}");
+    /// `dstack-util` is linked statically and cannot load NVML, so every NVML
+    /// call goes through the `dstack-gpu` helper.
+    async fn run_dstack_gpu(subcommand: &str, expected_devices: u32) -> Result<Vec<u8>> {
+        let expected_devices = expected_devices.to_string();
+        let args = [subcommand, "--expected-devices", &expected_devices];
+        let output = nvattest::run_command(DSTACK_GPU, &args, nvattest::DEFAULT_TIMEOUT).await?;
+        if !output.status.success() {
+            bail!(
+                "dstack-gpu {subcommand} exited with {}: {}",
+                output.status,
+                nvattest::truncated_lossy(&output.stderr, 512)
+            );
         }
-        Ok(nvml)
+        Ok(output.stdout)
     }
 
-    fn set_gpu_ready_state_with_nvml(nvml: &nvml_wrapper::Nvml) -> Result<()> {
-        // nvml-wrapper exposes nvmlSystemSetConfComputeGpusReadyState through
-        // Device, but the transition applies to all CC GPUs in the system.
-        let first = nvml
-            .device_by_index(0)
-            .context("failed to get first NVML GPU")?;
-        first
-            .set_confidential_compute_state(true)
-            .context("failed to set GPU ready state")?;
+    /// Read the CC and DevTools state of every expected GPU.
+    pub(super) async fn query_gpu_state(expected_devices: u32) -> Result<Vec<GpuDeviceState>> {
+        let stdout = run_dstack_gpu("state", expected_devices).await?;
+        serde_json::from_slice(&stdout).context("failed to parse dstack-gpu state output")
+    }
+
+    /// Set the system-wide GPU ready state.
+    pub(super) async fn set_gpu_ready_state(expected_devices: u32) -> Result<()> {
+        run_dstack_gpu("set-ready", expected_devices).await?;
         info!("GPU ready state set");
         Ok(())
-    }
-
-    /// Read the CC and DevTools state through NVML for every expected GPU.
-    /// NVML exposes these settings as system values through Device methods;
-    /// call them for every handle so every expected device must be enumerable.
-    pub(super) fn query_gpu_state(expected_devices: u32) -> Result<GpuState> {
-        let nvml = init_nvml(expected_devices)?;
-        let mut devices = Vec::with_capacity(expected_devices as usize);
-        for index in 0..expected_devices {
-            let device = nvml
-                .device_by_index(index)
-                .with_context(|| format!("failed to get NVML GPU at index {index}"))?;
-            let cc_enabled = device
-                .is_cc_enabled()
-                .with_context(|| format!("failed to query CC mode for GPU at index {index}"))?;
-            let devtools = device.is_cc_dev_mode_enabled().with_context(|| {
-                format!("failed to query DevTools mode for GPU at index {index}")
-            })?;
-            devices.push(GpuDeviceState {
-                cc_enabled,
-                devtools,
-            });
-        }
-        Ok(GpuState { nvml, devices })
-    }
-
-    /// Set the system-wide GPU ready state without appraisal for the explicit
-    /// `gpu_policy.attest_gpu: false` compatibility path.
-    pub(super) fn set_gpu_ready_state(expected_devices: u32) -> Result<()> {
-        let nvml = init_nvml(expected_devices)?;
-        set_gpu_ready_state_with_nvml(&nvml)
     }
 
     fn validate_attestation_output(
@@ -2326,7 +2281,7 @@ impl Stage0<'_> {
                 "requirements.gpu_policy.attest_gpu is false; setting GPU ready state without attestation"
             );
             // Best-effort: a GPU with CC mode off has no ready state to set.
-            if let Err(err) = gpu::set_gpu_ready_state(inventory.nvidia) {
+            if let Err(err) = gpu::set_gpu_ready_state(inventory.nvidia).await {
                 warn!("failed to set GPU ready state: {err:?}");
             }
             return Ok((gpu_policy_hash, None));
@@ -2350,15 +2305,15 @@ impl Stage0<'_> {
         )
         .await?;
 
-        let gpu_state = gpu::query_gpu_state(expected_devices)?;
+        let gpu_state = gpu::query_gpu_state(expected_devices).await?;
         attestation
             .verify_claim_policy(&gpu_state, &gpu_policy)
             .context("failed to apply basic GPU policy")?;
         gpu::evaluate_rego_policy(&gpu_policy, attestation.claims())?;
 
         info!("application GPU policy accepted the attestation claims and state");
-        gpu_state.set_ready()?;
-        let devtools = gpu_state.any_devtools();
+        gpu::set_gpu_ready_state(expected_devices).await?;
+        let devtools = gpu_state.iter().any(|device| device.devtools);
         let event = attestation.event(devtools)?;
         info!("GPU TEE attestation succeeded");
         Ok((gpu_policy_hash, Some(event)))
