@@ -7,10 +7,13 @@ use std::sync::Arc;
 use super::PinnedIssuer;
 use anyhow::{bail, Context, Result};
 use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::WebPkiSupportedAlgorithms,
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        WebPkiServerVerifier,
+    },
+    crypto::{CryptoProvider, WebPkiSupportedAlgorithms},
     pki_types::{CertificateDer, ServerName, UnixTime},
-    DigitallySignedStruct, SignatureScheme,
+    DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 
 /// Attestation is checked on the response, but TLS must still prove possession
@@ -81,23 +84,119 @@ impl ServerCertVerifier for AttestedCertVerifier {
     }
 }
 
+/// The CA chain and hostname as webpki checks them, plus an app id the server
+/// certificate must carry. The CA may sign certificates for other apps too, and
+/// nothing is to be sent to them.
+#[derive(Debug)]
+struct AppIdCertVerifier {
+    webpki: Arc<WebPkiServerVerifier>,
+    app_ids: Vec<Vec<u8>>,
+}
+
+impl ServerCertVerifier for AppIdCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        use ra_tls::traits::CertExt;
+        self.webpki.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        let app_id = x509_parser::parse_x509_certificate(end_entity)
+            .ok()
+            .and_then(|(_, cert)| cert.get_app_id().ok().flatten());
+        if !app_id.is_some_and(|id| self.app_ids.contains(&id)) {
+            return Err(rustls::Error::General(
+                "server certificate does not carry an allowed app id".into(),
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki.verify_tls12_signature(message, cert, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.webpki.verify_tls13_signature(message, cert, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.webpki.supported_verify_schemes()
+    }
+}
+
+fn crypto_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
 pub(super) fn config_without_ca_verification(
     cert: Option<&str>,
     key: Option<&str>,
     pinned: Option<PinnedIssuer>,
 ) -> Result<rustls::ClientConfig> {
-    use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let provider = crypto_provider();
     let verifier = AttestedCertVerifier {
         algorithms: provider.signature_verification_algorithms,
         pinned,
     };
+    client_config(provider, Arc::new(verifier), cert, key)
+}
+
+pub(super) fn config_with_app_ids(
+    ca_cert: &str,
+    cert: Option<&str>,
+    key: Option<&str>,
+    app_ids: Vec<Vec<u8>>,
+) -> Result<rustls::ClientConfig> {
+    use rustls::pki_types::pem::PemObject;
+    let provider = crypto_provider();
+    let mut roots = RootCertStore::empty();
+    for ca in CertificateDer::pem_slice_iter(ca_cert.as_bytes()) {
+        roots.add(ca.context("invalid CA certificate")?)?;
+    }
+    let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .context("failed to build the CA verifier")?;
+    client_config(
+        provider,
+        Arc::new(AppIdCertVerifier { webpki, app_ids }),
+        cert,
+        key,
+    )
+}
+
+fn client_config(
+    provider: Arc<CryptoProvider>,
+    verifier: Arc<dyn ServerCertVerifier>,
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> Result<rustls::ClientConfig> {
+    use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier));
+        .with_custom_certificate_verifier(verifier);
     match (cert, key) {
         (Some(cert), Some(key)) => builder
             .with_client_auth_cert(

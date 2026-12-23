@@ -107,7 +107,7 @@ an identical compose-hash.
   Replaces the legacy `kms_enabled` / `local_key_provider_enabled` booleans.
 - `gateway_enabled` — expose the app via dstack-gateway. **Requires
   `key_provider: kms`** (the gateway needs a KMS identity, otherwise the CVM
-  fails boot with `Missing allowed dstack-gateway app id`).
+  fails boot with `no valid dstack-gateway app id in ""`).
 
 ## CLI options
 
