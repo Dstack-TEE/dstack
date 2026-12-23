@@ -3352,6 +3352,16 @@ impl<'a> Stage0<'a> {
         Ok(())
     }
 
+    async fn persist_instance_info(&self, instance_info: &InstanceInfo) -> Result<()> {
+        if self.shared.sys_config.host_api_url.is_none() {
+            bail!("persisting the instance info requires the host API");
+        }
+        self.vmm
+            .notify("instance.info", &serde_json::to_string(instance_info)?)
+            .await
+            .context("failed to persist the instance info")
+    }
+
     async fn setup_fs(self) -> Result<Stage1<'a>> {
         let app_info = self
             .measure_app_info()
@@ -3401,6 +3411,13 @@ impl<'a> Stage0<'a> {
             opts.storage_encrypted, opts.storage_fs
         );
 
+        // The tdx-seal key is bound to the instance id, so a seed generated on
+        // this boot must reach the host before it is used to format the disk.
+        if self.shared.app_compose.key_provider() == KeyProviderKind::TdxSeal
+            && self.shared.instance_info.instance_id_seed.is_empty()
+        {
+            self.persist_instance_info(&app_info.instance_info).await?;
+        }
         self.mount_data_disk(&app_keys, &opts).await?;
         self.setup_swap(self.shared.app_compose.swap_size, &opts)
             .await?;

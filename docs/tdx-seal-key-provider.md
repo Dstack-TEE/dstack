@@ -66,6 +66,12 @@ created after a TCB update cannot be unlocked by the older TCB, but a disk
 created before it stays bound to that older TCB. Like any local sealing, it
 gives no rollback protection: the host can restore an older copy of the disk.
 
+Keep `.instance_info`, the encrypted disk, and the launch configuration
+together. `.instance_info` holds the app id and the seed of the instance id,
+which RTMR3 covers, so the disk may not unlock without it. The guest stops
+before formatting a new disk if the host does not acknowledge storing a newly
+generated seed.
+
 When a measured input in the table changes, the CVM derives a different key and
 the disk does not unlock. The data stays intact: restoring the original
 configuration on the same host restores the key. Hardware replacement, OS

@@ -93,6 +93,10 @@ attestation report. It stores no TCB and takes none from the host, so the host
 cannot select a TCB below the platform's committed TCB. Derivation or unlock
 failures stop startup.
 
+Preserve `.instance_info`, the encrypted disk, and the original launch
+configuration together. `.instance_info` holds the app ID and the seed of the
+instance ID, which HOST_DATA covers, so the disk may not unlock without it.
+
 Recovery requires the original hardware, the same committed TCB, and the bound
 launch inputs. A firmware or microcode update that raises the committed TCB
 changes the seed. For such updates, OS or compose changes, or hardware
