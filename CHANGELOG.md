@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`dstack-util` in the guest OS is statically linked**, so it also runs in
   containers with another libc. The parts that need NVML moved to a new
   `dstack-gpu` binary, and `dstack-util gpu-info` is now `dstack-gpu info`.
+  A script run through `dstack-util exec-with-env` now needs a `#!` line.
 
 ## [0.6.8] - 2026-12-10
 
