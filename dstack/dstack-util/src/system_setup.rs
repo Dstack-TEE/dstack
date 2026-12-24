@@ -3190,8 +3190,7 @@ impl<'a> Stage0<'a> {
             );
         }
 
-        let disk_reusable = !key_provider.is_none();
-        if ((!disk_reusable) && !is_snp) || instance_info.instance_id_seed.is_empty() {
+        if instance_info.instance_id_seed.is_empty() {
             instance_info.instance_id_seed = {
                 let mut rand_id = vec![0u8; 20];
                 getrandom::fill(&mut rand_id)?;
