@@ -1260,7 +1260,7 @@ impl RpcHandler {
             None => {
                 let epoch_context = app_epoch_context(app_epoch);
                 kdf::derive_p256_key_pair(&root.ca.key, &[app_id, b"app-ca", &epoch_context])
-                    .context("Failed to derive app CA key")?
+                    .context("failed to derive app CA key")?
             }
         };
         let req = CertRequest::builder()
