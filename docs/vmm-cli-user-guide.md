@@ -291,6 +291,7 @@ Deploy your application with the compose file:
 - `--gpu`: GPU assignments
 - `--ppcie`: Enable PPCIE mode (attach ALL available GPUs and NVSwitches)
 - `--env-file`: Environment variables file
+- `--sealed-env-version`: Encryption format of `--env-file`. The default, `2`, is post-quantum. If the image or KMS does not support it, the command fails rather than fall back; pass `1` for an image or KMS without version 2, or `0` (legacy X25519) for one without SealedEnv, such as images before 0.6.4. See [SealedEnv](./sealed-env.md#image-compatibility)
 - `--user-config`: Path to user config file (will be placed at `/dstack/.host-shared/.user-config` in the CVM)
 - `--kms-url`: KMS server URL
 - `--gateway-url`: Gateway server URL
@@ -630,6 +631,7 @@ Use the all-in-one `update` command to update multiple VM aspects in a single op
   - `--ppcie` (attach all available GPUs)
   - `--no-gpus` (detach all GPUs)
   - _No GPU flag: GPU configuration remains unchanged_
+- **Environment encryption**: `--sealed-env-version` selects the format of `--env-file`, as for `deploy`
 - **KMS**: `--kms-url` replaces the VM's KMS URLs and also encrypts `--env-file`; `--kms-encrypt-url` only encrypts `--env-file` and leaves the KMS URLs as they are
 
 **Notes:**

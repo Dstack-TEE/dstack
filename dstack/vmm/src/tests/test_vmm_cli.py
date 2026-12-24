@@ -170,7 +170,7 @@ class UpdateVmTests(unittest.TestCase):
         cli = VMM_CLI.VmmCLI("http://127.0.0.1:8080")
         cli.rpc_call = Mock(return_value={"found": True, "info": {"app_id": "app"}})
         cli.encrypt_env_payload = Mock(return_value={"encrypted_env": "00"})
-        cli.sealed_env_version = Mock(return_value=None)
+        cli.sealed_env_version = Mock(return_value=0)
         compose = '{"allowed_envs": ["A"]}'
 
         with (
@@ -202,7 +202,7 @@ class UpdateVmTests(unittest.TestCase):
         }
         cli.rpc_call = Mock(return_value={"found": True, "info": info})
         cli.encrypt_env_payload = Mock(return_value={"encrypted_env": "00"})
-        cli.sealed_env_version = Mock(return_value=None)
+        cli.sealed_env_version = Mock(return_value=0)
 
         with (
             patch.object(VMM_CLI, "parse_env_file", return_value={"A": "1"}),
@@ -221,7 +221,7 @@ class UpdateVmTests(unittest.TestCase):
         cli = VMM_CLI.VmmCLI("http://127.0.0.1:8080")
         cli.rpc_call = Mock(return_value={"found": True, "info": {"app_id": "app"}})
         cli.encrypt_env_payload = Mock(return_value={})
-        cli.sealed_env_version = Mock(return_value=None)
+        cli.sealed_env_version = Mock(return_value=0)
         token_hash = hashlib.sha256(b"token").hexdigest()
 
         def update(token: str) -> None:
@@ -452,21 +452,31 @@ class SealedEnvTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not pinned"):
             self.cli.encrypt_env_payload(self.envs, self.app_id, None, 2, 2)
 
-    def test_image_metadata_never_selects_version_1(self):
-        """Seal version 2 unless version 1 is requested; metadata can only refuse."""
+    def test_image_metadata_never_selects_a_weaker_version(self):
+        """Seal version 2 unless another is requested; metadata can only refuse."""
+        old_image_or_vmm = "the image or the VMM may be outdated"
         for metadata, requested, version in [
-            ({}, None, None),
-            ({"sealed_env": False, "sealed_env_versions": [1, 2]}, None, None),
+            ({}, None, old_image_or_vmm),
+            ({}, 1, old_image_or_vmm),
+            ({}, 2, old_image_or_vmm),
+            ({}, 0, 0),
+            ({"sealed_env": True, "sealed_env_versions": [1, 2]}, 0, 0),
+            (
+                {"sealed_env": False, "sealed_env_versions": [1, 2]},
+                None,
+                "does not report SealedEnv support",
+            ),
             ({"sealed_env": True, "sealed_env_versions": [1, 2]}, None, 2),
             ({"sealed_env": True, "sealed_env_versions": [2]}, None, 2),
             ({"sealed_env": True, "sealed_env_versions": [1, 2]}, 1, 1),
             ({"sealed_env": True}, 1, 1),
             ({"sealed_env": True, "sealed_env_versions": []}, 1, 1),
-            ({"sealed_env": True}, None, "upgrade the image"),
+            ({"sealed_env": True}, None, old_image_or_vmm),
+            ({"sealed_env": True}, 2, old_image_or_vmm),
             (
                 {"sealed_env": True, "sealed_env_versions": [1]},
                 None,
-                "upgrade the image",
+                "version 2; upgrade it",
             ),
             ({"sealed_env": True, "sealed_env_versions": [2]}, 1, "version 1$"),
         ]:
@@ -481,7 +491,10 @@ class SealedEnvTests(unittest.TestCase):
                     self.assertEqual(
                         self.cli.sealed_env_version("image", requested), version
                     )
-                self.assertIsNone(self.cli.sealed_env_version("other", requested))
+                if requested != 0:
+                    for image in ("other", None):
+                        with self.assertRaisesRegex(Exception, "SealedEnv support"):
+                            self.cli.sealed_env_version(image, requested)
 
     def decrypt(self, payload):
         """Check plaintext recovery and rejection under a different epoch context."""
@@ -751,8 +764,16 @@ class SealedEnvTests(unittest.TestCase):
             patch.object(VMM_CLI, "parse_env_file", return_value=self.envs),
             contextlib.redirect_stdout(io.StringIO()),
         ):
+            with self.assertRaisesRegex(Exception, "pass --sealed-env-version 0"):
+                self.cli.update_vm(
+                    "vm", image="old", env_file="env", kms_urls=["https://kms.example"]
+                )
             self.cli.update_vm(
-                "vm", image="old", env_file="env", kms_urls=["https://kms.example"]
+                "vm",
+                image="old",
+                env_file="env",
+                kms_urls=["https://kms.example"],
+                sealed_env_version=0,
             )
         calls = self.cli.rpc_call.call_args_list
         self.assertNotIn("ResizeVm", [call.args[0] for call in calls])
@@ -826,8 +847,8 @@ class SealedEnvTests(unittest.TestCase):
             for capability, args.sealed_env_version in [
                 ({"sealed_env": True, "sealed_env_versions": [1, 2]}, None),
                 ({"sealed_env": True}, 1),
-                ({"sealed_env": False}, None),
-                ({}, None),
+                ({"sealed_env": False}, 0),
+                ({}, 0),
             ]:
                 client.return_value.request.return_value = (200, self.response)
                 for action in [

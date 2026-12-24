@@ -113,7 +113,7 @@ test('value specs go to allowed_envs and never into the encrypted payload', asyn
   await encryptEnvPayload({
     getSealedEnvPubKey: noLegacy,
     getAppEnvEncryptPubKey: async () => ({ public_key: new Uint8Array(32) }),
-  }, withSpecs, appId, async (given) => { legacyEnvs = given; return new Uint8Array(); }, undefined);
+  }, withSpecs, appId, async (given) => { legacyEnvs = given; return new Uint8Array(); }, 0);
   assert.deepEqual(legacyEnvs, sent);
 });
 
@@ -144,31 +144,33 @@ test('seals version 2 to the X-Wing key and never downgrades without it', async 
 // A ListImages entry, which carries the raw metadata.json as its description.
 const listedImage = (metadata) => ({ sealed_env: metadata.sealed_env, description: JSON.stringify(metadata) });
 
-test('image metadata never selects SealedEnv version 1', () => {
+test('image metadata never selects a weaker version', () => {
   for (const [metadata, requested, version] of [
-    [{}, undefined, undefined], [{ sealed_env: false, sealed_env_versions: [1, 2] }, undefined, undefined],
+    [{}, 0, 0], [{ sealed_env: true, sealed_env_versions: [1, 2] }, 0, 0],
     [{ sealed_env: true, sealed_env_versions: [1, 2] }, undefined, 2], [{ sealed_env: true, sealed_env_versions: [2] }, undefined, 2],
     [{ sealed_env: true, sealed_env_versions: [1, 2] }, 1, 1], [{ sealed_env: true }, 1, 1],
     [{ sealed_env: true, sealed_env_versions: [] }, 1, 1],
   ]) {
     assert.equal(sealedEnvVersionOf(listedImage(metadata), requested), version);
   }
-  assert.equal(sealedEnvVersionOf(undefined), undefined);
-  for (const metadata of [{ sealed_env: true }, { sealed_env: true, sealed_env_versions: [1] }]) {
-    assert.throws(() => sealedEnvVersionOf(listedImage(metadata)), /upgrade the image/);
+  assert.equal(sealedEnvVersionOf(undefined, 0), 0);
+  for (const image of [undefined, listedImage({}), listedImage({ sealed_env: false, sealed_env_versions: [1, 2] })]) {
+    for (const requested of [undefined, 1, 2]) {
+      assert.throws(() => sealedEnvVersionOf(image, requested), /does not report SealedEnv support, so the image or the VMM may be outdated/);
+    }
   }
+  assert.throws(() => sealedEnvVersionOf(listedImage({ sealed_env: true })), /the image or the VMM may be outdated/);
+  assert.throws(() => sealedEnvVersionOf(listedImage({ sealed_env: true, sealed_env_versions: [1] })), /version 2; upgrade it/);
   assert.throws(() => sealedEnvVersionOf(listedImage({ sealed_env: true, sealed_env_versions: [2] }), 1), /version 1$/);
-  assert.throws(() => sealedEnvVersionOf({ sealed_env: true, description: 'not JSON' }), /upgrade the image/);
+  assert.throws(() => sealedEnvVersionOf({ sealed_env: true, description: 'not JSON' }), /the image or the VMM may be outdated/);
 });
 
-test('old or unknown images use legacy encryption even with a capable KMS', async () => {
-  for (const capability of [undefined, 0]) {
-    const payload = await encryptEnvPayload({
-      getSealedEnvPubKey: async () => { throw new Error('must not request SealedEnv'); },
-      getAppEnvEncryptPubKey: async () => ({ public_key: new Uint8Array(32) }),
-    }, envs, appId, async () => new Uint8Array([7]), capability);
-    assert.deepEqual(payload, { encrypted_env: new Uint8Array([7]) });
-  }
+test('version 0 uses legacy encryption even with a capable KMS', async () => {
+  const payload = await encryptEnvPayload({
+    getSealedEnvPubKey: async () => { throw new Error('must not request SealedEnv'); },
+    getAppEnvEncryptPubKey: async () => ({ public_key: new Uint8Array(32) }),
+  }, envs, appId, async () => new Uint8Array([7]), 0);
+  assert.deepEqual(payload, { encrypted_env: new Uint8Array([7]) });
 });
 
 test('uses and authenticates the app epoch returned by the KMS', async () => {
@@ -265,7 +267,7 @@ for (const [unsupported, capability, versions] of [
   [false, true, undefined], [true, true, undefined], [false, false, undefined], [false, true, [1, 2]],
 ]) {
   const legacy = !capability;
-  const version = versions ? 2 : 1;
+  const version = legacy ? 0 : versions ? 2 : 1;
   test(`browser bundle create and edit: capability=${capability}, versions=${versions}, missing RPC=${unsupported}`, async () => {
     const { pair: x25519Pair, xwingPair, response } = await recipient();
     const pair = version === 2 ? xwingPair : x25519Pair;
@@ -275,7 +277,7 @@ for (const [unsupported, capability, versions] of [
     }];
     Object.assign(manager.vmForm.value, {
       name: 'test', image: 'test', key_provider: 'kms', encryptedEnvs: envs,
-      app_id: '', sealed_env_v1: version === 1,
+      app_id: '', sealed_env_version: version,
     });
     await manager.createVm();
     if (unsupported && capability) {
@@ -290,7 +292,7 @@ for (const [unsupported, capability, versions] of [
     else assert.equal(calls[0].method, 'GetAppEnvEncryptPubKey');
     Object.assign(manager.updateDialog.value, {
       vm: { id: 'vm', app_id: '11'.repeat(20), configuration: {}, appCompose: { docker_compose_file: '' } },
-      image: 'test', resetSecrets: true, encryptedEnvs: [], sealed_env_v1: version === 1,
+      image: 'test', resetSecrets: true, encryptedEnvs: [], sealed_env_version: version,
     });
     await manager.updateVM();
     assert.deepEqual(alerts, []);

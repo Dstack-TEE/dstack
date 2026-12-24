@@ -416,7 +416,8 @@ def validate_uint(value: int, bits: int, name: str) -> None:
 
 SEALED_ENV_VERSION_HELP = (
     "SealedEnv version for --env-file (default 2, post-quantum). Use 1 only for "
-    "an image or KMS without version 2"
+    "an image or KMS without version 2, and 0, the legacy X25519 format, only "
+    "for one without SealedEnv"
 )
 
 # Response fields of the key and signature, and the key length, per SealedEnv version.
@@ -995,16 +996,16 @@ class VmmCLI:
 
     def sealed_env_version(
         self, image: Optional[str], requested: Optional[int] = None
-    ) -> Optional[int]:
-        """Return the SealedEnv version to seal for `image`, None for legacy encryption.
+    ) -> int:
+        """Return the SealedEnv version to seal for `image`, 0 for legacy encryption.
 
         Version 2 is the default. The image metadata comes from the host, so it
-        can only refuse a version, never select a weaker one; version 1 must be
-        `requested`. A SealedEnv image without `sealed_env_versions` opens
-        version 1 only.
+        can only refuse a version, never select a weaker one; versions 1 and 0
+        must be `requested`. A SealedEnv image without `sealed_env_versions`
+        opens version 1 only.
         """
-        if not image:
-            return None
+        if requested == 0:
+            return 0
         images = self.rpc_call("ListImages").get("images", [])
         info = next(
             (
@@ -1015,23 +1016,32 @@ class VmmCLI:
             None,
         )
         if info is None:
-            return None
+            raise Exception(
+                f"image {image} does not report SealedEnv support, so the image or "
+                "the VMM may be outdated; upgrade it, or pass --sealed-env-version 0 "
+                "to use the legacy X25519 format"
+            )
         try:
             metadata = json.loads(info.get("description") or "{}")
         except ValueError:
             metadata = {}
         versions = (
             metadata.get("sealed_env_versions") if isinstance(metadata, dict) else None
-        ) or [1]
+        )
         version = requested or 2
-        if version not in versions:
+        if version not in (versions or [1]):
+            cause = (
+                ""
+                if versions
+                else ": it reports no sealed_env_versions, so the image or the VMM may be outdated"
+            )
             hint = (
                 ""
                 if requested
-                else "; upgrade the image, or pass --sealed-env-version 1 to seal without post-quantum protection"
+                else "; upgrade it, or pass --sealed-env-version 1 to seal without post-quantum protection"
             )
             raise Exception(
-                f"image {image} does not open SealedEnv version {version}{hint}"
+                f"image {image} does not open SealedEnv version {version}{cause}{hint}"
             )
         return version
 
@@ -1074,10 +1084,10 @@ class VmmCLI:
         envs: Dict[str, str],
         app_id: str,
         kms_url: Optional[str],
-        sealed_env_version: Optional[int],
+        sealed_env_version: int,
         app_epoch: Optional[int] = None,
     ) -> Dict:
-        """Encrypt with the SealedEnv version the target image selects, legacy if None."""
+        """Encrypt as the given SealedEnv version, 0 for legacy encryption."""
         envs_list = [{"key": k, "value": v} for k, v in envs.items()]
         if sealed_env_version:
             key = self.get_sealed_env_pub_key(
@@ -2424,7 +2434,7 @@ def main():
     deploy_parser.add_argument(
         "--sealed-env-version",
         type=int,
-        choices=[1, 2],
+        choices=[0, 1, 2],
         help=SEALED_ENV_VERSION_HELP,
     )
     deploy_parser.add_argument(
@@ -2663,7 +2673,7 @@ def main():
     update_parser.add_argument(
         "--sealed-env-version",
         type=int,
-        choices=[1, 2],
+        choices=[0, 1, 2],
         help=SEALED_ENV_VERSION_HELP,
     )
     annotations_group = update_parser.add_mutually_exclusive_group()

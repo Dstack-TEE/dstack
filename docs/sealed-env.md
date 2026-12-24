@@ -105,10 +105,17 @@ this flag. They also list the envelope versions the guest opens, as
 version 1 only. The VMM does not interpret this list: `ListImages` returns the
 raw `metadata.json` as `description`. Image metadata comes from the host, so it
 must not select a weaker version: clients seal with version 2 whenever the KMS
-serves an X-Wing key, use the list only to fail early when the target image
-cannot open version 2, and seal version 1 only when the user asks for it. Missing metadata means legacy encryption only. The UI and CLI use the target
+serves an X-Wing key, use the metadata only to fail early when the target image
+cannot open that version, and use version 1 or the legacy format only when the
+user asks for it. An image that does not report `sealed_env` opens legacy
+encryption only, but a host can hide the flag, so its absence is an error too,
+not a reason to fall back. In vmm-cli the user asks with `--sealed-env-version 1`
+for version 1 and `--sealed-env-version 0` for the legacy format, and in the web
+UI with the encryption selector next to the variables. A missing
+`sealed_env_versions` may also come from an outdated VMM: up to 0.6.8 it sends
+only the metadata fields it knows. The UI and CLI use the target
 image for both creation and environment updates, including image changes.
-Old or unknown images use legacy encryption even with a capable KMS. Capable images require the SealedEnv RPC: CLI and UI fail on any lookup error,
+SealedEnv requires its RPC: CLI and UI fail on any lookup error,
 including "service not found". Such errors are not signed and must not select a
 weaker encryption protocol; likewise, a missing `xwing_public_key` for such an
 image must be an error, not a reason to fall back to version 1. Upgrade the KMS before submitting secrets for a

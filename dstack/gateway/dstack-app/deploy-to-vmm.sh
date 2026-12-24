@@ -81,6 +81,10 @@ SUBNET_INDEX=0
 # dstack OS image name
 OS_IMAGE=dstack-0.5.5
 
+# SealedEnv version for the env file: 0 is the legacy format, for images before
+# 0.6.4. Remove this line for newer images to use the post-quantum default.
+SEALED_ENV_VERSION=0
+
 # Set defaults for variables that might not be in .env
 GATEWAY_IMAGE=dstacktee/dstack-gateway@sha256:a7b7e3144371b053ba21d6ac18141afd49e3cd767ca2715599aa0e2703b3a11a
 
@@ -279,6 +283,10 @@ DEPLOY_ARGS=(
   --vcpu 32
   --memory 32G
 )
+
+if [ -n "$SEALED_ENV_VERSION" ]; then
+  DEPLOY_ARGS+=(--sealed-env-version "$SEALED_ENV_VERSION")
+fi
 
 if [ "${NET_MODE:-bridge}" = "bridge" ]; then
   DEPLOY_ARGS+=(--net bridge)
