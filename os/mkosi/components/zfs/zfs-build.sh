@@ -10,6 +10,7 @@ KERNEL_SRC=$(realpath "${2:?kernel source required}")
 KERNEL_BUILD=$(realpath "${3:?kernel build directory required}")
 ROOT_STAGE=$(realpath -m "${4:?rootfs staging tree required}")
 KERNEL_STAGE=$(realpath -m "${5:?kernel staging tree required}")
+: "${DSTACK_ZFS_MODULE:?}"
 src="$B/zfs"
 export CFLAGS="${CFLAGS:-} -O2 -g0 -ffile-prefix-map=$B=/usr/src/zfs"
 export CXXFLAGS="${CXXFLAGS:-} -O2 -g0 -ffile-prefix-map=$B=/usr/src/zfs"
@@ -23,9 +24,11 @@ git -C "$src" reset -q --hard "$ZFS_REVISION"
 git -C "$src" clean -qfdx
 patch -d "$src" -p1 --fuzz=0 < "$ROOT/os/common/zfs/patches/0001-Define-strndupa-if-it-does-not-exist.patch"
 (cd "$src" && ./autogen.sh)
-mkdir -p "$B/build"
+mkdir -p "$B/build" "$KERNEL_STAGE/usr/lib/modules"
+config=user
+[[ $DSTACK_ZFS_MODULE != true ]] || config=all
 (cd "$B/build" && "$src/configure" --prefix=/usr --with-linux="$KERNEL_SRC" \
-  --with-linux-obj="$KERNEL_BUILD" --with-config=all --enable-systemd \
+  --with-linux-obj="$KERNEL_BUILD" --with-config="$config" --enable-systemd \
   --disable-pyzfs --without-dracutdir --with-udevdir=/usr/lib/udev \
   --with-systemdunitdir=/usr/lib/systemd/system)
 # External-module BTF goes through pahole 1.25's optimized encoder, whose
@@ -35,12 +38,13 @@ make -C "$B/build" -j"${JOBS:-$(nproc)}" CONFIG_DEBUG_INFO_BTF_MODULES=
 make -C "$B/build" CONFIG_DEBUG_INFO_BTF_MODULES= DESTDIR="$ROOT_STAGE" install
 # ZFS installs kernel modules below DESTDIR/lib; merge them into usr-merge.
 if [[ -d $ROOT_STAGE/lib/modules ]]; then
-  mkdir -p "$KERNEL_STAGE/usr/lib/modules"
   cp -a "$ROOT_STAGE/lib/modules/." "$KERNEL_STAGE/usr/lib/modules/"
   rm -rf "${ROOT_STAGE:?}/lib/modules"
 fi
 rm -rf "$ROOT_STAGE/usr/share/zfs" "$ROOT_STAGE/usr/share/initramfs-tools"
-ln -sfn usr/lib "$KERNEL_STAGE/lib"
-depmod -b "$KERNEL_STAGE" "$KERNEL_VERSION-dstack"
-rm -f "$KERNEL_STAGE/lib"
+if [[ $config == all ]]; then
+  ln -sfn usr/lib "$KERNEL_STAGE/lib"
+  depmod -b "$KERNEL_STAGE" "$KERNEL_VERSION-dstack"
+  rm -f "$KERNEL_STAGE/lib"
+fi
 find "$ROOT_STAGE" "$KERNEL_STAGE" -print0 | xargs -0r touch -h -d "@${SOURCE_DATE_EPOCH:?}"

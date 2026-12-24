@@ -51,6 +51,8 @@ for component, patterns in spec.get("required_rootfs_globs", {}).items():
         if not glob.glob(os.path.join(rootfs, pattern)):
             missing.append(f"{component}:/{pattern}")
 for component, patterns in spec["required_kernel_globs"].items():
+    if component == "zfs" and os.environ["DSTACK_ZFS_MODULE"] != "true":
+        continue
     for pattern in patterns:
         if not glob.glob(os.path.join(kernel_tree, pattern)):
             missing.append(f"{component}: kernel module ({pattern})")

@@ -88,6 +88,8 @@ these options, never the flavor name:
 | `DSTACK_IS_DEV`        | `is_dev` in `metadata.json`; `false` enables the prod checks |
 | `DSTACK_TEE_SIMULATOR` | build and install `dstack-tee-simulator`                     |
 | `DSTACK_STRIP_MODULES` | strip debug info from kernel modules                         |
+| `DSTACK_KERNEL_DEBUG`  | merge `kernel-debug.config` into the kernel configuration    |
+| `DSTACK_ZFS_MODULE`    | build the ZFS module; the ZFS tools are always built         |
 
 `image` reuses a component-output cache, which is what makes local iteration
 affordable. `--no-cache` forces the cold path; the release workflow and the

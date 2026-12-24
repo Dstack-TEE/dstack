@@ -378,6 +378,7 @@ Build a specific guest flavor (default builds production): set the FLAVORS env v
   flavor      -> output image
   prod        -> dstack
   dev         -> dstack-dev
+  dev-debug   -> dstack-dev-debug (KASAN and lockdep kernel)
 
   Examples:
     $0 guest                     # build dstack (default)
