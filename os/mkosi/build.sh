@@ -108,10 +108,10 @@ fi
 # on every source edit. Sorted for a stable digest, and the file list itself is
 # hashed too so that deleting a skeleton file also moves the key.
 base_inputs_digest() {
-  local flavor=$1 skeleton
+  local profile=$1 skeleton
   local skeletons=("$SELF/mkosi.skeleton")
-  if [[ -d $SELF/mkosi.profiles/$flavor/mkosi.skeleton ]]; then
-    skeletons+=("$SELF/mkosi.profiles/$flavor/mkosi.skeleton")
+  if [[ -d $SELF/mkosi.profiles/$profile/mkosi.skeleton ]]; then
+    skeletons+=("$SELF/mkosi.profiles/$profile/mkosi.skeleton")
   fi
   {
     # Hash relative names, types and modes as well as contents. Relative names
@@ -128,19 +128,23 @@ base_inputs_digest() {
     done
     echo "-- mkosi.conf"
     cat "$SELF/mkosi.conf" "$SELF/mkosi.tools.conf"
-    echo "-- profile/$flavor/mkosi.conf"
-    cat "$SELF/mkosi.profiles/$flavor/mkosi.conf"
+    echo "-- profile/$profile/mkosi.conf"
+    cat "$SELF/mkosi.profiles/$profile/mkosi.conf"
   } | sha256sum | cut -c1-32
 }
 
 build_one() {
   local out=$1 flavor=$2 jobs=${3:-${JOBS:-$(nproc)}}
+  # shellcheck source=/dev/null
+  source "$SELF/flavors/$flavor.env"
   mkdir -p "$out"
   mkosi_args=(
     --directory "$SELF"
     --force
     --output-directory="$out"
-    --profile="$flavor"
+    --profile="$DSTACK_MKOSI_PROFILE"
+    --env-file="$SELF/flavors/$flavor.env"
+    --environment="DSTACK_BUILD_FLAVOR=$flavor"
     --source-date-epoch="$SOURCE_DATE_EPOCH"
     --environment="DSTACK_COMPONENT_CACHE=$cache"
     --environment="DSTACK_TAR_RELEASE=$archive"
@@ -173,7 +177,7 @@ build_one() {
     # mkosi.skeleton/, leaves the key untouched, so mkosi would restore the
     # stale tree and the change would silently not be in the image. Mixing the
     # digest below into the key restores the invalidation mkosi does not do.
-    base_digest=$(base_inputs_digest "$flavor")
+    base_digest=$(base_inputs_digest "$DSTACK_MKOSI_PROFILE")
     mkosi_args+=(--incremental=yes)
     mkosi_args+=(--cache-directory="$cache_root/incremental")
     mkosi_args+=(--cache-key="&d~&r~&a~&I~$base_digest")

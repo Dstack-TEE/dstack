@@ -12,7 +12,7 @@ ARTIFACTS="$WORK/artifacts"
 # shellcheck source=/dev/null
 source "$SELF/versions.env"
 
-"$SELF/scripts/normalize-skeleton-modes.sh" "$TREE" "$FLAVOR"
+"$SELF/scripts/normalize-skeleton-modes.sh" "$TREE"
 "$SELF/scripts/write-os-release.sh" \
 	"$TREE" "$DSTACK_VERSION" "$DSTACK_CODENAME"
 mkdir -p "$KSTAGE/usr/lib" "$OUTPUTDIR/.image-tools"
@@ -26,5 +26,5 @@ cp -a "$TREE/usr/src/linux-headers-$KERNEL_VERSION-dstack" \
 rm -rf "$TREE/usr/lib/dstack/firmware" "$TREE/usr/lib/dstack/image-tools"
 
 rm -f "$TREE/var/cache/ldconfig/aux-cache"
-"$SELF/tests/check-parity.py" "$SELF/parity.json" "$TREE" "$KSTAGE" "$FLAVOR"
+"$SELF/tests/check-parity.py" "$SELF/parity.json" "$TREE" "$KSTAGE"
 "$SELF/scripts/make-release-artifacts.sh" "$TREE" "$KSTAGE" "$ARTIFACTS" "$FLAVOR"

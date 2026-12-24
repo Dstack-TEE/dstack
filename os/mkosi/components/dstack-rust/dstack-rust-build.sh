@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 DEST=${1:?staging tree required}
 DEST=$(realpath -m "$DEST")
-FLAVOR=${2:-prod}
+: "${DSTACK_TEE_SIMULATOR:?}"
 install -d "$DEST/usr/bin" "$DEST/usr/lib/systemd/system" \
   "$DEST/etc/systemd/journald.conf.d" "$DEST/etc/systemd/resolved.conf.d" \
   "$DEST/usr/lib/systemd/system/docker.service.d" \
@@ -80,7 +80,7 @@ if [[ ${DSTACK_SKIP_RUST:-0} != 1 ]]; then
     --target x86_64-unknown-linux-musl -p dstack-util
   install -m0755 "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/dstack-util" \
     "$DEST/usr/bin/"
-  if [[ $FLAVOR == dev ]]; then
+  if [[ $DSTACK_TEE_SIMULATOR == true ]]; then
     cargo build --locked --release --manifest-path "$ROOT/dstack/Cargo.toml" \
       -p dstack-tee-simulator
     install -m0755 "$CARGO_TARGET_DIR/release/dstack-tee-simulator" "$DEST/usr/bin/"

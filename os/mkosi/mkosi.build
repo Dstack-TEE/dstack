@@ -123,7 +123,7 @@ ln -sfn usr/lib "$DESTDIR/lib"
 # otherwise identical builds stop matching.
 depmod -b "$DESTDIR" "$KERNEL_VERSION-dstack"
 rm -f "$DESTDIR/lib"
-if [[ $DSTACK_BUILD_FLAVOR == prod ]]; then
+if [[ $DSTACK_STRIP_MODULES == true ]]; then
     find "$DESTDIR/usr/lib/modules" -type f -name '*.ko' \
       -exec objcopy --strip-debug {} \;
 fi
