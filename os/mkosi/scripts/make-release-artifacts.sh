@@ -32,12 +32,14 @@ truncate -s 0 "$rootfs"
 # it: its two legs deliberately run with different job counts, so a worker-count
 # dependency in this output fails the check rather than hiding in it.
 # Serializing it instead costs ~285 s of a ~500 s incremental build.
+# mksquashfs ignores the mode of the tar's own "." entry and makes / 0777, which
+# sshd's StrictModes rejects.
 (cd "$TREE" && tar --sort=name --format=gnu \
   --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
   --mode=g-s --hard-dereference -cf - .) | \
   env -u SOURCE_DATE_EPOCH mksquashfs - "$rootfs" -tar \
     -noappend -all-root -no-progress -exports -no-hardlinks -no-tailends \
-    -no-xattrs -processors "${JOBS:-1}" -comp zstd -mkfs-time "$SOURCE_DATE_EPOCH" \
+    -no-xattrs -root-mode 0755 -processors "${JOBS:-1}" -comp zstd -mkfs-time "$SOURCE_DATE_EPOCH" \
     -all-time "$SOURCE_DATE_EPOCH" >/dev/null
 data_size=$(stat -c %s "$rootfs")
 data_size=$(( (data_size + 4095) / 4096 * 4096 ))
