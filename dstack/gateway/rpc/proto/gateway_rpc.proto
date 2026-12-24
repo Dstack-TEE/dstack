@@ -240,6 +240,9 @@ message HostInfo {
   // readable as JSON. Empty when talking to a gateway that predates health
   // polling.
   string health = 9;
+  // Whether this node sets a WireGuard pre-shared key on its tunnel to this
+  // instance. Absent when talking to a gateway that predates pre-shared keys.
+  optional bool uses_wg_preshared_key = 10;
 }
 
 message QuotedPublicKey {

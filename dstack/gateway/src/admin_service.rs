@@ -103,6 +103,7 @@ impl AdminRpcHandler {
                     num_connections: instance.num_connections(),
                     ready: Some(instance.is_ready()),
                     health: instance.health().as_str().to_string(),
+                    uses_wg_preshared_key: Some(instance.wg_preshared_key.is_some()),
                 })
                 .collect::<Vec<_>>()
         };
@@ -208,6 +209,7 @@ impl AdminRpc for AdminRpcHandler {
                 num_connections: instance.num_connections(),
                 ready: Some(instance.is_ready()),
                 health: instance.health().as_str().to_string(),
+                uses_wg_preshared_key: Some(instance.wg_preshared_key.is_some()),
             };
             Ok(GetInfoResponse {
                 found: true,
