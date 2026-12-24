@@ -35,7 +35,7 @@ use rcgen::KeyPair;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 
-use tracing::error;
+use tracing::{error, info};
 
 use crate::{
     backend::{PlatformBackend, RealPlatform, TcbInfo},
@@ -382,6 +382,15 @@ impl AppState {
             keys.key_seed(),
         )
         .context("failed to set up guest API access control")?;
+        let key_seed_source = if keys.app_key_seed.is_empty() {
+            "the app k256 key"
+        } else {
+            "app_key_seed"
+        };
+        info!(
+            root_epoch = keys.root_epoch(),
+            "app keys derive from {key_seed_source}"
+        );
         // Parsed once, and non-fatally: an unusable app root key is reported by
         // the RPCs that need one, not by refusing to start.
         let app_root_signing_key = match SigningKey::from_slice(&keys.k256_key) {
