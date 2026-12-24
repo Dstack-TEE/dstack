@@ -1581,7 +1581,6 @@ impl App {
             error!("Event body too large, skipping");
             return Ok(());
         }
-        // Persist outside the global state lock so disk I/O does not stall other VMs.
         let mut state = self.lock();
         let Some(vm) = state.vms.values_mut().find(|vm| vm.config.cid == cid) else {
             bail!("VM not found");
@@ -2949,8 +2948,10 @@ mod tests {
         fs::create_dir_all(workdir.shared_dir()).unwrap();
         let report = json!({"app_id": "44".repeat(20)}).to_string();
         app.vm_event_report(cid, "instance.info", report).unwrap();
-        let sealing = json!({"snp_sealing": {"version": 1, "tcb_version": "0"}}).to_string();
-        assert!(app.vm_event_report(cid, "instance.info", sealing).is_err());
+        for field in ["snp_sealing", "tdx_sealing"] {
+            let sealing = json!({ field: {"version": 1} }).to_string();
+            assert!(app.vm_event_report(cid, "instance.info", sealing).is_err());
+        }
         assert!(!workdir.instance_info_path().exists());
     }
 

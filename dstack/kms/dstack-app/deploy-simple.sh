@@ -45,10 +45,10 @@ else
 # GUEST_AGENT_ADDR=127.0.0.1:9205
 
 # Required: The URL of the dstack app image download URL
-# IMAGE_DOWNLOAD_URL=https://github.com/Dstack-TEE/meta-dstack/releases/download/v0.5.5/dstack-0.5.5.tar.gz
+# IMAGE_DOWNLOAD_URL=https://github.com/Dstack-TEE/meta-dstack/releases/download/v0.5.16/dstack-0.5.16.tar.gz
 
 # The dstack OS image name to use for the KMS app
-OS_IMAGE=dstack-0.5.5
+OS_IMAGE=dstack-0.5.16
 
 # The dstack KMS image name to use for the KMS app
 KMS_IMAGE=dstacktee/dstack-kms@sha256:11ac59f524a22462ccd2152219b0bec48a28ceb734e32500152d4abefab7a62a

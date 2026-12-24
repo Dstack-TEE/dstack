@@ -369,6 +369,53 @@ mod tests {
         assert!(workdir
             .prepare_instance_info(&"44".repeat(20), &compose)
             .is_err());
+        let compose = AppCompose {
+            no_instance_id: true,
+            ..compose
+        };
+        let info = workdir
+            .prepare_instance_info(&"33".repeat(20), &compose)
+            .unwrap();
+        assert_eq!(info.instance_id_seed, vec![0x11; 20]);
+        assert!(info.instance_id.is_empty());
+    }
+
+    #[test]
+    fn launch_without_mr_config_v3_stores_the_instance_info() {
+        let mut config: Config = crate::Figment::from(crate::config::load_config_figment(None))
+            .extract()
+            .unwrap();
+        config.cvm.platform = Some(CvmPlatform::Tdx);
+        let manifest = Manifest::from_json(serde_json::json!({
+            "id": "vm-1",
+            "name": "vm-1",
+            "app_id": "33".repeat(20),
+            "vcpu": 2,
+            "memory": 2048,
+            "disk_size": 1024,
+            "image": "dstack-0.6.8",
+            "port_map": [],
+            "created_at_ms": 0
+        }))
+        .unwrap();
+        for use_mrconfigid in [false, true] {
+            config.cvm.use_mrconfigid = use_mrconfigid;
+            let temp = tempfile::tempdir().unwrap();
+            let workdir = new_workdir(&temp);
+            let document = workdir
+                .prepare_mr_config(
+                    &manifest,
+                    &config.cvm,
+                    &app_compose(serde_json::json!(2)),
+                    None,
+                )
+                .unwrap();
+            assert!(document.is_none());
+            let info = workdir.instance_info().unwrap();
+            assert_eq!(info.app_id, vec![0x33; 20]);
+            assert_eq!(info.instance_id_seed.len(), 20);
+            assert_eq!(info.instance_id.len(), 20);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use dstack_types::AppCompose;
+use dstack_types::{version::Version, AppCompose};
 use dstack_vmm_rpc as rpc;
 use dstack_vmm_rpc::vmm_server::{VmmRpc, VmmServer};
 use dstack_vmm_rpc::{
@@ -1010,6 +1010,23 @@ impl RpcHandler {
         Ok(())
     }
 
+    /// Older guests take the seed the VMM stores before the first boot as a
+    /// sign that the data disk is already initialized, and fail to open it.
+    fn validate_new_vm_image(&self, image: &str) -> Result<()> {
+        const MIN_VERSION: Version = Version::new(0, 5, 6);
+        let image_dir = self.app.config.image.image_dir(image)?;
+        let info = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {image:?}"))?
+            .info;
+        if info.version().is_none_or(|version| version < MIN_VERSION) {
+            bail!(
+                "image {image:?} has version {:?}; new VMs require {MIN_VERSION} or later",
+                info.version
+            );
+        }
+        Ok(())
+    }
+
     fn validate_env_image(
         &self,
         work_dir: &VmWorkDir,
@@ -1085,7 +1102,6 @@ impl VmmRpc for RpcHandler {
         self.validate_app_epoch_image(&manifest)?;
         let id = manifest.id.clone();
         info!(vm_id = %id, "create_vm RPC called");
-        let app_id = manifest.app_id.clone();
         let vm_work_dir = self.app.work_dir(&id)?;
         self.validate_env_image(
             &vm_work_dir,
@@ -1093,6 +1109,7 @@ impl VmmRpc for RpcHandler {
             &request.encrypted_env,
             &request.sealed_env,
         )?;
+        self.validate_new_vm_image(&manifest.image)?;
         vm_work_dir
             .put_manifest(&manifest)
             .context("Failed to write manifest")?;
@@ -3207,6 +3224,29 @@ mod tests {
                 "{err:#}"
             );
             assert!(!handler.app.config.run_path.exists());
+        }
+    }
+
+    #[test]
+    fn new_vms_require_an_image_that_accepts_a_stored_seed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = env_image_handler(tmp.path());
+        let metadata = handler.app.config.image.path.join("legacy/metadata.json");
+        for (version, supported) in [
+            ("", false),
+            ("0.5.5", false),
+            ("0.5.6", true),
+            ("0.5.6.1", true),
+            ("0.6.8", true),
+        ] {
+            let info =
+                serde_json::json!({"kernel": "kernel", "initrd": "initrd", "version": version});
+            fs::write(&metadata, info.to_string()).unwrap();
+            assert_eq!(
+                handler.validate_new_vm_image("legacy").is_ok(),
+                supported,
+                "{version}"
+            );
         }
     }
 

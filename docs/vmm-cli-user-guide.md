@@ -160,13 +160,13 @@ When using the verbose list command (`lsvm -v`), the GPUs column will show:
 
 Example output:
 ```
-┌──────────────────────┬─────────┬──────────┬─────────┬─────────┬──────┬─────────┬───────┬─────────────┬────────────────────┐
-│ VM ID                │ App ID  │ Name     │ Status  │ Uptime  │ vCPU │ Memory  │ Disk  │ Image       │ GPUs               │
-├──────────────────────┼─────────┼──────────┼─────────┼─────────┼──────┼─────────┼───────┼─────────────┼────────────────────┤
-│ abc123...            │ xyz789  │ ml-model │ running │ 2h 30m  │ 8    │ 32GB    │ 500GB │ dstack-0.5.3│ 18:00.0, 9a:00.0  │
-│ def456...            │ uvw012  │ web-app  │ running │ 1h 15m  │ 2    │ 4GB     │ 50GB  │ dstack-0.5.3│ -                  │
-│ ghi789...            │ rst345  │ ai-train │ running │ 45m     │ 16   │ 64GB    │ 1TB   │ dstack-0.5.3│ All GPUs           │
-└──────────────────────┴─────────┴──────────┴─────────┴─────────┴──────┴─────────┴───────┴─────────────┴────────────────────┘
+┌──────────────────────┬─────────┬──────────┬─────────┬─────────┬──────┬─────────┬───────┬───────────────┬────────────────────┐
+│ VM ID                │ App ID  │ Name     │ Status  │ Uptime  │ vCPU │ Memory  │ Disk  │ Image         │ GPUs               │
+├──────────────────────┼─────────┼──────────┼─────────┼─────────┼──────┼─────────┼───────┼───────────────┼────────────────────┤
+│ abc123...            │ xyz789  │ ml-model │ running │ 2h 30m  │ 8    │ 32GB    │ 500GB │ dstack-0.5.16 │ 18:00.0, 9a:00.0   │
+│ def456...            │ uvw012  │ web-app  │ running │ 1h 15m  │ 2    │ 4GB     │ 50GB  │ dstack-0.5.16 │ -                  │
+│ ghi789...            │ rst345  │ ai-train │ running │ 45m     │ 16   │ 64GB    │ 1TB   │ dstack-0.5.16 │ All GPUs           │
+└──────────────────────┴─────────┴──────────┴─────────┴─────────┴──────┴─────────┴───────┴───────────────┴────────────────────┘
 ```
 
 ## VM Management
@@ -261,7 +261,7 @@ Deploy your application with the compose file:
 ```bash
 ./vmm-cli.py deploy \
   --name "my-app-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 2 \
   --memory 2G \
@@ -417,7 +417,7 @@ EOF
 # Deploy the VM
 ./vmm-cli.py deploy \
   --name "test-vm" \
-  --image "dstack-dev-0.5.3" \
+  --image "dstack-dev-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 2 \
   --memory 4G \
@@ -432,7 +432,7 @@ EOF
 ```bash
 ./vmm-cli.py deploy \
   --name "web-server" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 4 \
   --memory 4G \
@@ -482,7 +482,7 @@ EOF
 # Deploy VM in stopped state with user config
 ./vmm-cli.py deploy \
   --name "configured-vm" \
-  --image "dstack-0.5.4" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 4 \
   --memory 8G \
@@ -529,7 +529,7 @@ Lines starting with `#` are ignored as comments.
 # During deployment
 ./vmm-cli.py deploy \
   --name "my-app-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --env-file ./secrets.env
 ```
@@ -587,7 +587,7 @@ Use the all-in-one `update` command to update multiple VM aspects in a single op
   --vcpu 4 \
   --memory 8G \
   --disk 100G \
-  --image "dstack-0.5.4"
+  --image "dstack-0.5.16"
 
 # Update application configuration
 ./vmm-cli.py update <vm-id> \
@@ -647,7 +647,7 @@ For better performance on multi-socket systems:
 ```bash
 ./vmm-cli.py deploy \
   --name "high-perf-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --pin-numa
 ```
@@ -659,7 +659,7 @@ Enable huge pages for memory-intensive applications:
 ```bash
 ./vmm-cli.py deploy \
   --name "memory-intensive-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --hugepages
 ```
