@@ -43,6 +43,9 @@ message Interface {
   uint64 tx_bytes = 4;
   uint64 rx_errors = 5;
   uint64 tx_errors = 6;
+  // Whether every WireGuard peer of this interface has a pre-shared key. Unset
+  // for an interface without WireGuard peers, or if they could not be read.
+  optional bool uses_wg_preshared_key = 7;
 }
 
 // Default gateway entry advertised to the guest.

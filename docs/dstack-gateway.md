@@ -257,7 +257,11 @@ but the node carries the stored key forward in the instance record. The other
 nodes ignore the key in a record last written by a node without support, so
 they keep matching the CVM.
 
-The key is kept out of logs, the dashboard and the status, peer and debug
+The admin `Status` and `GetInfo` RPCs report per CVM whether the answering node
+uses a key for it (`uses_wg_preshared_key`). The CVM's guest API reports the
+same for each of its WireGuard interfaces in `NetworkInfo`.
+
+The key itself is kept out of logs, the dashboard and the status, peer and debug
 RPCs. It is stored in the instance record in the replicated KV and in each
 node's rendered WireGuard config (mode `0600`), next to the node's own
 WireGuard private key.

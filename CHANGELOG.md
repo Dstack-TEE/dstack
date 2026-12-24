@@ -25,7 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mix it into their WireGuard handshakes, so recorded tunnel traffic stays
   confidential even if Curve25519 is later broken. It is off until set, and the gateway refuses to
   turn it on until every gateway node runs this release. Turn it off before
-  rolling a node back. Old CVMs keep working without a key.
+  rolling a node back. Old CVMs keep working without a key. The admin `Status`
+  and `GetInfo` RPCs and the guest API's `NetworkInfo` report which tunnels use
+  one.
 
 ### Security
 
