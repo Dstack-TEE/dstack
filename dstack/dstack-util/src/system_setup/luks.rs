@@ -254,6 +254,7 @@ pub(super) fn load_luks_header(device: &Path, header: &Path) -> Result<LuksHeade
     if header.exists() {
         fs::remove_file(header)?;
     }
+    // cryptsetup first repairs a header copy that a crash left torn or outdated.
     let status = Command::new("cryptsetup")
         .args(["luksHeaderBackup", "--header-backup-file"])
         .arg(header)
@@ -280,10 +281,11 @@ fn reload_luks_header(header: &Path, before: &LuksHeaderState) -> Result<LuksHea
 }
 
 /// The parts of a `len`-byte LUKS header in the order they are written to the
-/// disk: each header copy, then the keyslot areas. A header that is on the
-/// disk then never names a keyslot whose area was already wiped.
+/// disk: the keyslot areas, then each header copy. A new keyslot is then
+/// complete before a header names it, and a removed one stays named, to be
+/// removed again after a crash, until its area is wiped.
 fn store_order(hdr_size: usize, len: usize) -> [Range<usize>; 3] {
-    [0..hdr_size, hdr_size..2 * hdr_size, 2 * hdr_size..len]
+    [2 * hdr_size..len, 0..hdr_size, hdr_size..2 * hdr_size]
 }
 
 /// Write the validated `header` to `device`, flushing after each part, so that
@@ -369,17 +371,36 @@ fn kill_luks_slot(header: &Path, slot: u8) -> Result<()> {
     Ok(())
 }
 
+/// Record on `device` that keyslot `slot` of `header` holds the key of
+/// `target`, along with the keyslot itself if it was just added.
+fn record_luks_epochs(
+    device: &Path,
+    header: &Path,
+    state: &LuksHeaderState,
+    slot: u8,
+    target: (u32, u32),
+) -> Result<LuksHeaderState> {
+    info!("recording epochs {target:?} in keyslot {slot} of the data disk");
+    write_luks_epochs(header, slot, target.0, target.1)?;
+    let state = reload_luks_header(header, state)?;
+    if state.recorded() != (Some(slot), Some(target.0), target.1) {
+        bail!("the updated LUKS header does not record epochs {target:?}");
+    }
+    store_luks_header(device, header)
+        .context("failed to store the new data disk key; the disk header may be partly written")?;
+    Ok(state)
+}
+
 /// Bring the data disk to the `target` epochs, so that `key` unlocks its only
 /// keyslot and the token records `target`.
 ///
-/// The disk changes in two steps: add the new key with the old one, then
-/// record the new epochs and remove the old keyslot. Whatever step a crash
-/// interrupts, the next boot finds either a keyslot the old key still unlocks
-/// or one `key` already unlocks, and finishes from there. If another rotation
-/// came first, `key` unlocks neither keyslot; the migration then restarts from
-/// the keyslot the token records. `old_key` is only called when `key` unlocks
-/// no keyslot. An unrotated epoch-0 disk is left
-/// untouched, so it stays readable by older OS images.
+/// The disk is written twice: first with the new key and the token recording
+/// it, then without the old keyslot. The recorded keyslot thus stays usable
+/// whatever a crash interrupts, and the next boot finishes from there. If
+/// another rotation came first, `key` unlocks neither keyslot; the migration
+/// then restarts from the recorded one. `old_key` is only called when `key`
+/// unlocks no keyslot. An unrotated epoch-0 disk is never tagged, so it stays
+/// readable by older OS images.
 ///
 /// `header` holds the validated in-memory copy of `state`. Every change is
 /// made to that copy, validated, and only then written to `device`, which is
@@ -428,34 +449,35 @@ where
             }
             add_luks_key(header, &old_key, key, old_slot ^ 1)?;
             state = reload_luks_header(header, &state)?;
-            let slot = unlocked_keyslot(header, &state, key)?
-                .context("the added LUKS keyslot does not unlock with the data disk key")?;
-            store_luks_header(device, header)?;
-            slot
+            unlocked_keyslot(header, &state, key)?
+                .context("the added LUKS keyslot does not unlock with the data disk key")?
         }
     };
-    let mut changed = false;
-    let recorded = (
-        state.token_keyslot,
-        state.root_epoch.unwrap_or(0),
-        state.app_epoch,
-    );
-    let legacy = target == (0, 0) && state.token_keyslot.is_none();
-    if !legacy && recorded != (Some(slot), target.0, target.1) {
-        write_luks_epochs(header, slot, target.0, target.1)?;
-        changed = true;
-    }
-    for &stale in state.keyslots.iter().filter(|&&stale| stale != slot) {
-        kill_luks_slot(header, stale)?;
-        changed = true;
-    }
-    if changed {
-        state = reload_luks_header(header, &state)?;
-        let recorded = (state.token_keyslot, state.root_epoch, state.app_epoch);
-        if state.keyslots != [slot] || recorded != (Some(slot), Some(target.0), target.1) {
-            bail!("the updated LUKS header does not record epochs {target:?}");
+    let recorded = if target == (0, 0) && state.token_keyslot.is_none() {
+        if slot != 0 {
+            bail!("the data disk records no epochs, but its key unlocks keyslot {slot}");
         }
-        store_luks_header(device, header)?;
+        (None, None, 0)
+    } else {
+        (Some(slot), Some(target.0), target.1)
+    };
+    // Always the case after adding the key, which only happens when the disk
+    // is not at `target` yet.
+    if state.recorded() != recorded {
+        state = record_luks_epochs(device, header, &state, slot, target)?;
+    }
+    if state.keyslots != [slot] {
+        for &stale in state.keyslots.iter().filter(|&&stale| stale != slot) {
+            info!("removing LUKS keyslot {stale} from the data disk");
+            kill_luks_slot(header, stale)?;
+        }
+        state = reload_luks_header(header, &state)?;
+        if state.keyslots != [slot] || state.recorded() != recorded {
+            bail!("the updated LUKS header is not at epochs {target:?} in keyslot {slot} alone");
+        }
+        store_luks_header(device, header).context(
+            "failed to remove the old data disk key; the disk header may be partly written",
+        )?;
     }
     Ok(state)
 }
@@ -478,6 +500,13 @@ pub(super) struct LuksHeaderState {
     pub(super) keyslots: Vec<u8>,
     /// Salt and digest that commit to the volume key.
     pub(super) volume_key_digest: (String, String),
+}
+
+impl LuksHeaderState {
+    /// The dstack token: its keyslot, root epoch and app epoch.
+    fn recorded(&self) -> (Option<u8>, Option<u32>, u32) {
+        (self.token_keyslot, self.root_epoch, self.app_epoch)
+    }
 }
 
 /// Both header copies must be intact and the same, so that cryptsetup has no
@@ -866,6 +895,8 @@ impl TestDisk {
                 "aes-xts-plain64",
                 "--pbkdf",
                 "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
                 "--sector-size",
                 "512",
                 "-d-",
@@ -888,8 +919,25 @@ impl TestDisk {
         run_with_input(test, key.as_bytes()).unwrap() == Some(0)
     }
 
+    /// Add a key that, unlike one added by a migration, is fast to derive.
     fn add_key(&self, old: &str, new: &str, slot: u8) {
-        add_luks_key(&self.image, old, new, slot).unwrap();
+        let old_file = self.dir.path().join("add-key");
+        fs::write(&old_file, old).unwrap();
+        let slot = slot.to_string();
+        let args = [
+            "luksAddKey",
+            "--batch-mode",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            "1000",
+            "--new-key-slot",
+            &slot,
+            "--key-file",
+        ];
+        let mut command = Command::new("cryptsetup");
+        command.args(args).arg(&old_file).arg(&self.image);
+        assert_eq!(run_with_input(command, new.as_bytes()).unwrap(), Some(0));
     }
 
     /// Sync to `target`; `old` is the only key the KMS would hand out.
@@ -981,27 +1029,58 @@ async fn test_luks_epoch_migration_does_not_read_the_device_again() {
 
 #[tokio::test]
 async fn test_luks_epoch_migration_resumes_after_an_interrupted_store() {
+    const BLOCK: usize = BINARY_HEADER_SIZE as usize;
     let Some(disk) = TestDisk::new("k1", Some((1, 0))) else {
         return;
     };
     let old = fs::read(&disk.image).unwrap();
+    // The first store alone: the disk holds both keys and records the new one.
     disk.add_key("k1", "k2", 1);
+    let state = disk.state();
+    fs::write(&disk.image, &old).unwrap();
+    record_luks_epochs(&disk.image, &disk.header, &state, 1, (2, 0)).unwrap();
+    let state = disk.state();
+    assert_eq!(state.keyslots, [0, 1]);
+    assert_eq!(state.recorded(), (Some(1), Some(2), 0));
+    assert!(disk.unlocks("k1") && disk.unlocks("k2"));
     let added = fs::read(&disk.image).unwrap();
     disk.sync("k2", (2, 0), None).await.unwrap();
+    disk.assert_synced("k2", (2, 0), 1);
     let synced = fs::read(&disk.image).unwrap();
+
     let hdr_size = LuksHeader::parse(&old).unwrap().hdr_size as usize;
-    // Either store, interrupted after each write and followed by a rotation
-    // before the next boot.
-    for (before, after, recorded, slot) in [
-        (&old, &added, (1, 0, "k1"), 1),
-        (&added, &synced, (2, 0, "k2"), 0),
-    ] {
+    let payload = PAYLOAD_OFFSET as usize;
+    for (before, after) in [(&old, &added), (&added, &synced)] {
         let mut image = before.clone();
-        for range in &store_order(hdr_size, PAYLOAD_OFFSET as usize)[..2] {
-            image[range.clone()].copy_from_slice(&after[range.clone()]);
-            fs::write(&disk.image, &image).unwrap();
-            disk.sync("k3", (3, 0), Some(recorded)).await.unwrap();
-            disk.assert_synced("k3", (3, 0), slot);
+        for range in store_order(hdr_size, payload) {
+            // Stop after the first block that changes, then after the range.
+            let changed = range.clone().find(|&i| before[i] != after[i]).unwrap();
+            for end in [(changed / BLOCK + 1) * BLOCK, range.end] {
+                image[range.start..end].copy_from_slice(&after[range.start..end]);
+                fs::write(&disk.image, &image).unwrap();
+                let state = disk.state();
+                let (slot, root) = (state.token_keyslot.unwrap(), state.root_epoch.unwrap());
+                let recorded = format!("k{root}");
+                assert!(unlocks(&disk.header, slot, &recorded).unwrap());
+                // Boot at the same epochs, or after another rotation.
+                for (key, target) in [("k2", (2, 0)), ("k3", (3, 0))] {
+                    fs::write(&disk.image, &image).unwrap();
+                    disk.sync(key, target, Some((root, 0, &recorded)))
+                        .await
+                        .unwrap();
+                    let slot = if key == recorded { slot } else { slot ^ 1 };
+                    disk.assert_synced(key, target, slot);
+                    // No area still holds an earlier key, even for a header
+                    // that names them all.
+                    let mut wiped = fs::read(&disk.image).unwrap();
+                    assert_eq!(wiped[payload..], old[payload..]);
+                    wiped[..2 * hdr_size].copy_from_slice(&added[..2 * hdr_size]);
+                    fs::write(&disk.image, &wiped).unwrap();
+                    for earlier in ["k1", "k2"].into_iter().filter(|&k| k != key) {
+                        assert!(!disk.unlocks(earlier), "{earlier} after {key}");
+                    }
+                }
+            }
         }
     }
 }
@@ -1123,6 +1202,31 @@ async fn test_luks_epoch_zero_disk_is_left_untouched() {
     disk.sync("k0", (0, 0), None).await.unwrap();
     assert_eq!(disk.state(), unchanged);
     assert_eq!(unchanged.token_keyslot, None);
+}
+
+#[tokio::test]
+async fn test_luks_epoch_zero_disk_keeps_only_keyslot_zero() {
+    let Some(disk) = TestDisk::new("k0", None) else {
+        return;
+    };
+    let clean = disk.state();
+    // An older OS image stopped between luksAddKey and the token import.
+    disk.add_key("k0", "k1", 1);
+    let interrupted = fs::read(&disk.image).unwrap();
+    let err = disk.sync("k1", (0, 0), None).await.unwrap_err();
+    assert!(err.to_string().contains("unlocks keyslot 1"), "{err:#}");
+    assert!(fs::read(&disk.image).unwrap() == interrupted);
+
+    disk.sync("k0", (0, 0), None).await.unwrap();
+    assert_eq!(disk.state(), clean);
+    assert!(disk.unlocks("k0") && !disk.unlocks("k1"));
+    disk.sync("k1", (1, 0), Some((0, 0, "k0"))).await.unwrap();
+    disk.assert_synced("k1", (1, 0), 1);
+
+    fs::write(&disk.image, &interrupted).unwrap();
+    disk.sync("k1", (1, 0), None).await.unwrap();
+    disk.assert_synced("k1", (1, 0), 1);
+    assert!(!disk.unlocks("k0"));
 }
 
 #[test]

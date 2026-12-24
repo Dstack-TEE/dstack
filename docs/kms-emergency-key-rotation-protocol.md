@@ -166,32 +166,45 @@ copy the header to tmpfs -> validate the copy
           -> check they unlock the recorded slot (token slot, else slot 0)
           -> luksKillSlot any other slot of the copy
           -> luksAddKey (old key authorizes the new key in the free slot)
-          -> validate the copy -> write it to the disk -> finish
-  finish: token import (current epochs, surviving slot) -> luksKillSlot others
-          -> validate the copy and check the result -> write it to the disk
+          -> validate the copy -> finish
+  finish: unless the token records the current epochs in the unlocked slot
+          (an epoch-0 disk instead has no token and uses slot 0):
+            token import -> validate the copy and check the token
+            -> write it to the disk
+          if there is another slot:
+            luksKillSlot -> validate the copy and check the result
+            -> write it to the disk
           -> open with the copy
 ```
 
-cryptsetup only ever changes the copy. A migration reads the disk once, for
-the first copy, and only writes it afterwards, so the header the disk is opened
-with is always one that was validated. Validation also refuses a copy whose
-volume key digest changed.
+`luksHeaderBackup` first repairs a torn or outdated header copy on the disk.
+Once the backup is taken, cryptsetup only changes the copy. A migration reads
+the disk once, for that backup, and only writes it afterwards, so the header
+the disk is opened with is always one that was validated. Validation also
+refuses a copy whose volume key digest changed.
 
-Each write to the disk stores the two header copies one at a time, then the
-keyslot areas, flushing in between. One valid copy survives a crash, and a
-header on the disk never names a keyslot whose area is already wiped. Whatever
-write a crash interrupts, the next boot finds either a keyslot the old key
-still unlocks or one the current key already unlocks, so trying the current key
-first resumes the migration. If another rotation
-happens before that boot, the current key unlocks neither of the two keyslots
-an interrupted migration leaves; the token still names the slot of the recorded
-epochs, so the other slot is dropped, but only once the recorded epochs' key is
-confirmed to unlock that slot, and the migration restarts from it. A crash between
+Each write to the disk stores the keyslot areas, then the two header copies one
+at a time, flushing in between. In every valid header copy on the disk, the
+keyslot holding the recorded epochs (slot 0 without a token) therefore has an
+intact key area: the first write changes only the area of the other slot,
+rewriting the rest with the same content, and the second starts once both
+copies record the new slot. A header may still name the old slot after its area
+is wiped; the next boot removes it again, so an interrupted write leaves no old
+key area behind unnoticed. Whatever write a crash interrupts, trying the
+current key first resumes the migration. If another rotation happens before
+that boot, the current key unlocks neither of the two keyslots an interrupted
+migration leaves; the token still names the slot of the recorded epochs, so the
+other slot is dropped, but only once the recorded epochs' key is confirmed to
+unlock that slot, and the migration restarts from it. A crash between
 `luksFormat` and the token import leaves the initialization label set, which is
 cleared only after the filesystem exists, so such a disk is reformatted. An
 ephemeral disk keeps the label, as its random key does not outlive the boot.
 Never format on unlock failure. Invalid or unsupported metadata requires recovery.
 The disk is opened only with the last validated in-memory copy.
+
+Resuming assumes that a flush makes earlier writes durable and that rewriting a
+block with the same content keeps it readable. An I/O error during a migration
+stops the boot and may need manual recovery.
 
 The guest refuses such a disk unless the app compose sets
 `requirements.unsafe_allow_disk_migration`, which is strongly discouraged.
@@ -217,10 +230,13 @@ header untouched, so rolling back to an older OS image still works. Disks
 formatted at a later epoch are tagged immediately.
 
 Tested in a Debian trixie container (cryptsetup 2.7.5, 32 MiB file images,
-LUKS2/PBKDF2, no dm mapping): full migrations, resumption after each step,
-disagreeing header copies, failed `luksAddKey` or denied old epochs leaving the
+LUKS2/PBKDF2, no dm mapping): full migrations, resumption after each step and
+from a write that stops between or within its parts, disagreeing header copies, failed `luksAddKey` or denied old epochs leaving the
 old epochs in place, failed token import, and disks recording newer epochs.
-Old key-area wiping remains a release blocker.
+Old key-area wiping remains a release blocker: before a release, confirm in a
+CVM that a migration, also when power is cut, leaves no old key area on the
+current disk. Snapshots, earlier copies and remnants on the medium are out of
+its reach.
 
 ## 6. Environment migration, application keys, and TLS
 
