@@ -351,6 +351,13 @@ post-quantum, but the proof that it belongs to the application is classical. A
 relying party that needs a post-quantum binding must establish it some other way
 until the chain itself moves to a post-quantum scheme.
 
+**Do not publish the public key or the chain of a key you use as a secret**, such
+as an encryption key or a seed for other keys, nor a signature made with it. A
+quantum computer can recover an Ed25519 or secp256k1 private key from its public key, and
+the chain exposes the app root public key as well. Under
+[key format v1](./app-key-epochs.md#key-formats) every key of the app derives from
+that root key; under v2 only the published key itself is at risk.
+
 ### Link 0: the key claim
 
 ```text

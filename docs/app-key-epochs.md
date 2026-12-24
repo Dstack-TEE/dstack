@@ -252,6 +252,30 @@ then register and activate the v2 epoch. A KMS predating v2 fails to load a v2
 epoch, which has no root key files, and fails to import one by handover, so
 rolling a KMS back past v2 is not supported.
 
+### Telling the format of a root
+
+A v2 root looks like a v1 root from outside, on purpose: the generated-keys
+attestation names the keys, not the format. A relying party gets the format from
+the KMS release that generated the root:
+
+1. Take the root CA public key from the app's verified attestation: it is the
+   `id` in the `key-provider` event, as DER SubjectPublicKeyInfo.
+2. Find the attestation produced when that root was generated. DstackKms
+   registers the same bytes as `caPubkey`, along with the root k256 key and the
+   attestation's `evidenceUrl`.
+3. Verify the attestation, and that its report data
+   [binds both root public keys](./kms-emergency-key-rotation-protocol.md).
+4. Match its measurements to a KMS release. A release that supports v2 only ever
+   generates v2 roots, so its root is v2; an older release's root is v1.
+
+Use the measurements in the generation attestation, not those of the KMS serving
+the root now: a KMS that supports v2 also serves v1 roots it received by
+handover. The format of a root without a generation attestation cannot be proved.
+
+The guest agent also logs at startup whether app keys derive from `app_key_seed`
+(v2) or the app k256 key (v1, or a key provider other than the KMS). An app or its
+operator can read that log, but it proves nothing to a relying party.
+
 Moving to v2 protects new keys only. Keys issued under a v1 epoch, LUKS volume
 keys (rewrapping changes only the keyslot) and secrets in environment
 ciphertext recorded before the move stay exposed to a v1 root key compromise

@@ -257,6 +257,13 @@ share a secret. See
 [1]  KMS root key  signs  the app root public key
 ```
 
+**Do not publish the public key or the chain of a key you use as a secret**, such
+as an encryption key or a seed for other keys, nor a signature made with it. A
+quantum computer can recover a private key from its public key, and
+the chain exposes the app root public key as well. Under
+[key format v1](./app-key-epochs.md#key-formats) every key of the app derives from
+that root key; under v2 only the published key itself is at risk.
+
 Both are 65 bytes in the same envelope:
 
 ```text
