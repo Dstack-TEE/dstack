@@ -2889,7 +2889,7 @@ impl<'a> Stage0<'a> {
                 .open_encrypted_volume(keys, name, opts.storage_discard, false)
                 .await?;
             if !opened {
-                warn!("data disk initialization was interrupted, initializing it again");
+                warn!("data disk was ephemeral or not fully initialized, initializing it again");
             }
             opened
         } else {
@@ -2905,6 +2905,16 @@ impl<'a> Stage0<'a> {
                 info!("Skipping disk encryption as requested by kernel cmdline");
             } else {
                 info!("Setting up disk encryption");
+                // An ephemeral disk is never opened again, so nothing has to be
+                // able to derive its key: no header of an earlier boot unlocks
+                // with it. Without a key provider the disk has no key epochs to
+                // migrate from.
+                let ephemeral_keys = ephemeral.then(|| AppKeys {
+                    disk_crypt_key: rand::thread_rng().gen::<[u8; 32]>().to_vec(),
+                    key_provider: KeyProvider::None { key: String::new() },
+                    ..keys.clone()
+                });
+                let keys = ephemeral_keys.as_ref().unwrap_or(keys);
                 self.luks_setup(keys, name, opts.storage_discard).await?;
             }
 
@@ -3037,19 +3047,6 @@ impl<'a> Stage0<'a> {
     }
 
     async fn luks_setup(&self, keys: &AppKeys, name: &str, discard: bool) -> Result<()> {
-        // An ephemeral disk is never opened again, so nothing has to be able
-        // to derive its key: no header of an earlier boot unlocks with it.
-        // Without a key provider the disk has no key epochs to migrate from.
-        let ephemeral_keys = self
-            .shared
-            .app_compose
-            .ephemeral_data_disk()
-            .then(|| AppKeys {
-                disk_crypt_key: rand::thread_rng().gen::<[u8; 32]>().to_vec(),
-                key_provider: KeyProvider::None { key: String::new() },
-                ..keys.clone()
-            });
-        let keys = ephemeral_keys.as_ref().unwrap_or(keys);
         let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         let root_hd = &self.args.device;
         let sector_offset = PAYLOAD_OFFSET / 512;
@@ -3099,8 +3096,8 @@ impl<'a> Stage0<'a> {
 
     /// Open the data disk after bringing it to the current key epochs.
     ///
-    /// Returns `false`, leaving the disk closed, when an earlier
-    /// initialization was interrupted, unless the disk was just formatted.
+    /// Returns `false`, leaving the disk closed, when it carries the
+    /// initializing label, unless the disk was just formatted.
     async fn open_encrypted_volume(
         &self,
         keys: &AppKeys,

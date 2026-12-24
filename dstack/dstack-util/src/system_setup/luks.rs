@@ -396,8 +396,9 @@ where
     Ok(state)
 }
 
-/// Set by luksFormat and cleared once the filesystem exists, so a disk still
-/// carrying it was interrupted mid-initialization and holds no data.
+/// Set by luksFormat and cleared once the filesystem exists, except on an
+/// ephemeral disk. A disk still carrying it holds no data to keep: its
+/// initialization was interrupted, or its random key is gone.
 pub(super) const LUKS_INITIALIZING_LABEL: &str = "dstack-initializing";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

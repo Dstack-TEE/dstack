@@ -157,7 +157,7 @@ Disks without the token are epoch 0. Requires cryptsetup 2.5 or later
 
 ```text
 copy the header to tmpfs -> validate the copy
-  initialization label set -> reformat (the disk holds no data yet)
+  initialization label set -> reformat (interrupted initialization or ephemeral disk)
   token_or_0 > current -> refuse
   current key unlocks a keyslot of the copy -> finish
   otherwise, token_or_0 < current -> refuse unless
@@ -180,8 +180,9 @@ an interrupted migration leaves; the token still names the slot of the recorded
 epochs, so the other slot is dropped, but only once the recorded epochs' key is
 confirmed to unlock that slot, and the migration restarts from it. A crash between
 `luksFormat` and the token import leaves the initialization label set, which is
-cleared only after the filesystem exists, so such a disk is reformatted. Never
-format on unlock failure. Invalid or unsupported metadata requires recovery.
+cleared only after the filesystem exists, so such a disk is reformatted. An
+ephemeral disk keeps the label, as its random key does not outlive the boot.
+Never format on unlock failure. Invalid or unsupported metadata requires recovery.
 The disk is opened only with the last validated in-memory copy.
 
 The guest refuses such a disk unless the app compose sets
