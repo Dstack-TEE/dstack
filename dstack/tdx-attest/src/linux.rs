@@ -836,7 +836,7 @@ mod key_get_abi_tests {
     fn matches_kernel_uapi() {
         assert_eq!(std::mem::size_of::<TdxKeyGetReq>(), 168);
         assert_eq!(std::mem::offset_of!(TdxKeyGetReq, err_code), 160);
-        assert_eq!(tdx_cmd_key_get() as u64, 0xc0a8_5405);
+        assert_eq!(tdx_cmd_key_get() as u32, 0xc0a8_5405);
     }
 }
 
