@@ -252,6 +252,12 @@ an older build reads as unsupported again. The check runs only when the switch
 is turned on: before rolling a node back, or adding one on an older build,
 turn the switch off and let every CVM re-register.
 
+If a node was rolled back with the switch still on, turning the switch off is
+not enough: the older build never clears the keys already set on its WireGuard
+interface, so its handshakes keep failing. Turn the switch off, then stop the
+gateway on that node, delete the interface (`ip link del <interface>`) or reboot
+the machine, and start the gateway again.
+
 A CVM that registers through such a node anyway is told to run without a key,
 but the node carries the stored key forward in the instance record. The other
 nodes ignore the key in a record last written by a node without support, so
