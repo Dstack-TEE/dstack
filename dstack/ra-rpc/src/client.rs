@@ -44,6 +44,11 @@ pub struct RaClientConfig {
     /// Besides the `tls_ca_cert` chain, require at the handshake a server
     /// certificate carrying one of these app ids.
     tls_server_app_ids: Option<Vec<Vec<u8>>>,
+    /// Offer only the hybrid post-quantum key exchange, so that nothing is sent
+    /// over a classical one. The handshake with a server that lacks it fails
+    /// with [`is_handshake_failure`].
+    #[builder(default = false)]
+    tls_require_post_quantum: bool,
     #[builder(default = true)]
     verify_server_attestation: bool,
     #[builder(default = false)]
@@ -80,14 +85,18 @@ impl RaClientConfig {
                 .tls_info(true)
                 .redirect(reqwest::redirect::Policy::none());
         }
-        if self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some() {
-            // Without TLS, or past a redirect, the request skips the pin.
+        if self.tls_pinned_issuer.is_some()
+            || self.tls_server_app_ids.is_some()
+            || self.tls_require_post_quantum
+        {
+            // Without TLS, or past a redirect, the request skips the check.
             let url = reqwest::Url::parse(&self.remote_uri).context("invalid remote URL")?;
             if url.scheme() != "https" {
-                bail!("a pinned server certificate requires an https URL");
+                bail!("a pinned server certificate or key exchange requires an https URL");
             }
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
+        let provider = tls::crypto_provider(self.tls_require_post_quantum);
         if let Some(app_ids) = self.tls_server_app_ids {
             if self.tls_skip_ca_verification
                 || self.tls_no_check_hostname
@@ -100,6 +109,7 @@ impl RaClientConfig {
                 .as_deref()
                 .context("server app ids require a CA certificate")?;
             builder = builder.use_preconfigured_tls(tls::config_with_app_ids(
+                provider,
                 ca_cert,
                 self.tls_client_cert.as_deref(),
                 self.tls_client_key.as_deref(),
@@ -107,10 +117,13 @@ impl RaClientConfig {
             )?);
         } else if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
             builder = builder.use_preconfigured_tls(tls::config_without_ca_verification(
+                provider,
                 self.tls_client_cert.as_deref(),
                 self.tls_client_key.as_deref(),
                 self.tls_pinned_issuer,
             )?);
+        } else if self.tls_require_post_quantum {
+            bail!("requiring post-quantum key exchange needs server app ids, a pinned issuer or no CA verification");
         } else if let (Some(cert_pem), Some(key_pem)) = (self.tls_client_cert, self.tls_client_key)
         {
             let identity_pem = format!("{cert_pem}\n{key_pem}");
@@ -147,6 +160,12 @@ impl RaClientConfig {
             bearer_token: self.bearer_token,
         })
     }
+}
+
+/// Whether the server refused the TLS handshake, as one without any of the
+/// offered key exchange groups does.
+pub fn is_handshake_failure(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("received fatal alert: HandshakeFailure")
 }
 
 pub struct RaClient {

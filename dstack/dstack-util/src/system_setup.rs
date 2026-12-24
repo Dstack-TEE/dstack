@@ -31,7 +31,7 @@ use luks::{
     load_luks_header, sync_luks_epochs, write_luks_epochs, LUKS_INITIALIZING_LABEL, PAYLOAD_OFFSET,
 };
 use ra_rpc::{
-    client::{RaClient, RaClientConfig},
+    client::{is_handshake_failure, RaClient, RaClientConfig},
     Attestation,
 };
 use ra_tls::{
@@ -386,9 +386,9 @@ struct GatewayKeyStore {
     wg_sk: String,
     /// WireGuard public key
     wg_pk: String,
-    /// WireGuard pre-shared key sent with every registration to this cluster,
-    /// and set on its peers once the gateway says it uses it. Kept with the
-    /// WireGuard key, so it changes only when that does.
+    /// WireGuard pre-shared key sent with registrations to this cluster over
+    /// post-quantum TLS, and set on its peers once the gateway says it uses it.
+    /// Kept with the WireGuard key, so it changes only when that does.
     ///
     /// `Option` only so a cache without one still loads; every store this
     /// build makes has one.
@@ -720,6 +720,7 @@ impl<'a> GatewayContext<'a> {
         client_key: &str,
         client_cert: &str,
         gateway_app_id: &str,
+        require_post_quantum: bool,
     ) -> Result<GatewayClient<RaClient>> {
         let url = gateway_rpc_url(gateway_url);
         let app_ids = gateway_app_ids(gateway_app_id)?;
@@ -734,6 +735,7 @@ impl<'a> GatewayContext<'a> {
             .tls_built_in_root_certs(false)
             .tls_skip_ca_verification(app_ids.is_none())
             .maybe_tls_server_app_ids(app_ids)
+            .tls_require_post_quantum(require_post_quantum)
             .verify_server_attestation(false)
             .build()
             .into_client()
@@ -768,34 +770,50 @@ impl<'a> GatewayContext<'a> {
             restrict_mode: self.shared.app_compose.port_policy.restrict_mode,
         };
         let health_check = health_check_requested(&self.shared.app_compose);
-        let client = self.create_gateway_client(
+        // The pre-shared key protects against a quantum computer only if it is
+        // never sent over a classical key exchange. A client that offers no
+        // other holds for reconnects too.
+        let mut client = self.create_gateway_client(
             gateway_url,
             &key_store.client_key,
             &key_store.client_cert,
             gateway_app_id,
+            true,
         )?;
-        // Info and RegisterCvm share the client's pooled connection, so behind
-        // a per-connection balancer both reach the same node. If they do not,
-        // the proof names the key it targets and that node treats it as invalid.
-        let wg_key_proof = build_wg_key_proof(
-            client.info().await.context("failed to get gateway info"),
-            &key_store.wg_sk,
-            || client_cert_identity(&key_store.client_cert),
-        );
-        let wg_preshared_key = key_store
+        let mut wg_preshared_key = key_store
             .wg_psk
             .as_ref()
             .map(|psk| psk.as_bytes().to_vec())
             .unwrap_or_default();
+        // Info and RegisterCvm share the client's pooled connection, so behind
+        // a per-connection balancer both reach the same node. If they do not,
+        // the proof names the key it targets and that node treats it as invalid.
+        let mut info = client.info().await.context("failed to get gateway info");
+        if info.as_ref().is_err_and(is_handshake_failure) {
+            info!("the gateway has no post-quantum key exchange, registering without a WireGuard preshared key");
+            wg_preshared_key.clear();
+            client = self.create_gateway_client(
+                gateway_url,
+                &key_store.client_key,
+                &key_store.client_cert,
+                gateway_app_id,
+                false,
+            )?;
+            info = client.info().await.context("failed to get gateway info");
+        }
+        let wg_key_proof = build_wg_key_proof(info, &key_store.wg_sk, || {
+            client_cert_identity(&key_store.client_cert)
+        });
+        let request = RegisterCvmRequest {
+            client_public_key: key_store.wg_pk.clone(),
+            port_policy: Some(port_policy),
+            health_check,
+            agent_token,
+            wg_key_proof,
+            wg_preshared_key,
+        };
         let result = client
-            .register_cvm(RegisterCvmRequest {
-                client_public_key: key_store.wg_pk.clone(),
-                port_policy: Some(port_policy.clone()),
-                health_check,
-                agent_token: agent_token.clone(),
-                wg_key_proof: wg_key_proof.clone(),
-                wg_preshared_key: wg_preshared_key.clone(),
-            })
+            .register_cvm(request.clone())
             .await
             .context("Failed to register CVM");
         let Err(err) = &result else {
@@ -812,15 +830,12 @@ impl<'a> GatewayContext<'a> {
             &key_store.client_key,
             &key_store.client_cert_with_quote,
             gateway_app_id,
+            false,
         )?;
         client
             .register_cvm(RegisterCvmRequest {
-                client_public_key: key_store.wg_pk.clone(),
-                port_policy: Some(port_policy),
-                health_check,
-                agent_token,
-                wg_key_proof,
-                wg_preshared_key,
+                wg_preshared_key: Vec::new(),
+                ..request
             })
             .await
             .context("Failed to register CVM")
@@ -4918,5 +4933,130 @@ mod sealed_env_file_tests {
                 .is_err()
         );
         assert!(read_optional_env(dir.path()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod register_cvm_tests {
+    use super::*;
+    use ra_tls::test_pki::{TestCa, TestCert};
+    use rustls::{crypto::CryptoProvider, NamedGroup};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const APP_ID: [u8; 20] = [0xaa; 20];
+
+    /// Register with a gateway using `provider` that refuses as one from before
+    /// 0.5.6 does, so that the retry runs too. Returns the key exchange and the
+    /// pre-shared key of each `RegisterCvm`.
+    async fn register(provider: CryptoProvider) -> Vec<(NamedGroup, String)> {
+        let ca = TestCa::new().unwrap();
+        let leaf = TestCert::new("localhost")
+            .alt_name("127.0.0.1")
+            .server_auth(true)
+            .app_id(&APP_ID)
+            .signed_by(&ca)
+            .unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.key_der());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.cert_der().into()], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let (seen, mut registrations) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let group = stream.get_ref().1.negotiated_key_exchange_group().unwrap();
+                let mut request = Vec::new();
+                let (path, body) = loop {
+                    assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(body) = serde_json::from_str::<serde_json::Value>(body) {
+                        break (head.lines().next().unwrap().to_string(), body);
+                    }
+                };
+                if path.contains("RegisterCvm") {
+                    let psk = body["wg_preshared_key"].as_str().unwrap().to_string();
+                    seen.send((group.name(), psk)).unwrap();
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 23\r\n\
+                          Connection: close\r\n\r\nno attestation provided",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let shared = HostShared {
+            dir: HostShareDir::new("/nonexistent"),
+            sys_config: serde_json::from_value(serde_json::json!({"vm_config": ""})).unwrap(),
+            app_compose: serde_json::from_value(serde_json::json!({
+                "manifest_version": "2", "name": "test", "runner": "docker-compose"
+            }))
+            .unwrap(),
+            instance_info: InstanceInfo::default(),
+            sealed_env: None,
+            encrypted_env: vec![],
+        };
+        let keys = AppKeys {
+            disk_crypt_key: vec![],
+            env_crypt_key: vec![],
+            sealed_env_key: vec![],
+            k256_key: vec![],
+            k256_signature: vec![],
+            gateway_app_id: String::new(),
+            ca_cert: ca.cert_pem(),
+            key_provider: KeyProvider::None { key: String::new() },
+        };
+        let client = TestCert::new("client").signed_by(&ca).unwrap();
+        let key_store = GatewayKeyStore {
+            client_cert: client.cert_pem(),
+            client_cert_with_quote: client.cert_pem(),
+            client_key: client.key_pem(),
+            cert_not_after: 0,
+            wg_sk: String::new(),
+            wg_pk: String::new(),
+            wg_psk: Some(WgPresharedKey::from_bytes(&[0x5a; 32]).unwrap()),
+            last_url: None,
+        };
+        GatewayContext::new(&shared, &keys)
+            .register_cvm(&url, &key_store, &hex::encode(APP_ID))
+            .await
+            .unwrap_err();
+        server.abort();
+        let mut seen = Vec::new();
+        while let Some(registration) = registrations.recv().await {
+            seen.push(registration);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn the_preshared_key_is_sent_only_over_post_quantum_tls() {
+        let hybrid = NamedGroup::X25519MLKEM768;
+        assert_eq!(
+            register(rustls::crypto::aws_lc_rs::default_provider()).await,
+            [(hybrid, "5a".repeat(32)), (hybrid, String::new())]
+        );
+        // Gateways up to 0.6.7 use ring, which has no ML-KEM.
+        #[allow(deprecated)]
+        let ring = rustls::crypto::ring::default_provider();
+        let classical = NamedGroup::secp384r1;
+        assert_eq!(
+            register(ring).await,
+            [(classical, String::new()), (classical, String::new())]
+        );
     }
 }

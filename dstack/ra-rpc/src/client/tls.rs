@@ -11,7 +11,7 @@ use rustls::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         WebPkiServerVerifier,
     },
-    crypto::{CryptoProvider, WebPkiSupportedAlgorithms},
+    crypto::{aws_lc_rs, CryptoProvider, WebPkiSupportedAlgorithms},
     pki_types::{CertificateDer, ServerName, UnixTime},
     DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
@@ -144,18 +144,24 @@ impl ServerCertVerifier for AppIdCertVerifier {
     }
 }
 
-fn crypto_provider() -> Arc<CryptoProvider> {
+pub(super) fn crypto_provider(require_post_quantum: bool) -> Arc<CryptoProvider> {
+    if require_post_quantum {
+        return Arc::new(CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        });
+    }
     CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()))
 }
 
 pub(super) fn config_without_ca_verification(
+    provider: Arc<CryptoProvider>,
     cert: Option<&str>,
     key: Option<&str>,
     pinned: Option<PinnedIssuer>,
 ) -> Result<rustls::ClientConfig> {
-    let provider = crypto_provider();
     let verifier = AttestedCertVerifier {
         algorithms: provider.signature_verification_algorithms,
         pinned,
@@ -164,13 +170,13 @@ pub(super) fn config_without_ca_verification(
 }
 
 pub(super) fn config_with_app_ids(
+    provider: Arc<CryptoProvider>,
     ca_cert: &str,
     cert: Option<&str>,
     key: Option<&str>,
     app_ids: Vec<Vec<u8>>,
 ) -> Result<rustls::ClientConfig> {
     use rustls::pki_types::pem::PemObject;
-    let provider = crypto_provider();
     let mut roots = RootCertStore::empty();
     for ca in CertificateDer::pem_slice_iter(ca_cert.as_bytes()) {
         roots.add(ca.context("invalid CA certificate")?)?;

@@ -54,10 +54,11 @@ message RegisterCvmRequest {
   // A WireGuard pre-shared key (32 random bytes) for this CVM's tunnels to
   // every node of the cluster, mixed into the Curve25519 handshake so that
   // recorded tunnel traffic stays confidential against a future quantum
-  // attacker. It reaches the gateway only over this RA-TLS channel.
+  // attacker. The CVM sends it only over a post-quantum TLS key exchange.
   //
   // The CVM keeps the same key for as long as it keeps its WireGuard key.
-  // Empty from a CVM that predates the field. Whether the gateway uses it is
+  // Empty from a CVM that predates the field, or one that reached the gateway
+  // over a classical key exchange. Whether the gateway uses it is
   // the cluster's policy (`SetWgPresharedKeyConfig`), reported back in
   // `WireGuardConfig.use_preshared_key`.
   bytes wg_preshared_key = 6;

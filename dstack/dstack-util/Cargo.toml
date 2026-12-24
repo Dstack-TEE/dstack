@@ -77,4 +77,7 @@ base64.workspace = true
 value-spec.workspace = true
 
 [dev-dependencies]
+ra-tls = { workspace = true, features = ["test-pki"] }
 rand.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true

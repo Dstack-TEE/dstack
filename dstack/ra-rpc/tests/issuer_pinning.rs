@@ -9,24 +9,31 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use prpc::client::RequestClient;
-use ra_rpc::client::{PinnedIssuer, RaClientConfig};
+use ra_rpc::client::{is_handshake_failure, PinnedIssuer, RaClientConfig};
 use ra_tls::cert::CertRequest;
 use ra_tls::rcgen::KeyPair;
 use ra_tls::test_pki::{TestCa, TestCert};
+use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 /// Serve one TLS connection; the handle tells whether a request arrived.
 async fn serve(cert: Vec<u8>, key: Vec<u8>) -> (SocketAddr, JoinHandle<bool>) {
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.into()], PrivatePkcs8KeyDer::from(key).into())
-    .unwrap();
+    serve_with(aws_lc_rs::default_provider(), cert, key).await
+}
+
+async fn serve_with(
+    provider: CryptoProvider,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+) -> (SocketAddr, JoinHandle<bool>) {
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.into()], PrivatePkcs8KeyDer::from(key).into())
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -144,6 +151,40 @@ async fn nothing_is_sent_to_a_server_of_another_app() {
             .unwrap();
         let result = client.request::<(), ()>("Probe", ()).await;
         assert_eq!(result.is_ok(), reached, "{app_id:?}: {result:?}");
+        assert_eq!(server.await.unwrap(), reached);
+    }
+}
+
+/// A client that requires post-quantum key exchange sends nothing to a server
+/// without it, such as a gateway up to 0.6.7, and can tell why.
+#[tokio::test]
+async fn nothing_is_sent_over_a_classical_key_exchange() {
+    let ca = TestCa::new().unwrap();
+    let app_id = [0xaa; 20];
+    #[allow(deprecated)]
+    let ring = rustls::crypto::ring::default_provider();
+    for (provider, reached) in [(aws_lc_rs::default_provider(), true), (ring, false)] {
+        let leaf = TestCert::new("localhost")
+            .alt_name("127.0.0.1")
+            .server_auth(true)
+            .app_id(&app_id)
+            .signed_by(&ca)
+            .unwrap();
+        let (address, server) = serve_with(provider, leaf.cert_der(), leaf.key_der()).await;
+        let client = RaClientConfig::builder()
+            .remote_uri(format!("https://{address}"))
+            .tls_ca_cert(ca.cert_pem())
+            .tls_server_app_ids(vec![app_id.to_vec()])
+            .tls_require_post_quantum(true)
+            .verify_server_attestation(false)
+            .build()
+            .into_client()
+            .unwrap();
+        let result = client.request::<(), ()>("Probe", ()).await;
+        assert_eq!(result.is_ok(), reached, "{result:?}");
+        if let Err(err) = result {
+            assert!(is_handshake_failure(&err));
+        }
         assert_eq!(server.await.unwrap(), reached);
     }
 }
