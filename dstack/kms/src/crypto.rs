@@ -86,7 +86,8 @@ fn derive_v2<const N: usize>(secret: &[u8], label: &str, fields: &[&[u8]]) -> Re
         .ok_or_else(|| anyhow!("failed to derive {label}"))
 }
 
-/// A P-256 key from 48 bytes reduced modulo the group order (FIPS 186-5 A.2.1).
+/// A P-256 key from 48 bytes reduced modulo the group order (as in RFC 9380
+/// section 5.2).
 fn p256_key(okm: [u8; 48]) -> Result<KeyPair> {
     let scalar = <p256::Scalar as Reduce<Array<u8, U48>>>::reduce(&okm.into());
     let scalar = Option::<NonZeroScalar<p256::NistP256>>::from(NonZeroScalar::new(scalar))
