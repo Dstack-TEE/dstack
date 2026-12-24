@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context, Result};
 use dstack_types::{TeeSimulatorConfig, VmConfig};
 use fuser::{
-    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
-    OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite,
-    Request, SetAttr, WriteFlags,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, IoctlFlags,
+    LockOwner, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyIoctl,
+    ReplyOpen, ReplyWrite, Request, SetAttr, WriteFlags,
 };
 use mock_attestation::tdx::TdxGenerator;
 use sha2::{Digest, Sha384};
@@ -20,6 +20,8 @@ use sha2::{Digest, Sha384};
 use crate::TeeBackend;
 
 const TDX_DEFAULT_MOUNTPOINT: &str = "/sys/kernel/config/tsm/report";
+const TDX_GUEST_DEVICE: &str = "/dev/tdx_guest";
+const TDX_GUEST_NAME: &str = "tdx_guest";
 const PROVIDER_NAME: &str = "com.intel.dcap";
 const PROVIDER_VALUE: &[u8] = b"tdx_guest\n";
 const TTL: Duration = Duration::ZERO;
@@ -33,10 +35,20 @@ const GENERATION_INO: u64 = 6;
 const MEASUREMENTS_DIR_INO: u64 = 7;
 const RTMR0_INO: u64 = 8;
 const CCEL_INO: u64 = 12;
+const TDX_GUEST_INO: u64 = 13;
 
 const MR_CONFIG_ID_RANGE: std::ops::Range<usize> = 232..280;
 const RTMR0_OFFSET: usize = 376;
 const REPORT_DATA_RANGE: std::ops::Range<usize> = 568..632;
+/// ATTRIBUTES through RTMR3, laid out identically in a quote and in TDINFO.
+const TD_INFO_RANGE: std::ops::Range<usize> = 168..568;
+
+/// `_IOWR('T', 1, struct tdx_report_req)`
+const TDX_CMD_GET_REPORT0: u32 = 0xc440_5401;
+const TDREPORT_SIZE: usize = 1024;
+const TDREPORT_TYPE_TDX: u8 = 0x81;
+const TDREPORT_DATA_OFFSET: usize = 128;
+const TDREPORT_TD_INFO_OFFSET: usize = 512;
 
 const CCEL_FIXTURE: &[u8] = include_bytes!("../../cc-eventlog/samples/ccel.bin");
 
@@ -77,6 +89,16 @@ impl SimulatorState {
         }
         quote[REPORT_DATA_RANGE].copy_from_slice(&report_data);
         Ok(quote)
+    }
+
+    fn make_tdreport(&self, report_data: [u8; 64]) -> Result<[u8; TDREPORT_SIZE]> {
+        let quote = self.make_quote(report_data)?;
+        let mut report = [0u8; TDREPORT_SIZE];
+        report[0] = TDREPORT_TYPE_TDX;
+        report[TDREPORT_DATA_OFFSET..][..report_data.len()].copy_from_slice(&report_data);
+        report[TDREPORT_TD_INFO_OFFSET..][..TD_INFO_RANGE.len()]
+            .copy_from_slice(&quote[TD_INFO_RANGE]);
+        Ok(report)
     }
 
     fn request_quote(&mut self, report_data: &[u8]) -> Result<()> {
@@ -280,6 +302,7 @@ impl TdxSimulatorFs {
             ),
             INBLOB_INO => (FileType::RegularFile, 0o200, 0),
             RTMR0_INO..=11 => (FileType::RegularFile, 0o600, 48),
+            TDX_GUEST_INO => (FileType::RegularFile, 0o600, 0),
             _ => return None,
         };
         Some(FileAttr {
@@ -310,6 +333,7 @@ impl TdxSimulatorFs {
             (PROVIDER_DIR_INO, "generation") => Some(GENERATION_INO),
             (PROVIDER_DIR_INO, "measurements") => Some(MEASUREMENTS_DIR_INO),
             (PROVIDER_DIR_INO, "ccel") => Some(CCEL_INO),
+            (PROVIDER_DIR_INO, TDX_GUEST_NAME) => Some(TDX_GUEST_INO),
             (MEASUREMENTS_DIR_INO, "rtmr0:sha384") => Some(RTMR0_INO),
             (MEASUREMENTS_DIR_INO, "rtmr1:sha384") => Some(RTMR0_INO + 1),
             (MEASUREMENTS_DIR_INO, "rtmr2:sha384") => Some(RTMR0_INO + 2),
@@ -384,6 +408,7 @@ impl Filesystem for TdxSimulatorFs {
                 (GENERATION_INO, FileType::RegularFile, "generation"),
                 (MEASUREMENTS_DIR_INO, FileType::Directory, "measurements"),
                 (CCEL_INO, FileType::RegularFile, "ccel"),
+                (TDX_GUEST_INO, FileType::RegularFile, TDX_GUEST_NAME),
             ],
             MEASUREMENTS_DIR_INO => vec![
                 (MEASUREMENTS_DIR_INO, FileType::Directory, "."),
@@ -478,6 +503,31 @@ impl Filesystem for TdxSimulatorFs {
         }
     }
 
+    fn ioctl(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _flags: IoctlFlags,
+        cmd: u32,
+        in_data: &[u8],
+        _out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        if ino.0 != TDX_GUEST_INO || cmd != TDX_CMD_GET_REPORT0 {
+            reply.error(Errno::ENOTTY);
+            return;
+        }
+        let Some(report_data) = in_data.first_chunk::<64>() else {
+            reply.error(Errno::EINVAL);
+            return;
+        };
+        match self.state().make_tdreport(*report_data) {
+            Ok(report) => reply.ioctl(0, &[report_data.as_slice(), &report].concat()),
+            Err(_) => reply.error(Errno::EIO),
+        }
+    }
+
     fn flush(
         &self,
         _req: &Request,
@@ -546,7 +596,7 @@ pub(crate) fn ensure_configfs_mount(mountpoint: &Path) -> Result<()> {
 }
 
 fn mounted_provider_exists() -> bool {
-    ["/dev/tdx_guest", "/dev/sev-guest"]
+    [TDX_GUEST_DEVICE, "/dev/sev-guest"]
         .iter()
         .any(|path| Path::new(path).exists())
 }
@@ -573,6 +623,12 @@ impl TeeBackend for TdxBackend {
 
     fn prepare_mountpoint(mountpoint: &Path) -> Result<()> {
         ensure_configfs_mount(mountpoint)
+    }
+
+    fn publish_device(mountpoint: &Path) -> Result<()> {
+        let target = mountpoint.join(PROVIDER_NAME).join(TDX_GUEST_NAME);
+        fs_err::os::unix::fs::symlink(target, TDX_GUEST_DEVICE)
+            .context("failed to publish the simulated TDX guest device")
     }
 
     fn real_tee_available() -> bool {
