@@ -243,7 +243,7 @@ url = "2.5"
 
 # Cryptography/Security
 aes-gcm = "0.10.3"
-curve25519-dalek = "4.1.3"
+curve25519-dalek = "5.0.0"
 dcap-qvl = "0.7.0"
 dcap-qvl-webpki = "0.103.15"
 elliptic-curve = { version = "0.13.8", features = ["pkcs8"] }

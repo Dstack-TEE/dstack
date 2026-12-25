@@ -2479,7 +2479,7 @@ dependencies = [
  "cert-client",
  "clap",
  "cmd_lib",
- "curve25519-dalek 4.1.3",
+ "curve25519-dalek 5.0.0",
  "dcap-qvl",
  "dstack-api-auth",
  "dstack-attest",
