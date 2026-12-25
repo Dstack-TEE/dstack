@@ -312,6 +312,14 @@ func sealTrustedEnv(envs []dstack.EnvVar, publicKey, signature []byte,
 
 The example uses `encoding/hex`, `fmt`, and the `dstack` SDK package.
 
+`SealEnvV2` and `VerifySealedEnvPublicKeyV2` take the same arguments with the
+response's `xwing_public_key` and `xwing_signature`, producing a version 2
+envelope encrypted with the post-quantum hybrid X-Wing KEM (ML-KEM-768 +
+X25519). Use them by default. Seal version 1 only when the user asks
+for it, for an image or KMS without version 2: the image's `sealed_env_versions`
+comes from the host, so it must not select version 1, nor may missing X-Wing
+fields.
+
 ### Legacy environment variables
 
 **Important**: This feature is specifically for **deployment-time security**, not runtime SDK operations.

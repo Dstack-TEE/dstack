@@ -158,6 +158,13 @@ const UpdateVmDialogComponent = {
           <div v-if="dialog.resetSecrets" class="reset-secrets">
             <div class="form-group full-width">
               <encrypted-env-editor :env-vars="dialog.encryptedEnvs" />
+              <label>Encryption
+                <select v-model="dialog.sealed_env_version">
+                  <option :value="2">SealedEnv v2 (post-quantum)</option>
+                  <option :value="1">SealedEnv v1 (not post-quantum, only for an image or KMS without v2)</option>
+                  <option :value="0">Legacy X25519 (not post-quantum, only for an image or KMS without SealedEnv)</option>
+                </select>
+              </label>
             </div>
           </div>
         </div>

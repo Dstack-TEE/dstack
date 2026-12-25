@@ -300,6 +300,9 @@ message ImageListResponse {
 // Metadata describing an OCI image published to the cluster.
 message ImageInfo {
   string name = 1;
+  // The image's raw metadata.json, for capabilities the VMM does not interpret,
+  // such as `sealed_env_versions`. VMMs up to 0.6.8 send only the fields they
+  // know, so a missing one may mean an outdated VMM rather than an old image.
   string description = 2;
   string version = 3;
   bool is_dev = 4;
@@ -327,6 +330,10 @@ message SealedEnvPubKeyResponse {
   uint64 timestamp = 3;
   bytes signature = 4;
   uint32 app_epoch = 5;
+  // X-Wing public key of the SealedEnv version 2 receiver.
+  bytes xwing_public_key = 6;
+  // Signature over xwing_public_key, in the format of `signature` with a v2 prefix.
+  bytes xwing_signature = 7;
 }
 
 message PublicKeyResponse {

@@ -1539,6 +1539,7 @@ pNs85uhOZE8z2jr8Pg==
             disk_crypt_key: Vec::new(),
             env_crypt_key: Vec::new(),
             sealed_env_key: Vec::new(),
+            sealed_env_xwing_key: Vec::new(),
             k256_key: DUMMY_K256_KEY.to_vec(),
             k256_signature: Vec::new(),
             gateway_app_id: String::new(),

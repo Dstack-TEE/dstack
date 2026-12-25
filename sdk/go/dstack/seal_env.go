@@ -20,15 +20,27 @@ import (
 // returned with publicKeyHex: the guest decrypts with the key of the epochs the
 // envelope names. publicKeyHex accepts an optional 0x prefix.
 func SealEnv(envs []EnvVar, publicKeyHex string, rootEpoch, appEpoch uint32) (string, error) {
+	return sealEnv(1, hpke.KEM_X25519_HKDF_SHA256, envs, publicKeyHex, rootEpoch, appEpoch)
+}
+
+// SealEnvV2 encrypts environment variables into a version 2 sealed-env JSON
+// envelope, like SealEnv but with the post-quantum hybrid X-Wing KEM
+// (ML-KEM-768 + X25519). Pass the xwing_public_key of a GetSealedEnvPubKey
+// response checked with VerifySealedEnvPublicKeyV2.
+func SealEnvV2(envs []EnvVar, xwingPublicKeyHex string, rootEpoch, appEpoch uint32) (string, error) {
+	return sealEnv(2, hpke.KEM_XWING, envs, xwingPublicKeyHex, rootEpoch, appEpoch)
+}
+
+func sealEnv(version uint32, kem hpke.KEM, envs []EnvVar, publicKeyHex string, rootEpoch, appEpoch uint32) (string, error) {
 	publicKeyHex = strings.TrimPrefix(strings.TrimPrefix(publicKeyHex, "0x"), "0X")
 	key, err := hex.DecodeString(publicKeyHex)
 	if err != nil {
 		return "", fmt.Errorf("failed to decode public key: %w", err)
 	}
-	if len(key) != 32 {
-		return "", fmt.Errorf("invalid public key length: expected 32 bytes, got %d", len(key))
+	if size := kem.Scheme().PublicKeySize(); len(key) != size {
+		return "", fmt.Errorf("invalid public key length: expected %d bytes, got %d", size, len(key))
 	}
-	publicKey, err := hpke.KEM_X25519_HKDF_SHA256.Scheme().UnmarshalBinaryPublicKey(key)
+	publicKey, err := kem.Scheme().UnmarshalBinaryPublicKey(key)
 	if err != nil {
 		return "", fmt.Errorf("invalid public key: %w", err)
 	}
@@ -41,8 +53,8 @@ func SealEnv(envs []EnvVar, publicKeyHex string, rootEpoch, appEpoch uint32) (st
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal env vars: %w", err)
 	}
-	suite := hpke.NewSuite(hpke.KEM_X25519_HKDF_SHA256, hpke.KDF_HKDF_SHA256, hpke.AEAD_AES256GCM)
-	info := fmt.Sprintf("dstack-sealed-env-v1:%d:%d", rootEpoch, appEpoch)
+	suite := hpke.NewSuite(kem, hpke.KDF_HKDF_SHA256, hpke.AEAD_AES256GCM)
+	info := fmt.Sprintf("dstack-sealed-env-v%d:%d:%d", version, rootEpoch, appEpoch)
 	sender, err := suite.NewSender(publicKey, []byte(info))
 	if err != nil {
 		return "", fmt.Errorf("failed to create HPKE sender: %w", err)
@@ -61,7 +73,7 @@ func SealEnv(envs []EnvVar, publicKeyHex string, rootEpoch, appEpoch uint32) (st
 		AppEpoch   uint32 `json:"app_epoch"`
 		Enc        []byte `json:"enc"`
 		Ciphertext []byte `json:"ciphertext"`
-	}{1, rootEpoch, appEpoch, enc, ciphertext})
+	}{version, rootEpoch, appEpoch, enc, ciphertext})
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal sealed env: %w", err)
 	}

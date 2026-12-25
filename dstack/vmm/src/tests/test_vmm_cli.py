@@ -18,6 +18,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
 from eth_keys import keys
 from eth_utils import keccak
 from pyhpke import AEADId, CipherSuite, KDFId, KEMId
@@ -36,6 +41,46 @@ def load_vmm_cli():
 
 
 VMM_CLI = load_vmm_cli()
+
+
+def xwing_open(seed: bytes, envelope: dict) -> bytes:
+    """Open a version 2 envelope with an X-Wing seed, independently of vmm-cli's sender."""
+    expanded = hashlib.shake_256(seed).digest(96)
+    sk_x = X25519PrivateKey.from_private_bytes(expanded[64:])
+    enc = base64.b64decode(envelope["enc"], validate=True)
+    ss_m = MLKEM768PrivateKey.from_seed_bytes(expanded[:64]).decapsulate(enc[:1088])
+    ss_x = sk_x.exchange(X25519PublicKey.from_public_bytes(enc[1088:]))
+    pk_x = sk_x.public_key().public_bytes_raw()
+    shared_secret = hashlib.sha3_256(
+        ss_m + ss_x + enc[1088:] + pk_x + b"\\.//^\\"
+    ).digest()
+    # Reuse pyhpke's key schedule through a KEM that returns the shared secret.
+    suite = VMM_CLI.xwing_cipher_suite()
+    suite.kem.decap = lambda *_: shared_secret
+    info = "dstack-sealed-env-v2:{root_epoch}:{app_epoch}".format(**envelope)
+    context = suite.create_recipient_context(enc, None, info=info.encode())
+    return context.open(base64.b64decode(envelope["ciphertext"], validate=True))
+
+
+def xwing_public_key(seed: bytes) -> bytes:
+    """Return the X-Wing public key of a seed."""
+    expanded = hashlib.shake_256(seed).digest(96)
+    pk_m = MLKEM768PrivateKey.from_seed_bytes(expanded[:64]).public_key()
+    pk_x = X25519PrivateKey.from_private_bytes(expanded[64:]).public_key()
+    return pk_m.public_bytes_raw() + pk_x.public_bytes_raw()
+
+
+def listed_image(name, metadata):
+    """Return a ListImages entry with the raw metadata.json as its description."""
+    return {
+        "name": name,
+        "description": json.dumps(metadata),
+        **{
+            key: metadata[key]
+            for key in ("sealed_env", "app_epoch_pin")
+            if key in metadata
+        },
+    }
 
 
 class UpdateVmTests(unittest.TestCase):
@@ -125,7 +170,7 @@ class UpdateVmTests(unittest.TestCase):
         cli = VMM_CLI.VmmCLI("http://127.0.0.1:8080")
         cli.rpc_call = Mock(return_value={"found": True, "info": {"app_id": "app"}})
         cli.encrypt_env_payload = Mock(return_value={"encrypted_env": "00"})
-        cli.image_supports = Mock(return_value=False)
+        cli.sealed_env_version = Mock(return_value=0)
         compose = '{"allowed_envs": ["A"]}'
 
         with (
@@ -157,7 +202,7 @@ class UpdateVmTests(unittest.TestCase):
         }
         cli.rpc_call = Mock(return_value={"found": True, "info": info})
         cli.encrypt_env_payload = Mock(return_value={"encrypted_env": "00"})
-        cli.image_supports = Mock(return_value=False)
+        cli.sealed_env_version = Mock(return_value=0)
 
         with (
             patch.object(VMM_CLI, "parse_env_file", return_value={"A": "1"}),
@@ -176,7 +221,7 @@ class UpdateVmTests(unittest.TestCase):
         cli = VMM_CLI.VmmCLI("http://127.0.0.1:8080")
         cli.rpc_call = Mock(return_value={"found": True, "info": {"app_id": "app"}})
         cli.encrypt_env_payload = Mock(return_value={})
-        cli.image_supports = Mock(return_value=False)
+        cli.sealed_env_version = Mock(return_value=0)
         token_hash = hashlib.sha256(b"token").hexdigest()
 
         def update(token: str) -> None:
@@ -318,6 +363,9 @@ class SealedEnvTests(unittest.TestCase):
             + self.timestamp.to_bytes(8, "big")
         )
         self.response["signature"] = self.signer.sign_msg_hash(digest).to_bytes().hex()
+        self.xwing_seed = b"\x07" * 32
+        self.response["xwing_public_key"] = xwing_public_key(self.xwing_seed).hex()
+        self.sign_xwing(b"dstack-sealed-env-pubkey-v2:")
         self.cli = VMM_CLI.VmmCLI("https://vmm.example")
         self.cli.client.request = Mock(return_value=(200, self.response))
         self.cli.get_app_env_encrypt_pub_key = Mock(
@@ -327,6 +375,126 @@ class SealedEnvTests(unittest.TestCase):
         self.pins.start()
         self.addCleanup(self.pins.stop)
         self.envs = {"SECRET": "synthetic test value", "UNICODE": "测试"}
+
+    def sign_xwing(self, prefix: bytes) -> None:
+        """Sign the response's X-Wing key under `prefix`."""
+        digest = keccak(
+            prefix
+            + bytes.fromhex(self.app_id)
+            + self.epoch.to_bytes(4, "big")
+            + self.response.get("app_epoch", 0).to_bytes(4, "big")
+            + bytes.fromhex(self.response["xwing_public_key"])
+            + self.timestamp.to_bytes(8, "big")
+        )
+        self.response["xwing_signature"] = (
+            self.signer.sign_msg_hash(digest).to_bytes().hex()
+        )
+
+    def decrypt_v2(self, payload, app_epoch=0):
+        """Open a version 2 payload with the X-Wing recipient seed."""
+        self.assertNotIn("encrypted_env", payload)
+        envelope = json.loads(bytes.fromhex(payload["sealed_env"]))
+        self.assertEqual(
+            (envelope["version"], envelope["root_epoch"], envelope["app_epoch"]),
+            (2, self.epoch, app_epoch),
+        )
+        self.assertEqual(
+            json.loads(xwing_open(self.xwing_seed, envelope)),
+            {"env": [{"key": k, "value": v} for k, v in self.envs.items()]},
+        )
+        with self.assertRaises(Exception):
+            xwing_open(self.xwing_seed, {**envelope, "root_epoch": self.epoch + 1})
+
+    def test_xwing_payload_round_trip(self):
+        """Seal version 2 to the signed X-Wing key."""
+        self.decrypt_v2(self.cli.encrypt_env_payload(self.envs, self.app_id, None, 2))
+        self.cli.get_app_env_encrypt_pub_key.assert_not_called()
+
+    def test_xwing_key_is_required_and_signed(self):
+        """Never fall back to version 1 when the X-Wing key is missing or unsigned."""
+        for change in [
+            {"xwing_public_key": None, "xwing_signature": None},
+            {"xwing_public_key": "", "xwing_signature": ""},
+            {"xwing_signature": ""},
+            {"xwing_public_key": "44" * 1216},
+            {"xwing_public_key": self.response["public_key"]},
+            # The version 1 signature never authenticates the X-Wing key.
+            {"xwing_signature": self.response["signature"]},
+        ]:
+            response = {k: v for k, v in {**self.response, **change}.items() if v}
+            with self.subTest(change=change):
+                self.cli.client.request.return_value = (200, response)
+                with self.assertRaises(ValueError):
+                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, 2)
+        self.cli.get_app_env_encrypt_pub_key.assert_not_called()
+
+    def test_historical_xwing_key_only_at_a_pinned_app_epoch(self):
+        """Accept the historical version 2 tag only for a pinned app epoch."""
+        self.response["app_epoch"] = 2
+        self.sign_xwing(b"dstack-sealed-env-pubkey-historical-v2:")
+        self.decrypt_v2(
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, 2, 2), 2
+        )
+        with self.assertRaisesRegex(ValueError, "not pinned"):
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, 2)
+        # The version 1 historical tag does not authenticate the X-Wing key.
+        digest = keccak(
+            b"dstack-sealed-env-pubkey-historical-v1:"
+            + bytes.fromhex(self.app_id)
+            + self.epoch.to_bytes(4, "big")
+            + (2).to_bytes(4, "big")
+            + bytes.fromhex(self.response["xwing_public_key"])
+            + self.timestamp.to_bytes(8, "big")
+        )
+        self.response["xwing_signature"] = (
+            self.signer.sign_msg_hash(digest).to_bytes().hex()
+        )
+        with self.assertRaisesRegex(ValueError, "not pinned"):
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, 2, 2)
+
+    def test_image_metadata_never_selects_a_weaker_version(self):
+        """Seal version 2 unless another is requested; metadata can only refuse."""
+        old_image_or_vmm = "the image or the VMM may be outdated"
+        for metadata, requested, version in [
+            ({}, None, old_image_or_vmm),
+            ({}, 1, old_image_or_vmm),
+            ({}, 2, old_image_or_vmm),
+            ({}, 0, 0),
+            ({"sealed_env": True, "sealed_env_versions": [1, 2]}, 0, 0),
+            (
+                {"sealed_env": False, "sealed_env_versions": [1, 2]},
+                None,
+                "does not report SealedEnv support",
+            ),
+            ({"sealed_env": True, "sealed_env_versions": [1, 2]}, None, 2),
+            ({"sealed_env": True, "sealed_env_versions": [2]}, None, 2),
+            ({"sealed_env": True, "sealed_env_versions": [1, 2]}, 1, 1),
+            ({"sealed_env": True}, 1, 1),
+            ({"sealed_env": True, "sealed_env_versions": []}, 1, 1),
+            ({"sealed_env": True}, None, old_image_or_vmm),
+            ({"sealed_env": True}, 2, old_image_or_vmm),
+            (
+                {"sealed_env": True, "sealed_env_versions": [1]},
+                None,
+                "version 2; upgrade it",
+            ),
+            ({"sealed_env": True, "sealed_env_versions": [2]}, 1, "version 1$"),
+        ]:
+            with self.subTest(metadata=metadata, requested=requested):
+                self.cli.rpc_call = Mock(
+                    return_value={"images": [listed_image("image", metadata)]}
+                )
+                if isinstance(version, str):
+                    with self.assertRaisesRegex(Exception, version):
+                        self.cli.sealed_env_version("image", requested)
+                else:
+                    self.assertEqual(
+                        self.cli.sealed_env_version("image", requested), version
+                    )
+                if requested != 0:
+                    for image in ("other", None):
+                        with self.assertRaisesRegex(Exception, "SealedEnv support"):
+                            self.cli.sealed_env_version(image, requested)
 
     def decrypt(self, payload):
         """Check plaintext recovery and rejection under a different epoch context."""
@@ -362,7 +530,7 @@ class SealedEnvTests(unittest.TestCase):
                 patch.object(VMM_CLI, "load_whitelist", return_value=[pin]),
             ):
                 self.decrypt(
-                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
                 )
         self.cli.get_app_env_encrypt_pub_key.assert_not_called()
 
@@ -384,7 +552,7 @@ class SealedEnvTests(unittest.TestCase):
 
         self.response["app_epoch"] = 2
         sign(b"dstack-sealed-env-pubkey-v1:")
-        payload = self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+        payload = self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
         envelope = json.loads(bytes.fromhex(payload["sealed_env"]))
         self.assertEqual(envelope["version"], 1)
         self.assertEqual(envelope["app_epoch"], 2)
@@ -397,22 +565,22 @@ class SealedEnvTests(unittest.TestCase):
         self.assertEqual(
             plaintext, {"env": [{"key": k, "value": v} for k, v in self.envs.items()]}
         )
-        self.cli.encrypt_env_payload(self.envs, self.app_id, None, True, 2)
+        self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1, 2)
         self.assertEqual(
             self.cli.client.request.call_args.kwargs["body"],
             {"app_id": self.app_id, "app_epoch": 2},
         )
         # A KMS predating app epoch selection serves the current epoch instead.
         with self.assertRaisesRegex(Exception, "instead of the pinned 1"):
-            self.cli.encrypt_env_payload(self.envs, self.app_id, None, True, 1)
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1, 1)
         # A retired epoch's key is accepted only for the epoch the caller pinned.
         sign(b"dstack-sealed-env-pubkey-historical-v1:")
-        self.cli.encrypt_env_payload(self.envs, self.app_id, None, True, 2)
+        self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1, 2)
         with self.assertRaises(ValueError):
-            self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
         self.response["app_epoch"] = 1
         with self.assertRaises(ValueError):
-            self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
 
     def test_unpinned_signer_never_becomes_trusted(self):
         """Reject recipients without an independently trusted signer."""
@@ -426,7 +594,7 @@ class SealedEnvTests(unittest.TestCase):
                 patch.object(self.cli, "confirm_untrusted_signer") as confirm,
             ):
                 with self.assertRaisesRegex(ValueError, "not pinned"):
-                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
                 confirm.assert_not_called()
         self.cli.get_app_env_encrypt_pub_key.assert_not_called()
 
@@ -453,11 +621,11 @@ class SealedEnvTests(unittest.TestCase):
                     {**self.response, field: value},
                 )
                 with self.assertRaises(Exception):
-                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
         self.cli.client.request.return_value = (200, self.response)
         for app_id in ["55" * 20, "11" * 19]:
             with self.assertRaises(ValueError):
-                self.cli.encrypt_env_payload(self.envs, app_id, None, True)
+                self.cli.encrypt_env_payload(self.envs, app_id, None, 1)
         self.cli.get_app_env_encrypt_pub_key.assert_not_called()
 
     def test_pinned_signed_key_timestamp_window(self):
@@ -468,7 +636,7 @@ class SealedEnvTests(unittest.TestCase):
                 patch.object(VMM_CLI.time, "time", return_value=self.timestamp + age),
             ):
                 self.decrypt(
-                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
                 )
         for age, reason in [(-61, "future"), (301, "stale")]:
             with (
@@ -476,7 +644,7 @@ class SealedEnvTests(unittest.TestCase):
                 patch.object(VMM_CLI.time, "time", return_value=self.timestamp + age),
             ):
                 with self.assertRaisesRegex(ValueError, reason):
-                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
         self.cli.get_app_env_encrypt_pub_key.assert_not_called()
 
     def test_public_key_request_contains_only_app_id(self):
@@ -518,7 +686,7 @@ class SealedEnvTests(unittest.TestCase):
                 client.return_value.request.side_effect = [error, (200, legacy)]
                 with self.assertRaises(RuntimeError):
                     self.cli.encrypt_env_payload(
-                        self.envs, self.app_id, "https://kms.example", True
+                        self.envs, self.app_id, "https://kms.example", 1
                     )
                 client.return_value.request.assert_called_once()
         self.cli.get_app_env_encrypt_pub_key.assert_not_called()
@@ -550,10 +718,10 @@ class SealedEnvTests(unittest.TestCase):
             with self.subTest(status=status, body=body):
                 self.cli.client.request.return_value = (status, body)
                 with self.assertRaises(Exception):
-                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+                    self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
         self.cli.client.request.side_effect = TimeoutError("test timeout")
         with self.assertRaises(TimeoutError):
-            self.cli.encrypt_env_payload(self.envs, self.app_id, None, True)
+            self.cli.encrypt_env_payload(self.envs, self.app_id, None, 1)
         self.cli.get_app_env_encrypt_pub_key.assert_not_called()
 
     def test_direct_kms_verifies_pin_and_does_not_forward_vmm_credentials(self):
@@ -562,7 +730,7 @@ class SealedEnvTests(unittest.TestCase):
             client.return_value.request.return_value = (200, self.response)
             self.decrypt(
                 self.cli.encrypt_env_payload(
-                    self.envs, self.app_id, "https://kms.example", True
+                    self.envs, self.app_id, "https://kms.example", 1
                 )
             )
             client.assert_called_once_with("https://kms.example", verify_tls=False)
@@ -596,8 +764,16 @@ class SealedEnvTests(unittest.TestCase):
             patch.object(VMM_CLI, "parse_env_file", return_value=self.envs),
             contextlib.redirect_stdout(io.StringIO()),
         ):
+            with self.assertRaisesRegex(Exception, "pass --sealed-env-version 0"):
+                self.cli.update_vm(
+                    "vm", image="old", env_file="env", kms_urls=["https://kms.example"]
+                )
             self.cli.update_vm(
-                "vm", image="old", env_file="env", kms_urls=["https://kms.example"]
+                "vm",
+                image="old",
+                env_file="env",
+                kms_urls=["https://kms.example"],
+                sealed_env_version=0,
             )
         calls = self.cli.rpc_call.call_args_list
         self.assertNotIn("ResizeVm", [call.args[0] for call in calls])
@@ -640,11 +816,12 @@ class SealedEnvTests(unittest.TestCase):
             net=None,
             net_vhost=None,
             kms_encrypt_url=None,
+            sealed_env_version=None,
         )
 
         def rpc(method, params=None):
             if method == "ListImages":
-                return {"images": [{"name": "image", **capability}]}
+                return {"images": [listed_image("image", capability)]}
             if method == "GetInfo":
                 return {
                     "found": True,
@@ -667,12 +844,20 @@ class SealedEnvTests(unittest.TestCase):
             patch.object(VMM_CLI, "VmmClient") as client,
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            for capability in [{"sealed_env": True}, {"sealed_env": False}, {}]:
+            for capability, args.sealed_env_version in [
+                ({"sealed_env": True, "sealed_env_versions": [1, 2]}, None),
+                ({"sealed_env": True}, 1),
+                ({"sealed_env": False}, 0),
+                ({}, 0),
+            ]:
                 client.return_value.request.return_value = (200, self.response)
                 for action in [
                     lambda: self.cli.create_vm(args),
                     lambda: self.cli.update_vm(
-                        "vm", env_file="env", kms_urls=args.kms_url
+                        "vm",
+                        env_file="env",
+                        kms_urls=args.kms_url,
+                        sealed_env_version=args.sealed_env_version,
                     ),
                 ]:
                     with self.subTest(capability=capability, action=action):
@@ -680,7 +865,11 @@ class SealedEnvTests(unittest.TestCase):
                         action()
                         method, payload = self.cli.rpc_call.call_args.args
                         self.assertIn(method, ["CreateVm", "UpgradeApp"])
-                        if capability.get("sealed_env"):
+                        if args.sealed_env_version is None and capability.get(
+                            "sealed_env"
+                        ):
+                            self.decrypt_v2(payload)
+                        elif capability.get("sealed_env"):
                             self.decrypt(payload)
                         else:
                             self.assertIn("encrypted_env", payload)
@@ -702,6 +891,7 @@ class SealedEnvTests(unittest.TestCase):
 
             # --env-file with --kms-encrypt-url works without overriding manifest kms_urls.
             capability = {"sealed_env": True}
+            args.sealed_env_version = 1
             args.env_file = "env"
             args.app_epoch = None
             args.kms_url = None

@@ -441,3 +441,11 @@ trusted current Unix time in seconds. Verification rejects a different signer,
 epoch, app binding, signatures older than 300 seconds, or timestamps more than
 60 seconds in the future. `recover_sealed_env_public_key` only recovers the
 signer; it does not establish trust or freshness.
+
+`seal_env_v2`, `SealedEnvPublicKeyV2` and `verify_sealed_env_public_key_v2` are
+the version-2 counterparts for the response's `xwing_public_key` and
+`xwing_signature`: the envelope uses the post-quantum hybrid X-Wing KEM
+(ML-KEM-768 + X25519) with a 1216-byte public key. Use them by default. Seal version 1 only when the user asks
+for it, for an image or KMS without version 2: the image's `sealed_env_versions`
+comes from the host, so it must not select version 1, nor may missing X-Wing
+fields.

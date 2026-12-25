@@ -1165,9 +1165,9 @@ impl VmmRpc for RpcHandler {
                 .app
                 .list_images()?
                 .into_iter()
-                .map(|(name, info)| RpcImageInfo {
+                .map(|(name, info, metadata)| RpcImageInfo {
                     name,
-                    description: serde_json::to_string(&info).unwrap_or_default(),
+                    description: metadata,
                     version: info.version,
                     sealed_env: info.sealed_env,
                     app_epoch_pin: info.app_epoch_pin,
@@ -1375,6 +1375,8 @@ impl VmmRpc for RpcHandler {
             root_epoch: response.root_epoch,
             timestamp: response.timestamp,
             signature: response.signature,
+            xwing_public_key: response.xwing_public_key,
+            xwing_signature: response.xwing_signature,
         })
     }
 

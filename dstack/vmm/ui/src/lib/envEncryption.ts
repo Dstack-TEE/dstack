@@ -4,9 +4,12 @@
 
 import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core';
 import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519';
+import { XWing } from '@hpke/hybridkem-x-wing';
 import type { vmm as VmmTypes } from '../proto/vmm_rpc';
 
 export type EnvEntry = { key: string; value: string; spec?: string };
+/** 0 is the legacy X25519 format, which predates SealedEnv. */
+export type SealedEnvVersion = 0 | 1 | 2;
 type EnvPayload = { sealed_env?: Uint8Array; encrypted_env?: Uint8Array };
 type KeyClient = {
   getSealedEnvPubKey(request: VmmTypes.ISealedEnvPubKeyRequest): Promise<VmmTypes.ISealedEnvPubKeyResponse>;
@@ -48,13 +51,44 @@ export function specEntries(allowedEnvs: string[]): EnvEntry[] {
   });
 }
 
+/**
+ * SealedEnv version to seal for an image, 0 for legacy encryption.
+ *
+ * Version 2 is the default. The image metadata (`description`, the raw
+ * metadata.json) comes from the host, so it can only refuse a version, never
+ * select a weaker one; versions 1 and 0 must be `requested`. A SealedEnv image
+ * without `sealed_env_versions` opens version 1 only.
+ */
+export function sealedEnvVersionOf(
+  image?: { sealed_env?: boolean | null; description?: string | null },
+  requested: SealedEnvVersion = 2,
+): SealedEnvVersion {
+  if (requested === 0) return 0;
+  if (!image?.sealed_env) {
+    throw new Error('the image does not report SealedEnv support, so the image or the VMM may be outdated; upgrade it, or choose the legacy X25519 format');
+  }
+  let versions: unknown;
+  try {
+    versions = JSON.parse(image.description || '{}')?.sealed_env_versions;
+  } catch {
+    // Unparsable metadata declares no versions.
+  }
+  const declared = Array.isArray(versions) && versions.length > 0;
+  if (!(declared ? versions as unknown[] : [1]).includes(requested)) {
+    const cause = declared ? '' : ': it reports no sealed_env_versions, so the image or the VMM may be outdated';
+    const hint = requested === 1 ? '' : '; upgrade it, or choose to seal without post-quantum protection (SealedEnv version 1)';
+    throw new Error(`the image does not open SealedEnv version ${requested}${cause}${hint}`);
+  }
+  return requested;
+}
+
 /** Keep key retrieval on the authenticated, same-origin VMM transport. */
 export async function encryptEnvPayload(
   client: KeyClient,
   envs: EnvEntry[],
   appId: Uint8Array,
   encryptLegacy: (envs: EnvEntry[], key: Uint8Array) => Promise<Uint8Array>,
-  supportsSealedEnv: boolean,
+  sealedEnvVersion: SealedEnvVersion,
   pinnedAppEpoch?: number,
 ): Promise<EnvPayload> {
   // A variable listed only for its value spec stays unset rather than set to the empty string.
@@ -63,7 +97,7 @@ export async function encryptEnvPayload(
     const legacy = await client.getAppEnvEncryptPubKey({ app_id: appId });
     return { encrypted_env: await encryptLegacy(envs, legacy.public_key) };
   };
-  if (!supportsSealedEnv) return legacyPayload();
+  if (!sealedEnvVersion) return legacyPayload();
   const response = await client.getSealedEnvPubKey(
     pinnedAppEpoch === undefined ? { app_id: appId } : { app_id: appId, app_epoch: pinnedAppEpoch },
   );
@@ -73,22 +107,26 @@ export async function encryptEnvPayload(
   if (pinnedAppEpoch !== undefined && appEpoch !== pinnedAppEpoch) {
     throw new Error(`the KMS returned the key of app epoch ${appEpoch} instead of the pinned ${pinnedAppEpoch}; it may predate app epoch selection`);
   }
-  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff || response.public_key?.length !== 32) {
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) {
     throw new Error('invalid sealed env public key response');
   }
-  const suite = new CipherSuite({
-    kem: new DhkemX25519HkdfSha256(),
-    kdf: new HkdfSha256(),
-    aead: new Aes256Gcm(),
-  });
-  const recipientPublicKey = await suite.kem.deserializePublicKey(new Uint8Array(response.public_key));
+  // The host can strip the X-Wing key from the response, so its absence must not select version 1.
+  const [kem, key, keySize] = sealedEnvVersion === 2
+    ? [new XWing(), response.xwing_public_key, 1216]
+    : [new DhkemX25519HkdfSha256(), response.public_key, 32];
+  if (sealedEnvVersion === 2 && !key?.length) {
+    throw new Error('the KMS returned no X-Wing SealedEnv key; upgrade the KMS, or choose to seal without post-quantum protection (SealedEnv version 1)');
+  }
+  if (key?.length !== keySize) throw new Error('invalid sealed env public key response');
+  const suite = new CipherSuite({ kem, kdf: new HkdfSha256(), aead: new Aes256Gcm() });
+  const recipientPublicKey = await suite.kem.deserializePublicKey(new Uint8Array(key));
   const { enc, ct } = await suite.seal({
     recipientPublicKey,
-    info: new TextEncoder().encode(`dstack-sealed-env-v1:${epoch}:${appEpoch}`),
+    info: new TextEncoder().encode(`dstack-sealed-env-v${sealedEnvVersion}:${epoch}:${appEpoch}`),
   }, new TextEncoder().encode(JSON.stringify({ env: envs })));
   const base64 = (bytes: ArrayBuffer) => btoa(Array.from(new Uint8Array(bytes), (byte) => String.fromCharCode(byte)).join(''));
   return { sealed_env: new TextEncoder().encode(JSON.stringify({
-    version: 1,
+    version: sealedEnvVersion,
     root_epoch: epoch,
     app_epoch: appEpoch,
     enc: base64(enc),

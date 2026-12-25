@@ -4,7 +4,7 @@
 declare const Vue: any;
 const { ref, computed, watch, onMounted } = Vue;
 import type { vmm as VmmTypes } from '../proto/vmm_rpc';
-import { allowedEnvsOf, encryptEnvPayload, specEntries } from '../lib/envEncryption';
+import { allowedEnvsOf, encryptEnvPayload, sealedEnvVersionOf, specEntries, type SealedEnvVersion } from '../lib/envEncryption';
 
 // Types based on Rust definitions
 type VmConfiguration = VmmTypes.IVmConfiguration;
@@ -208,6 +208,7 @@ type VmFormState = {
   annotations: string;
   launch_ticket: string;
   app_epoch: string;
+  sealed_env_version: SealedEnvVersion;
   kms_urls: string[];
   gateway_urls: string[];
   stopped: boolean;
@@ -241,6 +242,7 @@ type UpdateDialogState = {
   user_config: string;
   launch_ticket: string;
   app_epoch: string;
+  sealed_env_version: SealedEnvVersion;
 };
 
 type CloneConfigDialogState = {
@@ -305,6 +307,7 @@ function createVmFormState(preLaunchScript: string): VmFormState {
     annotations: '',
     launch_ticket: '',
     app_epoch: '',
+    sealed_env_version: 2,
     kms_urls: [],
     gateway_urls: [],
     stopped: false,
@@ -340,6 +343,7 @@ function createUpdateDialogState(): UpdateDialogState {
     user_config: '',
     launch_ticket: '',
     app_epoch: '',
+    sealed_env_version: 2,
   };
 }
 
@@ -402,7 +406,9 @@ fi
 
   const vmForm: Ref<VmFormState> = ref(createVmFormState(preLaunchScript));
 
-  const availableImages = ref([] as Array<{ name: string; version?: string; sealed_env?: boolean; app_epoch_pin?: boolean }>);
+  const availableImages = ref([] as Array<{
+    name: string; version?: string; description?: string; sealed_env?: boolean; app_epoch_pin?: boolean;
+  }>);
   const availableGpus = ref([] as Array<any>);
   const availableGpuProducts = ref([] as Array<any>);
   const allowAttachAllGpus = ref(false);
@@ -901,8 +907,8 @@ type CreateVmPayloadSource = {
     return image?.version;
   };
 
-  const supportsSealedEnv = (imageName: string) =>
-    availableImages.value.find((img) => img.name === imageName)?.sealed_env ?? false;
+  const sealedEnvVersion = (imageName: string, requested: SealedEnvVersion) =>
+    sealedEnvVersionOf(availableImages.value.find((img) => img.name === imageName), requested);
 
   // A VMM predating pins reports no image supporting them, so it is never sent one it would drop.
   const supportsAppEpochPin = (imageName: string) =>
@@ -1246,6 +1252,7 @@ type CreateVmPayloadSource = {
       user_config: config.user_config || '',
       launch_ticket: '',
       app_epoch: appEpochText(config.app_epoch),
+      sealed_env_version: 2,
     };
   }
 
@@ -1286,7 +1293,7 @@ type CreateVmPayloadSource = {
     }
     const keyBytes = hexToBytes(appIdToUse);
     return encryptEnvPayload(
-      vmmRpc, envs, keyBytes, encryptEnvWithKey, supportsSealedEnv(vmForm.value.image), appEpoch,
+      vmmRpc, envs, keyBytes, encryptEnvWithKey, sealedEnvVersion(vmForm.value.image, vmForm.value.sealed_env_version), appEpoch,
     );
   }
 
@@ -1436,7 +1443,7 @@ type CreateVmPayloadSource = {
       if (updateDialog.value.resetSecrets) {
         encryptedEnvPayload = await encryptEnvPayload(
           vmmRpc, updateDialog.value.encryptedEnvs, hexToBytes(vm.app_id || ''), encryptEnvWithKey,
-          supportsSealedEnv(updated.image), appEpoch,
+          sealedEnvVersion(updated.image, updated.sealed_env_version), appEpoch,
         );
         composeNeedsUpdate = true;
       }
@@ -1530,6 +1537,7 @@ type CreateVmPayloadSource = {
       // A clone is a new deployment and needs its own ticket.
       launch_ticket: '',
       app_epoch: appEpochText(config.app_epoch),
+      sealed_env_version: 2,
       stopped: !!config.stopped,
       event_log_version: theVm.appCompose?.event_log_version || 1,
     };

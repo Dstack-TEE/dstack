@@ -6,7 +6,7 @@
 // named after the surface it belongs to.
 
 export { getComposeHash } from './get-compose-hash'
-export { verifyEnvEncryptPublicKey, verifyEnvEncryptPublicKeyLegacy, verifySealedEnvPublicKey } from './verify-env-encrypt-public-key'
+export { verifyEnvEncryptPublicKey, verifyEnvEncryptPublicKeyLegacy, verifySealedEnvPublicKey, verifySealedEnvPublicKeyV2 } from './verify-env-encrypt-public-key'
 export type { VerifyOptions } from './verify-env-encrypt-public-key'
 
 export { to_hex } from './shared'
@@ -15,4 +15,4 @@ export type { Hex } from './shared'
 export * from './client-v0'
 export * from './client-v1'
 
-export { sealEnv } from './seal-env'
+export { sealEnv, sealEnvV2 } from './seal-env'

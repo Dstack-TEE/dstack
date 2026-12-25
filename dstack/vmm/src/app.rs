@@ -1546,14 +1546,20 @@ impl App {
         })
     }
 
-    pub fn list_images(&self) -> Result<Vec<(String, ImageInfo)>> {
+    /// Loadable images with their parsed and raw `metadata.json`.
+    pub fn list_images(&self) -> Result<Vec<(String, ImageInfo, String)>> {
         let image_path = self.config.image.path.clone();
         let images = fs::read_dir(image_path).context("Failed to read image directory")?;
         Ok(images
             .flat_map(|entry| {
                 let path = entry.ok()?.path();
                 let img = Image::load(&path).ok()?;
-                Some((path.file_name()?.to_string_lossy().to_string(), img.info))
+                let metadata = fs::read_to_string(path.join("metadata.json")).ok()?;
+                Some((
+                    path.file_name()?.to_string_lossy().to_string(),
+                    img.info,
+                    metadata,
+                ))
             })
             .collect())
     }

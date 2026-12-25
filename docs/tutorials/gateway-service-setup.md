@@ -95,6 +95,7 @@ export DSTACK_VMM_AUTH_PASSWORD=$(cat ~/.dstack/secrets/vmm-auth-token)
   --env-file ~/gateway-deploy/.app_env \
   --kms-url "https://127.0.0.1:9100" \
   --kms-url "https://kms.dstack.yourdomain.com:9100" \
+  --sealed-env-version 0 \
   --image dstack-0.5.7 \
   --vcpu 32 \
   --memory 32G \
@@ -112,6 +113,7 @@ export DSTACK_VMM_AUTH_PASSWORD=$(cat ~/.dstack/secrets/vmm-auth-token)
 | `--app-id` | Gateway app ID | Links CVM to on-chain app identity |
 | `--kms-url` (1st) | https://127.0.0.1:9100 | KMS endpoint for host-side env encryption |
 | `--kms-url` (2nd) | https://kms.dstack.yourdomain.com:9100 | KMS endpoint accessible from inside the CVM (must match KMS TLS cert domain) |
+| `--sealed-env-version` | 0 | Legacy env encryption, needed for images before 0.6.4; omit it for newer images |
 | `--vcpu 32` | 32 vCPUs | Gateway needs resources for TLS + proxy workload |
 | `--memory 32G` | 32 GB RAM | Memory for connection handling and WireGuard |
 | `--port` | Various | User-mode networking port mappings (see table above) |

@@ -15,5 +15,7 @@ pub mod tappd_client;
 
 pub mod sealed_env;
 pub use sealed_env::{
-    recover_sealed_env_public_key, seal_env, verify_sealed_env_public_key, SealedEnvPublicKey,
+    recover_sealed_env_public_key, recover_sealed_env_public_key_v2, seal_env, seal_env_v2,
+    verify_sealed_env_public_key, verify_sealed_env_public_key_v2, SealedEnvPublicKey,
+    SealedEnvPublicKeyV2, XWING_PUBLIC_KEY_SIZE,
 };

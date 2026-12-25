@@ -317,6 +317,7 @@ WG_ADDR=0.0.0.0:9202
 SUBNET_INDEX=0
 ACME_STAGING=no  # Set to 'yes' for testing
 OS_IMAGE=dstack-0.5.5
+SEALED_ENV_VERSION=0  # Legacy env encryption, only for images before 0.6.4
 ```
 
 **Note on hex formats:**
