@@ -447,8 +447,9 @@ reads exactly like a verification failure until you notice the status code. Spac
 them ~25s apart.
 
 Caching is in-process only. `AmdKdsClient` keeps a `moka` cache of 16 CA chains
-and 1024 VCEKs, capacity-bounded, no TTL, no persistence — warm for the life of
-one KMS or verifier process and cold in every one-shot `dstack-verifier --verify`.
+and 1024 VCEKs, capacity-bounded, no persistence. A chain expires after an hour; a
+VCEK stays for as long as AMD serves the same ASK. The cache is warm in a running
+KMS or verifier and cold in every one-shot `dstack-verifier --verify`.
 There is no KDS cache service in this repo — compare `nvidia-attest-proxy`, the
 persistent on-disk cache the NVIDIA collateral got and AMD did not — but
 `[core.attestation.urls] amd_kds` accepts any KDS-compatible base URL, and putting
