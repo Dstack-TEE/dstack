@@ -28,8 +28,8 @@ use dstack_types::{
 };
 use fs_err as fs;
 use luks::{
-    is_luks_header_area_blank, load_luks_header, sync_luks_epochs, write_luks_epochs,
-    LUKS_INITIALIZING_LABEL, PAYLOAD_OFFSET,
+    is_luks_header_area_blank, load_luks_header, luks_format_command, sync_luks_epochs,
+    write_luks_epochs,
 };
 use ra_rpc::{
     client::{RaClient, RaClientConfig},
@@ -3024,26 +3024,8 @@ impl<'a> Stage0<'a> {
     async fn luks_setup(&self, keys: &AppKeys, name: &str, discard: bool) -> Result<()> {
         let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         let root_hd = &self.args.device;
-        let sector_offset = PAYLOAD_OFFSET / 512;
         info!("Formatting encrypted disk");
-        let sector_offset = sector_offset.to_string();
-        let mut child = Command::new("cryptsetup")
-            .args([
-                "luksFormat",
-                "--type",
-                "luks2",
-                "--offset",
-                &sector_offset,
-                "--cipher",
-                "aes-xts-plain64",
-                "--pbkdf",
-                "pbkdf2",
-                "--label",
-                LUKS_INITIALIZING_LABEL,
-                "-d-",
-            ])
-            .arg(root_hd)
-            .arg(name)
+        let mut child = luks_format_command(root_hd)
             .stdin(Stdio::piped())
             .spawn()
             .context("Failed to start cryptsetup luksFormat")?;
