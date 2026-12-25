@@ -95,10 +95,10 @@ impl Machine<'_> {
         if version < (8, 0, 0) {
             bail!("Unsupported QEMU version: {version:?}");
         }
-        // TDX builds of QEMU 8.2 and 9.0 always set PCAT_COMPAT in the MADT, and
-        // measure a firmware section after adding all of its pages. From 9.0.50, the
-        // development version of 9.1, the flag follows `pic`, which TDX turns off, and
-        // each page is measured as it is added.
+        // Canonical's TDX builds of QEMU 8.2 and 9.0 always set PCAT_COMPAT in the
+        // MADT, and measure a firmware section after adding all of its pages. From
+        // 9.0.50, the development version of 9.1, the flag follows `pic`, which TDX
+        // turns off, and each page is measured as it is added.
         if ((8, 0, 0)..(9, 0, 50)).contains(&version) {
             default_pic = true;
             default_two_pass = true;
