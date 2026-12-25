@@ -530,6 +530,19 @@ impl LuksHeaderState {
     fn recorded(&self) -> (Option<u8>, Option<u32>, u32) {
         (self.token_keyslot, self.root_epoch, self.app_epoch)
     }
+
+    /// Whether the disk has to be formatted, as the initializing label says.
+    /// Right after a format (`formatted`) the label is still set. A header
+    /// without keyslots is then not the one `luksFormat` left.
+    pub(super) fn needs_format(&self, formatted: bool) -> Result<bool> {
+        if self.initializing && !formatted {
+            return Ok(true);
+        }
+        if self.keyslots.is_empty() {
+            bail!("the LUKS header was replaced after formatting the data disk");
+        }
+        Ok(false)
+    }
 }
 
 /// Both header copies must be intact and the same, so that cryptsetup has no
@@ -1387,6 +1400,8 @@ fn test_interrupted_luks_format_can_be_formatted_again() {
     let state = disk.state();
     assert!(state.initializing);
     assert!(state.keyslots.is_empty());
+    assert!(state.needs_format(false).unwrap());
+    assert!(state.needs_format(true).is_err());
 
     // Stop the next one before it stores its header, about a second in.
     clear_luks_header_area(&disk.image).unwrap();
@@ -1401,6 +1416,8 @@ fn test_interrupted_luks_format_can_be_formatted_again() {
     let state = disk.state();
     assert!(state.initializing);
     assert_eq!(state.keyslots, [0]);
+    assert!(state.needs_format(false).unwrap());
+    assert!(!state.needs_format(true).unwrap());
     assert!(disk.unlocks("k1"));
 }
 

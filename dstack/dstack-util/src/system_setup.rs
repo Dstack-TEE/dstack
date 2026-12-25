@@ -3105,11 +3105,8 @@ impl<'a> Stage0<'a> {
 
         let hdr = Path::new(&in_mem_hdr);
         let header = load_luks_header(root_hd, hdr)?;
-        if header.initializing && !formatted {
+        if header.needs_format(formatted)? {
             return Ok(false);
-        }
-        if header.keyslots.is_empty() {
-            bail!("the LUKS header was replaced after formatting the data disk");
         }
         if let Some(current) = kms_root_epoch(keys) {
             let old_key = async |root, app| {
