@@ -2869,6 +2869,67 @@ mod tests {
     }
 
     #[test]
+    fn validate_tcb_refuses_debug_seam_signer_and_service_td() {
+        /// The report types have no `Default`.
+        fn zeroed<T: Decode>() -> T {
+            T::decode(&mut &[0u8; 1024][..]).unwrap()
+        }
+
+        let quote = include_bytes!("../tests/tdx_quote.bin");
+        let collateral: dcap_qvl::QuoteCollateralV3 =
+            serde_json::from_slice(include_bytes!("../tests/tdx_quote_collateral.json")).unwrap();
+        let verified = dcap_qvl::verify::verify(quote, &collateral, 1_750_414_563).unwrap();
+        let refusal = |report| {
+            let report = TdxVerifiedReport {
+                report,
+                ..verified.clone()
+            };
+            validate_tcb(&report).err().map(|err| err.to_string())
+        };
+        let as_td15 = |base, mr_service_td| TDReport15 {
+            base,
+            mr_service_td,
+            ..zeroed()
+        };
+        let as_td15_ex = |base| dcap_qvl::quote::TDReport15Ex { base, ..zeroed() };
+
+        let clean = *verified.report.as_td10().unwrap();
+        let mut debug = clean;
+        debug.td_attributes[0] |= 0x01;
+        let mut seam_signer = clean;
+        seam_signer.mr_signer_seam[47] = 1;
+        for (td10, expected) in [
+            (clean, None),
+            (debug, Some("Debug mode is not allowed")),
+            (seam_signer, Some("Invalid mr signer seam")),
+        ] {
+            let td15 = as_td15(td10, [0; 48]);
+            for report in [
+                Report::TD10(td10),
+                Report::TD15(td15),
+                Report::TD15Ex(as_td15_ex(td15)),
+            ] {
+                assert_eq!(refusal(report).as_deref(), expected);
+            }
+        }
+
+        let mut service_td = [0; 48];
+        service_td[47] = 1;
+        let td15 = as_td15(clean, service_td);
+        for report in [Report::TD15(td15), Report::TD15Ex(as_td15_ex(td15))] {
+            assert_eq!(refusal(report).as_deref(), Some("Invalid mr service td"));
+        }
+
+        let mut enclave: EnclaveReport = zeroed();
+        assert_eq!(refusal(Report::SgxEnclave(enclave)), None);
+        enclave.attributes[0] |= 0x02;
+        assert_eq!(
+            refusal(Report::SgxEnclave(enclave)).as_deref(),
+            Some("Debug mode is not allowed")
+        );
+    }
+
+    #[test]
     fn app_info_defaults_missing_init_script_hashes() {
         let app_info: AppInfo = serde_json::from_value(serde_json::json!({
             "app_id": "",
