@@ -182,8 +182,9 @@ This section is for operators who run their own KMS, Gateway, and VMM.
 
 Register the new measurements before you deploy: the 0.6.0 `os_image_hash`,
 the new KMS CVM's `mrAggregated` (`addKmsAggregatedMr`), and the new compose
-hashes of the KMS and Gateway apps. The contracts need no redeploy. Component
-images moved from Docker Hub to `ghcr.io/dstack-tee`, for example
+hashes of the KMS and Gateway apps. Up to KMS 0.6.3 the contracts need no
+upgrade; later releases need one first (see [KMS](#kms)). Component images moved
+from Docker Hub to `ghcr.io/dstack-tee`, for example
 `ghcr.io/dstack-tee/dstack-kms:0.6.0`.
 
 The KMS and Gateway admin APIs now fail closed: with the admin API enabled but
@@ -197,6 +198,7 @@ new ones silently. Other removed keys are ignored.
 |---|---|
 | 0.5.8 or later KMS onboarding a 0.6.0 to 0.6.3 KMS | Yes |
 | 0.5.x KMS onboarding a 0.6.4 or later KMS | No; go through 0.6.0 to 0.6.3 |
+| 0.6.0 to 0.6.3 KMS onboarding a later KMS | Yes, after an [authorization upgrade](#kms) |
 | 0.5.5 or earlier KMS onboarding a 0.6.0 KMS | No; onboard a 0.5.8+ KMS first |
 | 0.5.x KMS serving 0.6.0 guests | Yes, with limits (see [KMS](#kms)) |
 | 0.5.x and 0.6.0 Gateway nodes in one cluster | Serve traffic, but do not sync |
@@ -205,33 +207,71 @@ new ones silently. Other removed keys are ignored.
 ### KMS
 
 A KMS seals its root key to its own measurements, so you cannot upgrade one in
-place. Deploy a KMS CVM of 0.6.0 to 0.6.3 next to the old one, with the listener
-settings of the 0.5.x file as they are, and onboard it, following
-[deployment.md](./deployment.md#adding-kms-replicas-onboarding). A 0.5.x source
-has no admin listener, so leave `source_token` empty and point `source_url` at
-its public RPC port:
+place: deploy a new KMS CVM next to the old one and onboard it, following
+[deployment.md](./deployment.md#adding-kms-replicas-onboarding). Both sides must
+authorize each other first: the new KMS allows the old `mrAggregated`, and the
+old KMS allows the new `mrAggregated` and `os_image_hash`. After onboarding,
+compare the KMS CA public keys; the CA certificate itself is reissued.
 
-```bash
-curl -X POST "http://<new-kms>:9203/prpc/Onboard.Onboard?json" \
-  -H "Content-Type: application/json" \
-  -d '{"source_url": "https://<old-kms>:9201/prpc", "source_token": "", "domain": "kms.example.com"}'
-```
+From 0.5.x to a current release takes two hops, 0.5.x to 0.6.3 and 0.6.3 to the
+current one. KMS 0.6.4 and later refuse a source whose certificate carries no OS
+image hash, and a 0.5.x certificate may carry none.
 
-Both sides must authorize each other first: the new KMS allows the old
-`mrAggregated`, and the old KMS allows the new `mrAggregated` and the 0.6.0
-`os_image_hash`. After onboarding, compare the KMS CA public keys; the CA
-certificate itself is reissued. The source must be 0.5.8 or later.
+1. **Onboard a KMS of 0.6.0 to 0.6.3 from the 0.5.x KMS**, which must be 0.5.8 or
+   later. Keep the listener settings of the 0.5.x file as they are. A 0.5.x
+   source has no admin listener, so leave `source_token` empty and point
+   `source_url` at its public RPC port:
 
-KMS 0.6.4 and later can join only from a 0.6+ source: a 0.5.x certificate
-carries no OS image hash, and they refuse such a source. Upgrade a 0.5.x
-cluster to 0.6.0 to 0.6.3 first, then onboard later releases from it.
+   ```bash
+   curl -X POST "http://<new-kms>:9203/prpc/Onboard.Onboard?json" \
+     -H "Content-Type: application/json" \
+     -d '{"source_url": "https://<old-kms>:9201/prpc", "source_token": "", "domain": "kms.example.com"}'
+   ```
+
+   To stay on 0.6.0 to 0.6.3, stop here.
+
+2. **Upgrade authorization and register root epoch 0.** A joining KMS of 0.6.5 or
+   later checks its source against the root CA that its auth backend reports, and
+   fails with `the auth API reports no root CA key` until epoch 0 is registered.
+   In this order:
+
+   1. With on-chain authorization, upgrade the `DstackKms` contract with
+      `script/Upgrade.s.sol:UpgradeKms` (see
+      [upgrade order](../dstack/kms/auth-eth/README.md#upgrade-order)). Apps
+      deployed before keep working for app epoch 0.
+   2. Upgrade the auth backend, `auth-eth` or `dstack-auth`, to the release of
+      the new KMS. In the `dstack-auth` config, set `kmsContractAddr` to the KMS
+      app ID. A custom webhook must implement the
+      [authorization protocol](../dstack/kms/README.md#authorization-protocol)
+      and report `rootCaPubkey` in `GET /`.
+   3. Register the existing root public keys as epoch 0, as in step 1 of
+      [Rotating KMS Root Keys](./deployment.md#rotating-kms-root-keys); the other
+      steps there are only for a rotation. The keys and their attestation are the
+      `bootstrap_info` in `KMS.GetMeta` of the KMS that generated them. A KMS that
+      joined has none, so save it before you remove the first one. The script and
+      its variables are in the
+      [script README](../dstack/kms/auth-eth/script/README.md).
+   4. Check that `GET /` of the auth backend returns `rootCaPubkey`. `auth-eth`
+      reads finalized blocks by default, so this can take a while.
+
+   From then on, the contract takes measurements per root epoch: use
+   `addKmsAggregatedMrAtEpochs(0, 0, ...)` and `addOsImageHashAtEpochs(0, 0, ...)`.
+   On AMD SEV-SNP, also publish the TCB list that 0.6.6 and later need (see
+   [AMD SEV-SNP](./amd-sev-snp.md)).
+
+3. **Onboard the current release from the 0.6.0 to 0.6.3 KMS.** Its admin
+   listener is off by default and speaks plain HTTP, so it cannot hand over keys
+   there: use its public RPC URL and an empty `source_token`, as in step 1. This
+   needs `core.onboard.public_key_handover` on the source, which is on by default
+   up to 0.6.3. Give the new KMS the settings below. Once it runs, later
+   releases onboard from its admin listener, as deployment.md describes.
 
 Keep the old KMS running until every client has moved. While a 0.5.x KMS still
 verifies 0.6.0 guests, it can only measure guests with exactly 2 GiB or at
 least 2816 MiB of memory, and it must be able to download the 0.6.0 image.
 
 Configuration changes. Leave those that name a later release until you go on to
-it:
+it in step 3:
 
 - Since 0.6.5, move `[rpc]` to `[listeners.guest]`, `[rpc.tls]` to
   `[listeners.default.tls]`, `address` and `port` of `[core.onboard]` to
@@ -287,8 +327,11 @@ is migrated in place, so registrations, certificates, and DNS credentials
 carry over, and traffic keeps flowing through the other nodes.
 
 0.5.x and 0.6.0 nodes do not sync with each other, so avoid admin changes
-during the rollout and finish it promptly. Configuration changes, with the names
-that 0.6.5 and later read:
+during the rollout and finish it promptly.
+
+Configuration changes. The `[listeners.*]` names are those of 0.6.5 and later.
+Keep the old ones, with `[core.admin]` for `[listeners.admin]`, until you go on to
+it: 0.6.0 to 0.6.4 ignore the new ones silently.
 
 - Set `listeners.admin.auth_token`, or `ADMIN_API_TOKEN` for the Gateway image;
   the admin API had no authentication in 0.5.x.
