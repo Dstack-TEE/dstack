@@ -262,8 +262,8 @@ pub(super) fn is_luks_header_area_blank(device: &Path) -> Result<bool> {
 /// Zero the header area of a disk that is about to be formatted.
 ///
 /// `luksFormat` erases the signatures of an old header about a second before it
-/// stores its own. A crash in between must leave a blank disk, which the next
-/// boot formats, and not a damaged header, which it refuses.
+/// stores its own. A crash in between must leave a blank header area, which
+/// `setup` formats, and not a damaged header, which it refuses.
 pub(super) fn clear_luks_header_area(device: &Path) -> Result<()> {
     let mut device = fs::OpenOptions::new().write(true).open(device)?;
     device.write_all(&[0; HEADER_AREA_SIZE])?;
