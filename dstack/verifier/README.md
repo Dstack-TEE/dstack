@@ -147,8 +147,9 @@ cargo run --bin dstack-verifier -- --verify-cert endpoint-cert.pem
 The input may be PEM or DER. The verifier prints JSON and writes the same result
 next to the input as `endpoint-cert.pem.ratls-verification.json`; `is_valid`
 says whether every check below passed, `reason` says which one did not, and the
-exit status is non-zero when `is_valid` is `false`. The verification checks
-that:
+exit status is non-zero when `is_valid` is `false`. It is also non-zero, without
+any result, when the `[attestation]` config does not load or AMD KDS cannot be
+reached. The verification checks that:
 
 1. the certificate contains a dstack RA-TLS attestation extension;
 2. the embedded attestation verifies against the platform root, including AWS
