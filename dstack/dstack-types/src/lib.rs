@@ -1310,9 +1310,9 @@ pub struct SysConfig {
     /// nothing anonymous and no external issuers.
     ///
     /// Host-supplied, and deliberately not measured: it decides who may *ask*
-    /// the agent, never whether data may leave the TEE. Confidentiality stays
-    /// with the measured `public_logs`/`public_sysinfo`/`public_tcbinfo`
-    /// switches in app-compose, which a token here cannot widen.
+    /// the agent. Whether logs, sysinfo and the app-compose document are served
+    /// at all stays with the measured `public_logs`/`public_sysinfo`/
+    /// `public_tcbinfo` switches in app-compose, which a token here cannot widen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent_api: Option<GuestAgentApiConfig>,
     /// Launch ticket the guest presents to the KMS, which checks its hash

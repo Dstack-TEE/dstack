@@ -599,10 +599,12 @@ the exact `app_compose` bytes, so do not parse and re-serialize before hashing.
 nothing, it is requested lazily in the background, and it is an empty string
 until that request completes. v1 dropped it.
 
-**What `public_tcbinfo` hides.** The gating applies only on the external
-listener, and only when the app-compose does not set `public_tcbinfo`. In that
-case `tcb_info` and `vm_config` come back as **empty strings**; every other
-field, `key_provider_info` included, is served as normal. The internal
+**What `public_tcbinfo` hides.** When the app-compose sets it to `false` (the
+default is `true`), `tcb_info` and `vm_config` come back as **empty strings** on
+the external listener; every other field, `key_provider_info` included, is
+served as normal. Attestations still carry the VM config and the measurements,
+the one in `app_cert` included; see
+[the two gates](./guest-api-auth.md#the-two-gates). The internal
 `DstackGuest.Info` applies no gating at all: the caller there is the application
 itself, which cannot need protecting from its own configuration.
 

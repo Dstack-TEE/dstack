@@ -34,9 +34,9 @@ This is the main configuration file for the application in JSON format:
 | gateway_enabled | 0.3.1 | boolean | Enable/disable gateway |
 | local_key_provider_enabled | 0.3.1 | boolean | Use a local key provider |
 | key_provider_id | 0.5.1 | string | Optional pin for the key provider identity (hex-encoded bytes). For `kms` this is the KMS CA public key; for `local` the sealing-provider MR. For `tpm`, `sev-snp`, `tdx-seal` and `none` it must be an empty string — the TPM app-root public key is instance-specific and is not used as a provider id or measured as one. When empty, any provider is accepted; its identity is still recorded in the `key-provider` launch event. |
-| public_logs | 0.3.3 | boolean | Whether logs are publicly visible |
-| public_sysinfo | 0.3.3 | boolean | Whether system info is public. Covers the guest dashboard and `/metrics`, including the `dstack_gpu_*` series (since 0.6.0), which expose each GPU's UUID and PCI bus address alongside utilization, memory, temperature and power. `dstack_gpu_info` also carries each GPU's PCIe Device Serial Number. |
-| public_tcbinfo | 0.5.1 | boolean | Whether TCB info is public |
+| public_logs | 0.3.3 | boolean | Whether the guest agent serves container logs on port 8090. Defaults to `false`. |
+| public_sysinfo | 0.3.3 | boolean | Whether the guest agent serves system info on port 8090. Defaults to `false`. Covers the sysinfo and GPU blocks of the dashboard and `/metrics`, including the `dstack_gpu_*` series (since 0.6.0), which expose each GPU's UUID and PCI bus address alongside utilization, memory, temperature and power. `dstack_gpu_info` also carries each GPU's PCIe Device Serial Number. |
+| public_tcbinfo | 0.5.1 | boolean | Whether `Info` on port 8090 includes the app-compose document, the VM config and the TCB info. Defaults to `true`. Attestations carry the VM config either way; see [the two gates](../guest-api-auth.md#the-two-gates). |
 | allowed_envs | 0.4.2 | array of string | List of allowed environment variable names. An entry may be `NAME: spec` to also constrain the value, see [Environment value specs](#environment-value-specs). |
 | no_instance_id | 0.4.2 | boolean | Disable instance ID generation |
 | secure_time | 0.5.0 | boolean | Whether secure time is enabled |
@@ -191,9 +191,14 @@ The dstack-guest-agent listens on VSOCK port 8000 inside the CVM, providing inte
 |--------|-------------|------------|
 | Info | Get basic guest information | GuestInfo |
 | SysInfo | Get system information | SystemInfo |
+| GpuInfo | Get GPU information | GpuInfoResponse |
 | NetworkInfo | Get network configuration | NetworkInformation |
 | ListContainers | List running containers | ListContainersResponse |
 | Shutdown | Gracefully shut down the guest | Empty |
+
+Only `Info` reads a `public_*` switch: `tcb_info` is empty when `public_tcbinfo`
+is `false`. The host gets the system, GPU and network information and the
+container list whatever the app-compose says.
 
 Full specification: [guest_api.proto](../../dstack/guest-api/proto/guest_api.proto)
 
@@ -223,10 +228,12 @@ by a signed token or by the host's `guest_agent_api` sys-config. Anonymous acces
 is an explicit host choice. [guest-api-auth.md](../guest-api-auth.md) covers the
 scope vocabulary and the token issuers.
 
-Anonymous access is an exposure decision, not a confidentiality one. Whether the
-data may leave the TEE at all is still decided by the app's measured
-`public_logs` / `public_sysinfo` / `public_tcbinfo` switches, which a scope
-cannot widen.
+Anonymous access is an exposure decision, not a confidentiality one. Whether
+container logs, sysinfo and the app-compose document are served here at all is
+still decided by the app's measured `public_logs` / `public_sysinfo` /
+`public_tcbinfo` switches, which a scope cannot widen.
+[The two gates](../guest-api-auth.md#the-two-gates) lists what they do not
+cover.
 
 Since dstack 0.6.0 the listener serves two API surfaces, selected by URL path
 alone: the frozen v0.5.11 `Worker` service at `/prpc` (equivalently
@@ -256,22 +263,23 @@ it.
 
 | Method | Description | Return Type |
 |--------|-------------|------------|
-| Info | Get application identity, plus configuration when `public_tcbinfo` is set | InfoResponse |
+| Info | Get application identity, plus configuration unless `public_tcbinfo` is `false` | InfoResponse |
 | Version | Get guest agent version | VersionResponse |
 | Health | Report whether the application is serving | HealthResponse |
 
-Everything on this listener is unauthenticated, so each method is bounded in
-what it costs and in what it says:
+The host can open every method to anonymous callers, so each is bounded in what
+it costs and in what it says:
 
 - `Health` (v1) answers from a cache the agent refreshes on its own timer, so a
   call costs a lock and a clone however many callers there are. It reveals
   whether the app opted into health gating, its current verdict, and — when the
   app declared a `health_status_file` — the path it named and which parsing
   rule failed. That last part is a narrow oracle for whether a path exists and
-  what shape its first two lines have; the path itself is already public, since
-  it is measured into the compose hash. The file's *contents* are never quoted
-  back. Container names and statuses were already public through the dashboard
-  below.
+  what shape its first two lines have; the path itself is part of the
+  app-compose document, and `Health` can show it even when `public_tcbinfo` is
+  `false`. The file's *contents* are never quoted back. If the app opted in
+  without such a file, `Health` names the containers that are not healthy; like
+  the dashboard's container table below, that has no `public_*` switch.
 - `GetAttestationForAppKey` (frozen) generates a fresh platform attestation per
   call, and is the only method here that does so unconditionally. It has no
   v1 counterpart on purpose: a v1 application attests its own key through the
@@ -279,9 +287,9 @@ what it costs and in what it says:
   itself, so the public listener never gained a second attestation-on-demand
   entry point.
 - Both `Info` methods serve identity from a cache decoded once at startup; if
-  that decode failed, retries are throttled to one attempt per interval. The
-  frozen `Info` still quotes to serve `tcb_info`, which on this listener only
-  happens when the app set `public_tcbinfo`. It also starts the demo
+  that decode failed, retries are throttled to one attempt per interval. Unless
+  `public_tcbinfo` is `false`, the frozen `Info` reads `tcb_info` on every call,
+  with a quote where the platform has no local read. It also starts the demo
   certificate request behind `app_cert` (a quote plus a KMS round trip), which
   runs one at a time and, after a failure, at most once per interval.
 - Both `Info` methods honour the app's `public_tcbinfo` choice, with different

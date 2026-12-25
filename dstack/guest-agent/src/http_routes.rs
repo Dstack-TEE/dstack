@@ -34,9 +34,10 @@ pub fn external_routes(config: &Config) -> Vec<Route> {
 ///
 /// Access to the page is `guest:dashboard` (enforced by the fairing); what it
 /// *shows* is narrowed block by block. Two independent gates: the app's
-/// measured `public_*` switches decide whether confidential data may leave the
-/// TEE at all, and the caller's scopes decide whether this caller may see it.
-/// A scope can only hide a block, never reveal one the app kept private.
+/// measured `public_*` switches decide whether the logs, sysinfo and TCB blocks
+/// are shown at all, and the caller's scopes decide whether this caller may see
+/// them. A scope can only hide a block, never reveal one the app kept private.
+/// The identity block and the container table have a scope but no switch.
 #[get("/")]
 async fn index(
     state: &State<AppState>,

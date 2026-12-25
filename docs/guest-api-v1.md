@@ -508,14 +508,17 @@ asked me to know", not as a health check that passed.
 ### public_tcbinfo on the external surface
 
 The v1 `Worker.Info` returns the same `InfoResponse` the internal surface returns,
-minus what the application asked to keep private. Unless the app-compose sets
-`public_tcbinfo`, the three document fields come back as empty strings:
+minus what the application asked to keep private. When the app-compose sets
+`public_tcbinfo` to `false` (the default is `true`), the three document fields
+come back as empty strings:
 
 - `app_compose`
 - `vm_config`
 - `key_provider_info`
 
-Identity and the measurement hashes are always present.
+Identity and the measurement hashes are always present. The switch does not
+cover the attestations the frozen surface serves, which carry the VM config
+either way; see [the two gates](./guest-api-auth.md#the-two-gates).
 
 This is close to, but deliberately not the same as, what the frozen
 `Worker.Info` does. That one blanks `tcb_info` and `vm_config`, and serves
@@ -533,7 +536,7 @@ v0.5.x client sees exactly what it always did.
 | `key_provider_info` | **always served** | **blanked** |
 
 The internal v1 `DstackGuest.Info` applies no gating at all. The flag decides what
-an outside party may learn, and the caller on the internal socket is the
+`Info` tells an outside party, and the caller on the internal socket is the
 application itself; an application cannot need protecting from its own
 configuration.
 
