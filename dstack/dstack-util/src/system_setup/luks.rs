@@ -208,10 +208,38 @@ macro_rules! const_pad {
 
 pub(super) const PAYLOAD_OFFSET: u64 = 16777216;
 
+/// Encryption sector size of the payload. Unless told, cryptsetup picks 4096
+/// for a disk that reports 4096-byte sectors.
+const SECTOR_SIZE: u16 = 512;
+
 fn cryptsetup(args: &[&str], device: &Path) -> Command {
     let mut command = Command::new("cryptsetup");
     command.args(args).arg(device);
     command
+}
+
+/// The command that formats `device` the way validation requires, with
+/// [`LUKS_INITIALIZING_LABEL`] set. It reads the key from stdin.
+pub(super) fn luks_format_command(device: &Path) -> Command {
+    let offset = (PAYLOAD_OFFSET / 512).to_string();
+    let sector_size = SECTOR_SIZE.to_string();
+    let args = [
+        "luksFormat",
+        "--type",
+        "luks2",
+        "--offset",
+        &offset,
+        "--sector-size",
+        &sector_size,
+        "--cipher",
+        "aes-xts-plain64",
+        "--pbkdf",
+        "pbkdf2",
+        "--label",
+        LUKS_INITIALIZING_LABEL,
+        "-d-",
+    ];
+    cryptsetup(&args, device)
 }
 
 /// Run `command` with `input` on stdin and return its exit code.
@@ -716,7 +744,7 @@ fn validate_single_luks2_header(
         if encryption != "aes-xts-plain64" {
             bail!("Invalid LUKS segment encryption");
         }
-        if *sector_size != 512 {
+        if *sector_size != SECTOR_SIZE {
             bail!("Invalid LUKS segment sector size");
         }
         if integrity.is_some() {
@@ -889,27 +917,10 @@ impl TestDisk {
             .unwrap()
             .set_len(2 * PAYLOAD_OFFSET)
             .unwrap();
-        let offset = (PAYLOAD_OFFSET / 512).to_string();
-        let format = cryptsetup(
-            &[
-                "luksFormat",
-                "--batch-mode",
-                "--type",
-                "luks2",
-                "--offset",
-                &offset,
-                "--cipher",
-                "aes-xts-plain64",
-                "--pbkdf",
-                "pbkdf2",
-                "--pbkdf-force-iterations",
-                "1000",
-                "--sector-size",
-                "512",
-                "-d-",
-            ],
-            &image,
-        );
+        // As in production, but with the label cleared and a key that is fast to
+        // derive.
+        let mut format = luks_format_command(&image);
+        format.args(["--label=", "--pbkdf-force-iterations", "1000"]);
         assert_eq!(run_with_input(format, key.as_bytes()).unwrap(), Some(0));
         if let Some((root, app)) = epochs {
             write_luks_epochs(&image, 0, root, app).unwrap();
@@ -983,6 +994,17 @@ impl TestDisk {
         assert!(self.unlocks(key));
         assert!(!self.dir.path().join("old-key").exists());
     }
+}
+
+#[test]
+fn test_validate_luks2_header_accepts_a_disk_just_formatted() {
+    let Some(disk) = TestDisk::new("k0", None) else {
+        return;
+    };
+    // Left to itself, cryptsetup would pick 4096-byte sectors for this image.
+    let format = luks_format_command(&disk.image);
+    assert_eq!(run_with_input(format, b"k0").unwrap(), Some(0));
+    assert!(disk.state().initializing);
 }
 
 #[tokio::test]
