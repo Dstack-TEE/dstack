@@ -77,6 +77,10 @@ impl QuoteVerifier {
             return Ok(verified);
         }
         let report_obj = decode_amd_snp_report(report)?;
+        // The KDS answers 404 for a masked CHIP_ID, which would read as an outage.
+        if report_obj.chip_id == [0; 64] {
+            bail!("amd sev-snp report masks CHIP_ID, so no VCEK can be fetched for it");
+        }
         let mut errors = Vec::new();
         let mut unavailable = None;
         for product in amd_snp_product_candidates_for_report(&report_obj)? {
