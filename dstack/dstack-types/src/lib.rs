@@ -586,9 +586,9 @@ impl Requirements {
 ///   treat as a line break. That is the log-forging that stripping `\n` was
 ///   meant to prevent.
 /// - The bidirectional formatting characters (`U+202A`..`U+202E`,
-///   `U+2066`..`U+2069`, `U+200E`, `U+200F`) and `U+FEFF`. `U+202E` reverses
-///   the rendering of everything after it, so an attacker controls how the
-///   rest of the line reads in a terminal without controlling its bytes.
+///   `U+2066`..`U+2069`, `U+200E`, `U+200F`, `U+061C`) and `U+FEFF`. `U+202E`
+///   reverses the rendering of everything after it, so an attacker controls how
+///   the rest of the line reads in a terminal without controlling its bytes.
 ///
 /// Truncation is by bytes, and it says so when it happens: a bound that
 /// silently cuts a reason is worse than a short one, because the reader cannot
@@ -619,6 +619,7 @@ fn is_unsafe_to_log(ch: char) -> bool {
             ch,
             '\u{2028}'
                 | '\u{2029}'
+                | '\u{061C}'
                 | '\u{200E}'
                 | '\u{200F}'
                 | '\u{202A}'..='\u{202E}'
@@ -2930,7 +2931,9 @@ mod log_sanitize_tests {
     /// what a reader sees without controlling the bytes.
     #[test]
     fn strips_bidi_overrides() {
-        for bidi in ['\u{202E}', '\u{202A}', '\u{2066}', '\u{200F}', '\u{FEFF}'] {
+        for bidi in [
+            '\u{202E}', '\u{202A}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{FEFF}',
+        ] {
             let out = sanitize_for_log(&format!("web{bidi}txet"), 512);
             assert!(!out.contains(bidi), "{bidi:?} survived: {out:?}");
         }
