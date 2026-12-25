@@ -5,18 +5,26 @@
 //! HTTPS client over a caller-supplied rustls configuration.
 
 use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{self, Poll};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use hickory_resolver::{config::LookupIpStrategy, net::NetError, TokioResolver};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper::{Request, Response, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder, MaybeHttpsStream};
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::client::legacy::{
+    connect::{dns::Name, HttpConnector},
+    Client,
+};
 use hyper_util::rt::TokioExecutor;
 use rustls::NamedGroup;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tower_service::Service;
 
 /// A non-success HTTP status, kept as a typed error in the chain so a caller
@@ -59,12 +67,49 @@ async fn within<T>(
     }
 }
 
+/// Resolves names without blocking a thread, unlike hyper's default, which runs
+/// `getaddrinfo` on one that a timeout cannot stop.
+///
+/// The system configuration is read on the first lookup, so an IP address needs none.
+#[derive(Clone, Default)]
+struct DnsResolver(Arc<OnceCell<TokioResolver>>);
+
+impl DnsResolver {
+    async fn lookup(&self, name: &str) -> Result<Vec<SocketAddr>, NetError> {
+        let resolver = self
+            .0
+            .get_or_try_init(|| async {
+                let mut builder = TokioResolver::builder_tokio()?;
+                builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
+                builder.build()
+            })
+            .await?;
+        let ips = resolver.lookup_ip(name).await?;
+        Ok(ips.iter().map(|ip| SocketAddr::new(ip, 0)).collect())
+    }
+}
+
+impl Service<Name> for DnsResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = NetError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, NetError>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut task::Context<'_>) -> Poll<Result<(), NetError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let resolver = self.clone();
+        Box::pin(async move { Ok(resolver.lookup(name.as_str()).await?.into_iter()) })
+    }
+}
+
 /// HTTPS client whose peer checks are those of the rustls configuration, so they run
 /// during the TLS handshake, before any application data is sent.
 #[derive(Clone)]
 pub struct HttpsClient {
-    connector: HttpsConnector<HttpConnector>,
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    connector: HttpsConnector<HttpConnector<DnsResolver>>,
+    client: Client<HttpsConnector<HttpConnector<DnsResolver>>, Full<Bytes>>,
     timeout: Duration,
 }
 
@@ -72,11 +117,13 @@ impl HttpsClient {
     /// `timeout` bounds one whole exchange (connect, request, response body); hyper's
     /// client has none.
     pub fn new(tls_config: rustls::ClientConfig, timeout: Duration) -> Self {
+        let mut http = HttpConnector::new_with_resolver(DnsResolver::default());
+        http.enforce_http(false);
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
             .https_only()
             .enable_http1()
-            .build();
+            .wrap_connector(http);
         Self {
             client: Client::builder(TokioExecutor::new()).build(connector.clone()),
             connector,
@@ -203,6 +250,12 @@ impl HttpsConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn names_are_resolved() {
+        let addresses = DnsResolver::default().lookup("localhost").await.unwrap();
+        assert!(!addresses.is_empty() && addresses.iter().all(|a| a.ip().is_loopback()));
+    }
 
     #[test]
     fn only_groups_with_ml_kem_count_as_post_quantum() {
