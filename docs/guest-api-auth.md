@@ -172,7 +172,9 @@ the dashboard lists them, and `Health` names the unhealthy ones if the app sets
 Over its vsock API the host gets `SysInfo`, `GpuInfo`, `NetworkInfo` and
 `ListContainers` whatever the switches say. The app-compose document and the VM
 config come from the host in the first place. That API has no method that
-returns container logs.
+returns container logs, but the host also reads the CVM's serial log. The output
+of `init_script`, `pre_launch_script`, the `bash` runner's `bash_script` and
+`docker compose up --build` goes there, whatever `public_logs` says.
 
 Scope configuration is deliberately unmeasured. Host-supplied sys-config is not
 part of the attestation, so a host could grant a caller more than the operator
