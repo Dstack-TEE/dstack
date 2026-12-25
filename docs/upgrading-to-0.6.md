@@ -236,26 +236,50 @@ image hash, and a 0.5.x certificate may carry none.
    In this order:
 
    1. With on-chain authorization, upgrade the `DstackKms` contract with
-      `script/Upgrade.s.sol:UpgradeKms` (see
-      [upgrade order](../dstack/kms/auth-eth/README.md#upgrade-order)). Apps
-      deployed before keep working for app epoch 0.
+      `script/Upgrade.s.sol:UpgradeKms`, as described in
+      [Production upgrades](../dstack/kms/auth-eth/script/README.md#production-upgrades).
+      Apps deployed before keep working for app epoch 0.
+
+      Then wait until the upgrade is finalized, about 13 minutes on Ethereum
+      mainnet. The new `auth-eth` reads finalized blocks and asks the contract
+      for its root epochs on every request. Deployed earlier, it fails, and the
+      running KMS releases no keys. This call answers `0` once you can go on:
+
+      ```bash
+      cast call --block finalized <DstackKms> "rootEpochCount()(uint256)" --rpc-url $RPC_URL
+      ```
    2. Upgrade the auth backend, `auth-eth` or `dstack-auth`, to the release of
       the new KMS. In the `dstack-auth` config, set `kmsContractAddr` to the KMS
-      app ID. A custom webhook must implement the
+      app ID. It holds one ID, so the old and the new KMS must have the same. A
+      custom webhook must implement the
       [authorization protocol](../dstack/kms/README.md#authorization-protocol)
       and report `rootCaPubkey` in `GET /`.
    3. Register the existing root public keys as epoch 0, as in step 1 of
       [Rotating KMS Root Keys](./deployment.md#rotating-kms-root-keys); the other
       steps there are only for a rotation. The keys and their attestation are the
-      `bootstrap_info` in `KMS.GetMeta` of the KMS that generated them. A KMS that
-      joined has none, so save it before you remove the first one. The script and
-      its variables are in the
+      `bootstrap_info` in `KMS.GetMeta` of the KMS that generated them, so save it
+      before you remove that KMS. From KMS 0.5.5 and earlier it has `quote` and
+      `eventlog` instead of `attestation`: convert them with
+      `dstack-kms legacy-attestation`, which KMS 0.6.4 and later have. The script
+      and its variables are in the
       [script README](../dstack/kms/auth-eth/script/README.md).
+
+      A KMS that joined, or bootstrapped itself with `auto_bootstrap_domain`, has
+      no `bootstrap_info`. The public keys are still in its `KMS.GetMeta`, as
+      `k256_pubkey` and in `ca_cert` (the DER SubjectPublicKeyInfo of that
+      certificate). The contract also wants an evidence URL, and checks only that
+      it is not empty. If `kmsInfo()` of the contract still
+      has a quote and an event log, convert and publish those before you
+      register. Otherwise publish the RPC certificate of a running KMS: signed by
+      the root CA and with an attestation in it, it shows that an attested KMS
+      holds the CA key, but not where the keys were generated.
    4. Check that `GET /` of the auth backend returns `rootCaPubkey`. `auth-eth`
       reads finalized blocks by default, so this can take a while.
 
    From then on, the contract takes measurements per root epoch: use
    `addKmsAggregatedMrAtEpochs(0, 0, ...)` and `addOsImageHashAtEpochs(0, 0, ...)`.
+   Do not require KMS launch tickets or restrict TEE variants while a KMS older
+   than 0.6.4 is running: the contract then refuses its requests.
    On AMD SEV-SNP, also publish the TCB list that 0.6.6 and later need (see
    [AMD SEV-SNP](./amd-sev-snp.md)).
 
