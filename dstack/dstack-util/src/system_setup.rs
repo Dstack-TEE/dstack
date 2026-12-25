@@ -136,6 +136,7 @@ enum FsType {
     #[default]
     Zfs,
     Ext4,
+    Bcachefs,
 }
 
 impl Display for FsType {
@@ -143,6 +144,7 @@ impl Display for FsType {
         match self {
             FsType::Zfs => write!(f, "zfs"),
             FsType::Ext4 => write!(f, "ext4"),
+            FsType::Bcachefs => write!(f, "bcachefs"),
         }
     }
 }
@@ -153,7 +155,8 @@ impl FromStr for FsType {
         match s.to_lowercase().as_str() {
             "zfs" => Ok(FsType::Zfs),
             "ext4" => Ok(FsType::Ext4),
-            _ => bail!("Invalid filesystem type: {s}, supported types: zfs, ext4"),
+            "bcachefs" => Ok(FsType::Bcachefs),
+            _ => bail!("Invalid filesystem type: {s}, supported types: zfs, ext4, bcachefs"),
         }
     }
 }
@@ -2683,6 +2686,9 @@ impl<'a> Stage0<'a> {
         match opts.storage_fs {
             FsType::Zfs => self.setup_swap_zvol(swap_size).await,
             FsType::Ext4 => self.setup_swapfile(swap_size).await,
+            // bcachefs cannot host a swapfile.
+            FsType::Bcachefs if swap_size > 0 => bail!("swap is not supported on bcachefs"),
+            FsType::Bcachefs => Ok(()),
         }
     }
 
@@ -2806,20 +2812,21 @@ impl<'a> Stage0<'a> {
                     false
                 }
             }
-            FsType::Ext4 if !opts.storage_encrypted => {
-                // For unencrypted ext4, check the device directly
+            FsType::Ext4 | FsType::Bcachefs if !opts.storage_encrypted => {
+                // For unencrypted storage, check the device directly
+                let fs = opts.storage_fs.to_string();
                 if cmd!(blkid -s TYPE -o value $device)
-                    .map(|out| out.trim() == "ext4")
+                    .map(|out| out.trim() == fs)
                     .unwrap_or(false)
                 {
-                    info!("ext4 filesystem detected on {}", device.display());
+                    info!("{fs} filesystem detected on {}", device.display());
                     true
                 } else {
                     false
                 }
             }
-            FsType::Ext4 => {
-                // For encrypted ext4, we can only check after LUKS is opened
+            FsType::Ext4 | FsType::Bcachefs => {
+                // For encrypted storage, we can only check after LUKS is opened
                 // So we rely on LUKS header presence as indicator
                 has_luks
             }
@@ -2919,6 +2926,12 @@ impl<'a> Stage0<'a> {
                             .context("failed to mount ext4 filesystem")?;
                     }
                 }
+                FsType::Bcachefs => {
+                    info!("Creating bcachefs filesystem");
+                    cmd!(bcachefs format -f $fs_dev)
+                        .context("failed to create bcachefs filesystem")?;
+                    Self::mount_bcachefs(&fs_dev, mount_point, opts.storage_discard)?;
+                }
             }
             // An ephemeral disk keeps the label: its key is gone after this
             // boot, so a boot without `ephemeral_data_disk` initializes it again.
@@ -2968,8 +2981,21 @@ impl<'a> Stage0<'a> {
                     Self::mount_e2fs(&fs_dev, mount_point, opts.storage_discard)
                         .context("Failed to mount ext4 filesystem")?;
                 }
+                FsType::Bcachefs => {
+                    Self::mount_bcachefs(&fs_dev, mount_point, opts.storage_discard)?;
+                }
             }
         }
+        Ok(())
+    }
+
+    fn mount_bcachefs(dev: &str, mount_point: &Path, discard: bool) -> Result<()> {
+        let discard = if discard { "discard" } else { "nodiscard" };
+        cmd! {
+            mount -t bcachefs -o $discard $dev $mount_point;
+            bcachefs device resize $dev;
+        }
+        .context("failed to mount bcachefs filesystem")?;
         Ok(())
     }
 

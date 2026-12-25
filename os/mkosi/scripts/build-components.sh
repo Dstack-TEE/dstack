@@ -29,6 +29,7 @@ components=(
   kernel
   nvidia
   zfs
+  bcachefs
   ovmf
 )
 
