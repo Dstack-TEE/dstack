@@ -5,8 +5,11 @@
 """Unit tests for dstack-cloud AWS EBS Direct helpers."""
 
 import base64
+import contextlib
 import hashlib
 import importlib.util
+import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -226,6 +229,95 @@ class GuestOsReleaseUrlTests(unittest.TestCase):
                     DSTACK_CLOUD.guest_os_release_url(f"dstack-{version}", version),
                     f"https://github.com/Dstack-TEE/{path}/dstack-{version}-uki.tar.gz",
                 )
+
+
+def instance_id_line(instance_id: str) -> str:
+    """Build the line with the ID that the guest prints to the console at boot."""
+    return (
+        f'[   18.302393] dstack-prepare.sh[383]:   "instance_id": "{instance_id}",\r\n'
+    )
+
+
+class GatewayUrlTests(unittest.TestCase):
+    """Tests for the gateway URLs that `status` prints."""
+
+    APP_URL = f"https://{'22' * 20}-8090.example.com:443/"
+
+    def test_status_takes_the_last_instance_id_of_the_guest(self) -> None:
+        """The same text in the output of another service does not count."""
+        other = instance_id_line("cc" * 20)
+        console = (
+            instance_id_line("aa" * 20)
+            + instance_id_line("bb" * 20)
+            + other.replace("dstack-prepare.sh", "dstack-util")
+            + f"[   40.000000] dstack-util[900]: {other}"
+        )
+        instance_url = f"https://{'bb' * 20}-8090.example.com:443/"
+        for case, platform, text in (
+            ("aws", "aws", console),
+            ("gcp", "gcp", console.replace("\r\n", "\n")),
+            ("no kernel times", "gcp", re.sub(r"\[ *[\d.]+\] ", "", console)),
+        ):
+            with self.subTest(case=case):
+                output = self.status_output(platform, text)
+                self.assertEqual(
+                    re.findall(r"https://\S+", output), [self.APP_URL, instance_url]
+                )
+
+    def test_status_without_an_instance_id_on_the_console(self) -> None:
+        """No URL is better than a wrong one, and `status` must not fail."""
+        for case, console in {
+            "no print": "[  900.000000] dstack-guest-agent[700]: ok\r\n",
+            "empty": instance_id_line(""),
+            "not hex": instance_id_line("zz" * 20),
+            "too long": instance_id_line("aa" * 21),
+            "read fails": RuntimeError("permission denied"),
+        }.items():
+            with self.subTest(case=case):
+                output = self.status_output("gcp", console)
+                self.assertEqual(re.findall(r"https://\S+", output), [self.APP_URL])
+                self.assertIn("Instance URL: unknown", output)
+
+    def status_output(self, platform: str, console) -> str:
+        """Run `status` for a deployment with a gateway."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = DSTACK_CLOUD.CloudDeploymentManager(tmpdir)
+            manager.save_app_config(
+                DSTACK_CLOUD.App(
+                    platform=platform,
+                    instance_id_seed="11" * 20,
+                    app_id="22" * 20,
+                )
+            )
+            manager.save_state(
+                DSTACK_CLOUD.DeploymentState(
+                    platform=platform,
+                    instance_name="vm",
+                    instance_id="i-1234567890abcdef0",
+                )
+            )
+            manager._load_global_config = Mock(
+                return_value={"services": {"gateway_urls": ["https://gateway"]}}
+            )
+            manager._run_gcloud = Mock(
+                return_value=subprocess.CompletedProcess([], 0, stdout="{}")
+            )
+            manager._aws_json = Mock(
+                return_value={"Reservations": [{"Instances": [{}]}]}
+            )
+            manager._get_serial_output = Mock(side_effect=[console])
+            info = '{"base_domain": "example.com", "external_port": 443}'
+            output = io.StringIO()
+            with (
+                patch.object(
+                    DSTACK_CLOUD.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=info),
+                ),
+                contextlib.redirect_stdout(output),
+            ):
+                manager.status()
+        return output.getvalue()
 
 
 if __name__ == "__main__":
