@@ -2589,28 +2589,30 @@ class CloudDeploymentManager:
         bundle_seq = bundle.get("bundle_seq", "?")
         logger.info(f"AuthBundle synced. bundle_seq={bundle_seq}")
 
-    def _derive_instance_id(self, instance_id_seed: str, app_id: str) -> str:
-        """Derive instance_id from instance_id_seed and app_id.
+    def _read_instance_id(self, state: DeploymentState) -> Optional[str]:
+        """Read the instance_id that the guest prints to the console at each boot.
 
-        Both instance_id_seed and app_id are hex strings that need to be
-        decoded to bytes before concatenation, matching the Rust implementation.
+        It can't be derived here: the guest hashes a key of its TPM into it.
         """
-        # Decode hex strings to bytes
-        seed_bytes = bytes.fromhex(instance_id_seed)
-        app_bytes = bytes.fromhex(app_id)
+        try:
+            console = self._get_serial_output(state)
+        except Exception as e:
+            logger.warning(f"Failed to read the serial console: {e}")
+            return None
+        # Printed by `cmd_show_mrs` in dstack-util. journald puts the service in
+        # front of each line, so what other services print does not match.
+        instance_ids = re.findall(
+            r'^(?:\[ *\d+\.\d+\] )?dstack-prepare\.sh\[\d+\]:   "instance_id": "([0-9a-f]{40})",\r?$',
+            console,
+            re.MULTILINE,
+        )
+        return instance_ids[-1] if instance_ids else None
 
-        # Concatenate bytes (not hex strings)
-        id_path = seed_bytes + app_bytes
-
-        # Compute SHA256 and take first 20 bytes, then convert to hex string
-        instance_id = hashlib.sha256(id_path).digest()[:20]
-        return instance_id.hex()
-
-    def _get_gateway_urls(self, app: App, instance_id: str) -> Dict[str, str]:
+    def _get_gateway_urls(self, app: App, state: DeploymentState) -> Dict[str, str]:
         """Construct gateway URLs for app access.
 
         Returns:
-            Dict with 'app_url' and 'instance_url' keys
+            Dict with 'app_url' and, if the instance_id is known, 'instance_url'
         """
         if not app.gateway_enabled:
             return {}
@@ -2647,42 +2649,24 @@ class CloudDeploymentManager:
         if not base_domain or not external_port:
             return {}
 
-        # Construct URLs: one with instance_id, one with app_id
-        app_id = app.app_id
-        app_url = f"https://{app_id}-8090.{base_domain}:{external_port}/"
-        instance_url = f"https://{instance_id}-8090.{base_domain}:{external_port}/"
+        # Construct URLs: one with app_id, one with instance_id
+        urls = {"app_url": f"https://{app.app_id}-8090.{base_domain}:{external_port}/"}
+        instance_id = self._read_instance_id(state)
+        if instance_id:
+            urls["instance_url"] = f"https://{instance_id}-8090.{base_domain}:{external_port}/"
+        return urls
 
-        return {
-            "app_url": app_url,
-            "instance_url": instance_url
-        }
-
-    def _print_gateway_urls(self) -> None:
+    def _print_gateway_urls(self, state: DeploymentState) -> None:
         app = self.load_app_config()
-        if not app.gateway_enabled:
+        if not app.gateway_enabled or not app.app_id:
             return
-        instance_id_seed = None
-        app_id = None
-        instance_info_path = self._get_shared_dir() / ".instance_info"
-        if instance_info_path.exists():
-            try:
-                with open(instance_info_path, 'r') as f:
-                    data = json.load(f)
-                    instance_id_seed = data.get("instance_id_seed")
-                    app_id = data.get("app_id")
-            except Exception as e:
-                logger.debug(f"Failed to read .instance_info: {e}")
-        if not instance_id_seed or not app_id:
-            instance_id_seed = app.instance_id_seed
-            app_id = app.app_id
-        if instance_id_seed and app_id:
-            instance_id = self._derive_instance_id(instance_id_seed, app_id)
-            gateway_urls = self._get_gateway_urls(app, instance_id)
-            if gateway_urls:
-                print("")
-                print("Gateway URLs:")
-                print(f"  App URL:      {gateway_urls.get('app_url', 'N/A')}")
-                print(f"  Instance URL: {gateway_urls.get('instance_url', 'N/A')}")
+        gateway_urls = self._get_gateway_urls(app, state)
+        if gateway_urls:
+            unknown = "unknown, no instance ID on the serial console (the guest prints it at boot)"
+            print("")
+            print("Gateway URLs:")
+            print(f"  App URL:      {gateway_urls['app_url']}")
+            print(f"  Instance URL: {gateway_urls.get('instance_url', unknown)}")
 
     def status(self) -> None:
         """Check deployment status."""
@@ -2725,7 +2709,7 @@ class CloudDeploymentManager:
             print(f"AMI:         {state.ami_id or state.boot_image}")
             print(f"Created:     {state.created_at}")
             print(f"Updated:     {state.updated_at}")
-            self._print_gateway_urls()
+            self._print_gateway_urls(state)
             return
 
         # GCP
@@ -2767,7 +2751,7 @@ class CloudDeploymentManager:
         print(f"Boot Image:  {state.boot_image}")
         print(f"Created:     {state.created_at}")
         print(f"Updated:     {state.updated_at}")
-        self._print_gateway_urls()
+        self._print_gateway_urls(state)
 
     def _get_serial_output(self, state: DeploymentState) -> str:
         platform = (state.platform or "gcp").lower()
