@@ -135,7 +135,7 @@ gpu-attestation
 key-provider
 ```
 
-The GPU gate itself runs before the app keys are requested, and a failed gate stops the boot before any key is released. Only the `gpu-attestation` event is extended after key provisioning. Its `evidence_sha256` covers `nvattest` output made with a fresh nonce on every boot, and the TPM key provider seals its seed to the runtime register (PCR14 on GCP and AWS). Extending a per-boot value before the unseal would make the sealed seed unrecoverable after a reboot.
+The GPU gate itself runs before the app keys are requested, and a failed gate stops the boot before any key is released. Of its events, only `gpu-attestation` is extended after key provisioning. Its `evidence_sha256` covers `nvattest` output made with a fresh nonce on every boot, and the TPM key provider seals its seed to the runtime register (PCR14 on GCP and AWS). Extending a per-boot value before the unseal would make the sealed seed unrecoverable after a reboot.
 
 `gpu-policy-hash` is emitted even for a GPU-less launch. `gpu-attestation` is emitted only after an attached GPU passes `nvattest`, the built-in checks, the optional Rego policy, and the NVML state checks. Its UTF-8 JSON payload has this shape:
 
@@ -161,7 +161,7 @@ the boot-time evidence committed by `evidence_sha256`.
 
 `/v1/Attest` returns that complete boot-time `nvattest` record when the request sets `include_boottime_gpu_evidence`; it runs no new attestation. `AttestResponse.boottime_gpu_evidence` is a list of `GpuEvidenceBundle`, each carrying `vendor`, `format`, and `evidence`. The boot record is the bundle whose `vendor` is `nvidia` and whose `format` is `nvidia-nvattest-boottime-json-v1`; its `evidence` is hex-encoded bytes that decode to the exact UTF-8 nvattest output as the agent read it from disk. The other format, `nvidia-nvattest-collect-evidence-json-v1`, comes from `/v1/AttestGpu` and is fresh evidence against a caller nonce; the two are deliberately distinct because a verifier for one does not appraise the other. To bind the API result to TDX evidence: verify the quote, replay the event log to the quote's RTMR3, require exactly one pre-`system-ready` `gpu-attestation` event, decode its JSON payload, select the boot-time bundle by `format`, and compare `evidence_sha256` with `SHA-256(hex_decode(bundle.evidence))`. Hash the decoded bytes, not the JSON string as returned and not a re-serialized form: parsing and re-serializing changes the digest and breaks the comparison. Only after this comparison should the verifier inspect the returned claims. This exact-byte comparison includes any whitespace or trailing newline in the decoded record.
 
-A verifier must replay the measured event log, require exactly one `gpu-policy-hash` event immediately after `compose-hash`, and compare its 32-byte payload with the expected policy digest (`SHA-256(JCS({}))` for the omitted/default policy). When MrConfigV3 includes `gpu_policy_hash`, it must match the same digest. When GPU protection is required, the verifier must also require exactly one pre-`system-ready` `gpu-attestation` event with `devices > 0` and, when applicable, the expected deployment count. The raw `attestation.out` file is not trusted by itself; if it is supplied for inspection, its digest must match the `gpu-attestation` event.
+A verifier must replay the measured event log, require exactly one `gpu-policy-hash` event immediately after `compose-hash` and any `init-script-hash` events, and compare its 32-byte payload with the expected policy digest (`SHA-256(JCS({}))` for the omitted/default policy). When MrConfigV3 includes `gpu_policy_hash`, it must match the same digest. When GPU protection is required, the verifier must also require exactly one pre-`system-ready` `gpu-attestation` event with `devices > 0` and, when applicable, the expected deployment count. The raw `attestation.out` file is not trusted by itself; if it is supplied for inspection, its digest must match the `gpu-attestation` event.
 
 ### GPU Threat Model and Lifetime
 
@@ -196,9 +196,9 @@ dstack implements layered verification from platform hardware to application ide
 │  └── Freshness binding: challenge, report_data, nonce, or key    │
 ├─────────────────────────────────────────────────────────────────┤
 │  dstack launch event log                                        │
-│  ├── compose-hash: SHA256 of your docker-compose                │
-│  ├── key-provider: KMS root CA public key hash                  │
-│  └── instance-id: Unique per deployment                         │
+│  ├── compose-hash: SHA256 of your app-compose.json              │
+│  ├── instance-id: Unique per deployment                         │
+│  └── key-provider: KMS root CA public key                       │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -210,7 +210,7 @@ dstack implements layered verification from platform hardware to application ide
 
 **Runtime telemetry layer.** Application-owned runtime events remain available after launch. On AWS NitroTPM they extend the same SHA384 PCR14 event lane as OS launch events (like TDX RTMR3). Policy may still treat `system-ready` as a logical boundary when interpreting the event log; there is no separate PCR23 runtime split.
 
-**Key management layer.** The KMS root CA public key hash is recorded as the key-provider launch event. This binds your workload to a specific KMS instance. The KMS itself runs with its own attestation evidence, so you can verify the KMS the same way you verify any workload.
+**Key management layer.** The KMS root CA public key is recorded in the key-provider launch event. This binds your workload to a specific KMS instance. The KMS itself runs with its own attestation evidence, so you can verify the KMS the same way you verify any workload.
 
 ### How `os_image_hash` becomes trusted
 
@@ -268,7 +268,7 @@ Use this checklist to verify a workload running in a dstack CVM.
 - [ ] OS image hash is whitelisted (if using governance)
 
 **Application verification:**
-- [ ] compose-hash matches your docker-compose
+- [ ] compose-hash is the SHA-256 of your app-compose.json
 - [ ] All images use SHA256 digests (no mutable tags)
 - [ ] Launch event log replays correctly (RTMR3 on TDX-family platforms, PCR14 on AWS NitroTPM)
 - [ ] Config commitment matches the expected app/config target (on AWS: PCR14 replay; PCR8 is an optional shortcut — see the [AWS verifier runbook](../aws-ec2-production-verifier-runbook.md))
@@ -278,7 +278,7 @@ Use this checklist to verify a workload running in a dstack CVM.
 
 **GPU verification (when required):**
 - [ ] The `gpu-attestation` device count is greater than zero and matches the expected deployment
-- [ ] Exactly one `gpu-policy-hash` event follows `compose-hash`, and its payload matches `SHA-256(JCS(requirements.gpu_policy))` (default `{}` when omitted)
+- [ ] Exactly one `gpu-policy-hash` event follows `compose-hash` and any `init-script-hash` events, and its payload matches `SHA-256(JCS(requirements.gpu_policy))` (default `{}` when omitted)
 - [ ] When MrConfigV3 includes `gpu_policy_hash`, it matches the same expected GPU policy digest
 - [ ] Exactly one `gpu-attestation` event appears before `system-ready`
 - [ ] The event reports CC ON (DevTools is excluded by the signed appraisal, not by the event's `devtools` field)

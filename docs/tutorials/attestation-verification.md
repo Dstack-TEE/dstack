@@ -232,7 +232,7 @@ echo "$RESPONSE" | jq -r '.tcb_info' | jq .
 | `rtmr1` | Kernel measurement — set by OVMF when loading bzImage |
 | `rtmr2` | Cmdline/initrd measurement — set by OVMF |
 | `rtmr3` | Application runtime measurement — set by tappd |
-| `compose_hash` | SHA-256 of the docker compose configuration |
+| `compose_hash` | SHA-256 of `app-compose.json` |
 | `os_image_hash` | SHA-256 of the guest OS image |
 | `event_log` | Array of detailed events for RTMR3 replay verification |
 
@@ -486,15 +486,15 @@ These are the standard events you'll see in the log:
 | Event | Description | What to verify |
 |-------|-------------|----------------|
 | `system-preparing` | System initialization marker | Always present |
-| `app-id` | Application identifier | Should match your app name |
-| `compose-hash` | SHA-256 of docker compose config | Should match `tcb_info.compose_hash` |
+| `app-id` | Application ID (20 bytes) | Should match your app ID |
+| `compose-hash` | SHA-256 of `app-compose.json` | Should match `tcb_info.compose_hash` |
 | `init-script-hash` | SHA-256 of one init script; repeated in configured order (maximum 5) | Should match the independently approved script bytes |
 | `gpu-policy-hash` | SHA-256 of the JCS-canonicalized GPU policy (default `{}`) | Should match the expected `requirements.gpu_policy` digest |
 | `instance-id` | Unique instance identifier | Should match `instance_id` from response |
 | `boot-mr-done` | Boot measurements complete | Marker event |
 | `os-image-hash` | Guest OS image hash | Should match `tcb_info.os_image_hash` |
 | `gpu-attestation` | Verified GPU state, aggregate `dbgstat`/`secboot`, and digest of the boot-time `nvattest` JSON | Required for an attested GPU launch; verify as described below |
-| `key-provider` | Key provider type | e.g., `kms` |
+| `key-provider` | JSON with the `name` and the hex `id` of the key provider | With a KMS, `name` is `kms` and `id` is its root CA public key |
 | `app-epoch` | KMS keys only: the app key epoch as a 4-byte big-endian integer | Should match the app epoch you expect |
 | `storage-fs` | Storage filesystem type | Storage configuration |
 | `storage-encrypted` | `1` when the data disk is LUKS-encrypted, `0` when it is not | `0` means the host can read the application's data at rest |
@@ -523,14 +523,14 @@ bound to the TD, so they must not be used as remote evidence.
 
 ```bash
 # Extract compose-hash from event log and compare to tcb_info
-EVENT_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="compose-hash") | .event_payload' | xxd -r -p 2>/dev/null)
+EVENT_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="compose-hash") | .event_payload')
 TCB_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.compose_hash')
 
 echo "Event log compose-hash: $EVENT_COMPOSE_HASH"
 echo "TCB info compose_hash:  $TCB_COMPOSE_HASH"
 
 # Extract os-image-hash from event log
-EVENT_OS_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="os-image-hash") | .event_payload' | xxd -r -p 2>/dev/null)
+EVENT_OS_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="os-image-hash") | .event_payload')
 TCB_OS_HASH=$(echo "$TCB_INFO" | jq -r '.os_image_hash')
 
 echo "Event log os-image-hash: $EVENT_OS_HASH"

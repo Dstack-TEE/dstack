@@ -212,7 +212,7 @@ Both `isAppAllowed` and `isKmsAllowed` take an `AppBootInfo` struct:
 ```solidity
 struct AppBootInfo {
     address appId;        // Unique app identifier (contract address)
-    bytes32 composeHash;  // Hash of docker-compose configuration
+    bytes32 composeHash;  // SHA-256 of app-compose.json
     address instanceId;   // Unique instance identifier
     bytes32 deviceId;     // Hardware device identifier
     bytes32 mrAggregated; // Aggregated measurement register

@@ -13,21 +13,22 @@ CVMs running in dstack support three boot modes:
 - Generates ephemeral app keys on startup
 - No persistent disk state
 - No external key provider required
-- `app-id` must equal `compose-hash`
-- `key-provider` in RTMR: `{"type": "none", "id": ""}`
+- `app-id` defaults to the first 20 bytes of `compose-hash`, but the deployer can
+  set another one, so [verify both](../../docs/security/cvm-boundaries.md#instance-info)
+- `key-provider` in RTMR: `{"name": "none", "id": ""}`
 
 #### Local-Key-Provider Mode
 - Uses `local-key-provider` for app keys
 - Maintains persistent disk state
 - Validates key provider via SGX quote
-- `key-provider` in RTMR: `{"type": "local-sgx", "id": "<sgx mrenclave>"}`
-- `app-id` must equal `compose-hash`
+- `key-provider` in RTMR: `{"name": "local-sgx", "id": "<sgx mrenclave>"}`
+- `app-id` as in Non-KMS Mode
 
 #### KMS Mode
 - Enables flexible `app-id` validation in KMS
 - Supports application upgrades
 - Requires control contract configuration
-- `key-provider` in RTMR: `{"type": "kms", "id": "<kms-root-pubkey>"}`
+- `key-provider` in RTMR: `{"name": "kms", "id": "<kms-root-pubkey>"}`
 - With on-chain app policy, `app-id` is the address of the deployed app contract.
   In [delegated mode](auth-eth/README.md#delegated-app-authorization), the delegate
   owns app identity policy and auth-eth does not require an app contract.

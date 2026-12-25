@@ -125,7 +125,7 @@ pub struct VerificationDetails {
     pub report_data: Option<String>,
     pub tcb_status: Option<String>,
     pub advisory_ids: Vec<String>,
-    /// decoded app_info.key_provider_info; name is e.g. "kms" or "local".
+    /// decoded app_info.key_provider_info; name is e.g. "kms" or "local-sgx".
     pub key_provider: Option<KeyProviderInfo>,
     /// App key epoch the measurement binds: the boot-time `app-epoch` event on
     /// dstack TDX, GCP TDX and AWS NitroTPM, the MrConfigV3 `app_epoch` on
