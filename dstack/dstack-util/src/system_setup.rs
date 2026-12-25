@@ -165,9 +165,7 @@ struct DstackOptions {
     storage_discard: bool,
 }
 
-fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
-    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
-
+fn parse_dstack_cmdline(cmdline: &str) -> Result<DstackOptions> {
     let mut options = DstackOptions {
         storage_encrypted: true, // Default to encryption enabled
         storage_fs: FsType::Zfs, // Default to ZFS
@@ -187,7 +185,12 @@ fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
             options.storage_fs = value.parse().context("Failed to parse dstack.storage_fs")?;
         }
     }
+    Ok(options)
+}
 
+fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
+    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
+    let mut options = parse_dstack_cmdline(&cmdline)?;
     if let Some(fs) = &shared.app_compose.storage_fs {
         options.storage_fs = fs.parse().context("Failed to parse storage_fs")?;
     }
@@ -4063,6 +4066,25 @@ fn test_launch_token_from_user_config_rejects_missing_or_invalid_token() {
     assert!(err
         .to_string()
         .contains("failed to parse user_config as JSON"));
+}
+
+/// `dstack.storage_encrypted` decides whether the data disk is written in the
+/// clear, so a value nobody meant must not be taken for either answer.
+#[test]
+fn storage_encryption_takes_exact_spellings_and_the_last_one_counts() {
+    let encrypted =
+        |cmdline: &str| parse_dstack_cmdline(cmdline).map(|options| options.storage_encrypted);
+    assert!(encrypted("console=ttyS0\n").unwrap());
+    for (off, on) in [("0", "1"), ("false", "true"), ("no", "yes"), ("off", "on")] {
+        let off = format!("dstack.storage_encrypted={off}");
+        let on = format!("dstack.storage_encrypted={on}");
+        assert!(!encrypted(&format!("{on} {off}\n")).unwrap(), "{off}");
+        assert!(encrypted(&format!("{off} {on}\n")).unwrap(), "{on}");
+    }
+    for value in ["", "2", "FALSE", "Off", "\"0\"", "0,1"] {
+        let cmdline = format!("dstack.storage_encrypted={value}");
+        assert!(encrypted(&cmdline).is_err(), "{cmdline}");
+    }
 }
 
 #[cfg(test)]
