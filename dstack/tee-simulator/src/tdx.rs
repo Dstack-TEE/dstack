@@ -627,6 +627,9 @@ impl TeeBackend for TdxBackend {
 
     fn publish_device(mountpoint: &Path) -> Result<()> {
         let target = mountpoint.join(PROVIDER_NAME).join(TDX_GUEST_NAME);
+        if fs_err::read_link(TDX_GUEST_DEVICE).is_ok_and(|link| link == target) {
+            return Ok(());
+        }
         fs_err::os::unix::fs::symlink(target, TDX_GUEST_DEVICE)
             .context("failed to publish the simulated TDX guest device")
     }
