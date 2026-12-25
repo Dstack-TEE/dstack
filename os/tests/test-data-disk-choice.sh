@@ -15,6 +15,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # The functions under test, with a file in place of the block device.
+# shellcheck disable=SC2016  # $disk is for the functions, not for sed
 for name in has_luks_header choose_data_device; do
     sed -n "/^$name() {/,/^}/p" "$script"
 done | sed 's|/dev/vdb|"$disk"|g; s|\[ ! -b |[ ! -e |' >"$tmp/functions.sh"
@@ -28,6 +29,7 @@ create_data_partition() { echo partitioned; }
 failures=0
 check() {
     local name=$1 expected=$2 actual
+    # shellcheck disable=SC2034  # read by the sourced functions
     disk=$3
     actual=$(choose_data_device "" 2>/dev/null) || actual=stopped
     if [ "$actual" = "$expected" ]; then
