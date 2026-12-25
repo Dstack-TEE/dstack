@@ -286,12 +286,14 @@ but if everything passes, arrange a failure deliberately.
 
 The last row is the cheapest way to arrange one. `dstack-verifier --verify
 req.json`, with `req.json` holding `{"attestation": "<hex>"}` captured from
-`/v1/Attest`, gives a full result without the CVM. It needs the network, for
-AMD's revocation list or the TDX collateral. Flip one byte and re-run: a flip
-inside the report signature or the launch measurement must come back
-`VEK does not sign the attestation report`. Choose the byte deliberately —
-flipping into the outer MessagePack framing instead fails at decode, which proves only
-that the parser works.
+`/v1/Attest`, gives a full result without the CVM. It needs the network: AMD's
+certificates and revocation list come from the KDS, the TDX collateral from the
+PCCS. Flip one byte and re-run: a flip inside the launch measurement, which
+follows your report data in the SNP report, must come back `VEK does not sign
+the attestation report`. On AMD leave ~25s between the two runs, or the second
+one ends in the 429 of section 9.4 instead. Choose the byte deliberately —
+flipping into the outer MessagePack framing, or a `cc`, which marks a byte from
+`80` up, instead fails at decode, which proves only that the parser works.
 
 ### One `curl` does not cover the proxy
 
