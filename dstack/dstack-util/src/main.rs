@@ -461,7 +461,11 @@ struct QuoteReportArgs {
     #[arg(long)]
     report_data: Option<String>,
 
-    #[arg(long, default_value = "/dstack/.host-shared/.sys-config.json")]
+    #[arg(
+        long,
+        default_value_os_t = dstack_types::shared_filenames::host_shared_dir()
+            .join(dstack_types::shared_filenames::SYS_CONFIG)
+    )]
     sys_config: PathBuf,
 
     #[arg(short, long)]
