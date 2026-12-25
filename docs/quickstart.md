@@ -5,6 +5,9 @@ Deploy your first confidential workload on GCP (or AWS EC2 NitroTPM) in under
 
 ## Prerequisites
 
+- [Rust](https://rustup.rs) and a C compiler, to build the verifier in
+  [Verify Attestation](#verify-attestation)
+
 **GCP**
 - GCP account with Confidential VM quota (Intel TDX)
 - `gcloud` CLI installed and authenticated
