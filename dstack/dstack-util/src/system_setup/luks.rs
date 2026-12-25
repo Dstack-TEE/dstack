@@ -8,7 +8,7 @@
 
 use std::{
     collections::HashMap,
-    io::{Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     ops::Range,
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -247,6 +247,13 @@ pub(super) fn write_luks_epochs(device: &Path, slot: u8, epoch: u32, app_epoch: 
         bail!("failed to record root epoch {epoch} in the LUKS header: {code:?}");
     }
     Ok(())
+}
+
+/// Whether the area `luksFormat` writes both header copies to is all zeros.
+pub(super) fn is_luks_header_area_blank(device: &Path) -> Result<bool> {
+    let mut area = [0; 2 * 16384];
+    fs::File::open(device)?.read_exact(&mut area)?;
+    Ok(area.iter().all(|byte| *byte == 0))
 }
 
 /// Back up the LUKS header of `device` to `header` and validate the copy.
@@ -1278,4 +1285,26 @@ fn test_validate_luks2_header_rejects_keyslot_area_that_overflows() {
         error.to_string().contains("Invalid LUKS keyslot area"),
         "{error:#}"
     );
+}
+
+#[test]
+fn test_damaged_luks_headers_are_not_blank() {
+    let Some(disk) = TestDisk::new("k0", None) else {
+        return;
+    };
+    let is_luks = || run_with_input(cryptsetup(&["isLuks"], &disk.image), b"").unwrap();
+    let mut image = fs::read(&disk.image).unwrap();
+    image[5000] ^= 1;
+    fs::write(&disk.image, &image).unwrap();
+    assert_eq!(is_luks(), Some(0));
+
+    image[16384 + 5000] ^= 1;
+    fs::write(&disk.image, &image).unwrap();
+    assert_eq!(is_luks(), Some(1));
+    assert!(!is_luks_header_area_blank(&disk.image).unwrap());
+
+    image[..2 * 16384].fill(0);
+    fs::write(&disk.image, &image).unwrap();
+    assert_eq!(is_luks(), Some(1));
+    assert!(is_luks_header_area_blank(&disk.image).unwrap());
 }

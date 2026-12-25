@@ -28,7 +28,8 @@ use dstack_types::{
 };
 use fs_err as fs;
 use luks::{
-    load_luks_header, sync_luks_epochs, write_luks_epochs, LUKS_INITIALIZING_LABEL, PAYLOAD_OFFSET,
+    is_luks_header_area_blank, load_luks_header, sync_luks_epochs, write_luks_epochs,
+    LUKS_INITIALIZING_LABEL, PAYLOAD_OFFSET,
 };
 use ra_rpc::{
     client::{RaClient, RaClientConfig},
@@ -2775,7 +2776,18 @@ impl<'a> Stage0<'a> {
                     info!("LUKS header detected on {}", device.display());
                     true
                 }
-                Some(1) => false,
+                // cryptsetup reports a damaged header like a missing one.
+                Some(1) => {
+                    if !is_luks_header_area_blank(device)
+                        .with_context(|| format!("failed to read {}", device.display()))?
+                    {
+                        bail!(
+                            "{} has no valid LUKS header but is not blank, refusing to format it",
+                            device.display()
+                        );
+                    }
+                    false
+                }
                 _ => bail!("failed to inspect {}: {status}", device.display()),
             }
         } else {

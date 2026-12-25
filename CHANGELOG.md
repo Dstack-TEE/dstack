@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not restore the parameters. Move their state, such as KMS roots, to a
   new CVM on the new guest OS first. Changing the OS image of an existing CVM
   in place changes its key and does not unlock the old disk.
+- **The guest formats an encrypted data disk only if it is blank.** If the
+  `dstack-data` partition has no valid LUKS header and its first 32 KiB are not
+  all zeros, the boot now stops instead of formatting it. Restore the header
+  from a backup, to the partition or, for a disk created by 0.5.x, to the whole
+  disk. To give the data up, zero the first 32 KiB of the partition, not of the
+  disk. Disks with `requirements.ephemeral_data_disk` are still formatted on
+  every boot.
 
 ### Security
 
