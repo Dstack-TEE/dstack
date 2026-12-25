@@ -233,6 +233,13 @@ Configuration changes:
 - Move `[rpc]` to `[listeners.guest]`, `[rpc.tls]` to
   `[listeners.default.tls]`, `address` and `port` of `[core.onboard]` to
   `[listeners.onboard]`, and `[default]` to `[listeners.default]`.
+- Since 0.6.6 the root keys are in `core.keyring_dir`, by default
+  `/var/lib/kms/keyring`, and `cert_dir` defaults to `/var/lib/kms/certs`. The
+  volumes of the 0.5.x compose files do not cover these folders: for a volume at
+  `/kms`, add `keyring_dir = "/kms/keyring"` to `[core]`, as the shipped compose
+  files do. Before you switch off the old KMS, check that the new one has
+  `root-epoch` and `epochs/0/` on its volume: root keys outside it are lost when
+  the container is recreated.
 - `[rpc.tls.mutual]` and `core.admin_token_hash` are gone. Admin RPCs such as
   `ClearImageCache` now live on the `[listeners.admin]` listener.
 - Key release on AMD SEV-SNP, AWS NitroTPM, and AWS Nitro Enclaves stays off
