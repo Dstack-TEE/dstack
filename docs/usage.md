@@ -49,7 +49,13 @@ The `<id>` can be either the app ID or instance ID. When using the app ID, the l
 
 **Note:** If dstack-gateway is disabled, you'll need to use port mappings configured during deployment to access your application via the host's IP address and mapped ports.
 
-For development images (`dstack-x.x.x-dev`), you can SSH into the CVM for inspection:
+For development images (`dstack-dev-x.x.x`), you can SSH into the CVM for inspection. The image accepts only public keys and ships none, so authorize yours from an `init_script` in `app-compose.json`:
+
+```bash
+# /root is read-only, so mount a tmpfs over its .ssh directory
+mount -t tmpfs -o mode=700 tmpfs /root/.ssh
+echo "ssh-ed25519 AAAA... you@example.com" > /root/.ssh/authorized_keys
+```
 
 ```bash
 # Find the CVM wg IP address in the dstack-vmm dashboard
