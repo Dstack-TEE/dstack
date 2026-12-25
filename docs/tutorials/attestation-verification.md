@@ -523,14 +523,14 @@ bound to the TD, so they must not be used as remote evidence.
 
 ```bash
 # Extract compose-hash from event log and compare to tcb_info
-EVENT_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="compose-hash") | .event_payload' | xxd -r -p 2>/dev/null)
+EVENT_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="compose-hash") | .event_payload')
 TCB_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.compose_hash')
 
 echo "Event log compose-hash: $EVENT_COMPOSE_HASH"
 echo "TCB info compose_hash:  $TCB_COMPOSE_HASH"
 
 # Extract os-image-hash from event log
-EVENT_OS_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="os-image-hash") | .event_payload' | xxd -r -p 2>/dev/null)
+EVENT_OS_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="os-image-hash") | .event_payload')
 TCB_OS_HASH=$(echo "$TCB_INFO" | jq -r '.os_image_hash')
 
 echo "Event log os-image-hash: $EVENT_OS_HASH"
