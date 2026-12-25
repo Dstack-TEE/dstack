@@ -36,53 +36,6 @@ impl TpmCc {
     }
 }
 
-/// TPM 2.0 Response Codes (TPM_RC)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum TpmRc {
-    Success = 0x00000000,
-    // Format 0 errors
-    Initialize = 0x00000100,
-    Failure = 0x00000101,
-    // Format 1 errors (parameter errors)
-    Value = 0x00000184,
-    Handle = 0x0000008B,
-    // NV errors
-    NvDefined = 0x0000014C,
-    NvNotDefined = 0x0000014B,
-    NvLocked = 0x00000148,
-    NvRange = 0x00000146,
-    // Auth errors
-    AuthFail = 0x0000098E,
-    PolicyFail = 0x0000099D,
-    // PCR errors
-    Locality = 0x00000107,
-}
-
-impl TpmRc {
-    pub fn from_u32(code: u32) -> Self {
-        match code {
-            0x00000000 => TpmRc::Success,
-            0x00000100 => TpmRc::Initialize,
-            0x00000101 => TpmRc::Failure,
-            0x00000184 => TpmRc::Value,
-            0x0000008B => TpmRc::Handle,
-            0x0000014C => TpmRc::NvDefined,
-            0x0000014B => TpmRc::NvNotDefined,
-            0x00000148 => TpmRc::NvLocked,
-            0x00000146 => TpmRc::NvRange,
-            0x0000098E => TpmRc::AuthFail,
-            0x0000099D => TpmRc::PolicyFail,
-            0x00000107 => TpmRc::Locality,
-            _ => TpmRc::Failure, // Unknown error
-        }
-    }
-
-    pub fn is_success(self) -> bool {
-        matches!(self, TpmRc::Success)
-    }
-}
-
 /// TPM 2.0 Algorithm IDs (TPM_ALG_ID)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
