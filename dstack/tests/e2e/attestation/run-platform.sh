@@ -222,15 +222,23 @@ if [[ ! -s "$WORK/request.json.verification.json" ]]; then
   cat "$WORK/verifier.log" >&2
   exit 1
 fi
-if (( VERIFIER_RC != 0 )); then
+if (( VERIFIER_RC != 0 )) && [[ "${TDX_ATTESTATION_VARIANT:-}" != legacy ]]; then
   cat "$WORK/verifier.log" >&2
   exit "$VERIFIER_RC"
 fi
 cat "$WORK/request.json.verification.json"
 jq -e '.details.quote_verified == true' "$WORK/request.json.verification.json" >/dev/null
-jq -e '.is_valid == true' "$WORK/request.json.verification.json" >/dev/null
-jq -e '.details.os_image_hash_verified == true' "$WORK/request.json.verification.json" >/dev/null
-jq -e '.details.event_log_verified == true' "$WORK/request.json.verification.json" >/dev/null
+if [[ "${TDX_ATTESTATION_VARIANT:-}" == legacy ]]; then
+  # A legacy boot is verified against the OS image, which this suite does not have,
+  # so the verifier must refuse it. The tdx_measurement document that the config also
+  # carries must not move it onto the lite path.
+  jq -e '.is_valid == false and (.reason | test("download image"; "i"))' "$WORK/request.json.verification.json" >/dev/null
+  echo '{"missing_os_image_refused":true}'
+else
+  jq -e '.is_valid == true' "$WORK/request.json.verification.json" >/dev/null
+  jq -e '.details.os_image_hash_verified == true' "$WORK/request.json.verification.json" >/dev/null
+  jq -e '.details.event_log_verified == true' "$WORK/request.json.verification.json" >/dev/null
+fi
 cp "$WORK/request.json.verification.json" "$WORK/development-root-verification.json"
 echo '{"development_root_accepted":true}'
 
@@ -263,7 +271,7 @@ if [[ ! -s "$WORK/request.json.verification.json" ]]; then
   exit 1
 fi
 cat "$WORK/request.json.verification.json"
-if (( PRODUCTION_VERIFIER_RC == 0 )) || ! jq -e '.is_valid == false' "$WORK/request.json.verification.json" >/dev/null; then
+if (( PRODUCTION_VERIFIER_RC == 0 )) || ! jq -e '.is_valid == false and .details.quote_verified == false' "$WORK/request.json.verification.json" >/dev/null; then
   cat "$WORK/production-verifier.log" >&2
   echo "simulator evidence unexpectedly passed production-root verification" >&2
   exit 1
