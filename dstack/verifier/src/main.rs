@@ -358,10 +358,10 @@ async fn verify_cert_os_image_hash(
 }
 
 fn remove_file_if_exists(path: &str) -> Result<()> {
-    match fs_err::remove_file(path) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
-        _ => Ok(()),
+    if fs_err::exists(path)? {
+        fs_err::remove_file(path)?;
     }
+    Ok(())
 }
 
 #[rocket::main]
