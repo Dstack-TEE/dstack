@@ -204,7 +204,7 @@ pub async fn serve(config: NetdConfig) -> Result<()> {
     info!(address = ?listener.local_addr()?, "netd listening");
     let policy = config.filter_policy();
     info!(
-        mode = ?policy.mode,
+        required = policy.requires_binding(),
         filter = %policy.filter,
         parameters = ?policy.parameters,
         "bridge filter policy"

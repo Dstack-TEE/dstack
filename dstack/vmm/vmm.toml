@@ -234,7 +234,7 @@ libvirt_uri = "qemu:///system"
 # this same file, which is the whole answer when netd and the VMM share one
 # vmm.toml. Set it explicitly when netd runs with a config that has no [cvm]
 # section: with neither, mode is "none" and netd builds unfiltered TAPs for any
-# caller.
+# caller that asks.
 #[netd.network_filter]
 #mode = "libvirt"
 #filter = "clean-traffic"
