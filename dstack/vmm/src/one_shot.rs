@@ -243,7 +243,7 @@ Compose file content (first 200 chars):
         .context("Failed to get app compose")?;
     let app_epoch = launch_app_epoch(&manifest, &config, &app_compose, &image.info).await?;
     let mr_config = vm_work_dir
-        .prepare_mr_config(&manifest, &config.cvm, &app_compose, app_epoch)
+        .prepare_mr_config(&manifest, &config.cvm, &app_compose, &image.info, app_epoch)
         .context("Failed to prepare mr_config")?;
     let sys_config_str = make_sys_config(
         &config,
@@ -275,7 +275,6 @@ Compose file content (first 200 chars):
         manifest: manifest.clone(),
         image,
         cid: one_shot_cid, // Avoid conflict with existing VMs
-        workdir: workdir_path.clone(),
         gateway_enabled: app_compose.gateway_enabled(),
     };
 

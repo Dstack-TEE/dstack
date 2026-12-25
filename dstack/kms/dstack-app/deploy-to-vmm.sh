@@ -102,7 +102,7 @@ GIT_REPOSITORY=https://github.com/Dstack-TEE/dstack.git
 GIT_REV=HEAD
 
 # The dstack OS image name to use for the KMS app
-OS_IMAGE=dstack-0.5.5
+OS_IMAGE=dstack-0.5.16
 
 # The dstack KMS image name to use for the KMS app
 KMS_IMAGE=dstacktee/dstack-kms@$LEGACY_KMS_IMAGE_DIGEST

@@ -1010,6 +1010,14 @@ impl RpcHandler {
         Ok(())
     }
 
+    fn validate_new_vm_image(&self, image: &str) -> Result<()> {
+        let image_dir = self.app.config.image.image_dir(image)?;
+        Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {image:?}"))?
+            .info
+            .ensure_accepts_new_seed()
+    }
+
     fn validate_env_image(
         &self,
         work_dir: &VmWorkDir,
@@ -1085,7 +1093,6 @@ impl VmmRpc for RpcHandler {
         self.validate_app_epoch_image(&manifest)?;
         let id = manifest.id.clone();
         info!(vm_id = %id, "create_vm RPC called");
-        let app_id = manifest.app_id.clone();
         let vm_work_dir = self.app.work_dir(&id)?;
         self.validate_env_image(
             &vm_work_dir,
@@ -1093,10 +1100,11 @@ impl VmmRpc for RpcHandler {
             &request.encrypted_env,
             &request.sealed_env,
         )?;
+        self.validate_new_vm_image(&manifest.image)?;
         vm_work_dir
             .put_manifest(&manifest)
             .context("Failed to write manifest")?;
-        let work_dir = self.prepare_work_dir(&id, &request, &app_id)?;
+        let work_dir = self.prepare_work_dir(&id, &request)?;
         if let Err(err) = vm_work_dir.set_started(!request.stopped) {
             warn!("Failed to set started: {}", err);
         }
@@ -3207,6 +3215,29 @@ mod tests {
                 "{err:#}"
             );
             assert!(!handler.app.config.run_path.exists());
+        }
+    }
+
+    #[test]
+    fn new_vms_require_an_image_that_accepts_a_stored_seed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = env_image_handler(tmp.path());
+        let metadata = handler.app.config.image.path.join("legacy/metadata.json");
+        for (version, supported) in [
+            ("", false),
+            ("0.5.5", false),
+            ("0.5.6", true),
+            ("0.5.6.1", true),
+            ("0.6.8", true),
+        ] {
+            let info =
+                serde_json::json!({"kernel": "kernel", "initrd": "initrd", "version": version});
+            fs::write(&metadata, info.to_string()).unwrap();
+            assert_eq!(
+                handler.validate_new_vm_image("legacy").is_ok(),
+                supported,
+                "{version}"
+            );
         }
     }
 

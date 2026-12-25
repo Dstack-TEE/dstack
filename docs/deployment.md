@@ -209,12 +209,12 @@ The OS image hash is in the `digest.txt` file inside the guest image tarball:
 
 ```bash
 # Extract hash from release tarball
-tar -xzf dstack-0.5.5.tar.gz
-cat dstack-0.5.5/digest.txt
-# Output: 0b327bcd642788b0517de3ff46d31ebd3847b6c64ea40bacde268bb9f1c8ec83
+tar -xzf dstack-0.5.16.tar.gz
+cat dstack-0.5.16/digest.txt
+# Output: f8b445756ada74ee11c01adde02064e846d718ee2c59f3ebaa741c9aa4369cc7
 ```
 
-Add `0x` prefix for the dstack-auth config: `0x0b327bcd...`
+Add `0x` prefix for the dstack-auth config: `0xf8b44575...`
 
 #### Deploy KMS CVM
 
@@ -235,8 +235,8 @@ VMM_RPC=http://127.0.0.1:9080
 AUTH_WEBHOOK_URL=http://10.0.2.2:3001
 KMS_RPC_ADDR=0.0.0.0:9201
 GUEST_AGENT_ADDR=127.0.0.1:9205
-OS_IMAGE=dstack-0.5.5
-IMAGE_DOWNLOAD_URL=https://github.com/Dstack-TEE/meta-dstack/releases/download/v0.5.5/dstack-0.5.5.tar.gz
+OS_IMAGE=dstack-0.5.16
+IMAGE_DOWNLOAD_URL=https://github.com/Dstack-TEE/meta-dstack/releases/download/v0.5.16/dstack-0.5.16.tar.gz
 ```
 
 Then run:
@@ -316,7 +316,7 @@ WG_ADDR=0.0.0.0:9202
 # Network settings
 SUBNET_INDEX=0
 ACME_STAGING=no  # Set to 'yes' for testing
-OS_IMAGE=dstack-0.5.5
+OS_IMAGE=dstack-0.5.16
 ```
 
 **Note on hex formats:**

@@ -65,6 +65,20 @@ impl ImageInfo {
     pub fn version(&self) -> Option<Version> {
         Version::parse(&self.version)
     }
+
+    /// Older guests take the seed the VMM stores before the first boot as a
+    /// sign that the data disk is already initialized, and fail to open it.
+    pub(crate) fn ensure_accepts_new_seed(&self) -> Result<()> {
+        const MIN_VERSION: Version = Version::new(0, 5, 6);
+        if self.version().is_none_or(|version| version < MIN_VERSION) {
+            bail!(
+                "image version {:?} does not support VMs without an instance ID seed; \
+                 use {MIN_VERSION} or later",
+                self.version
+            );
+        }
+        Ok(())
+    }
 }
 
 impl ImageInfo {

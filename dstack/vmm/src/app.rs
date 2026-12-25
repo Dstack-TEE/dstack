@@ -16,8 +16,7 @@ use bon::Builder;
 use dstack_kms_rpc::kms_client::KmsClient;
 use dstack_types::mr_config::MrConfigV3;
 use dstack_types::shared_filenames::{
-    APP_COMPOSE, ENCRYPTED_ENV, INSTANCE_INFO, SEALED_ENV, SYS_CONFIG, TEE_SIMULATOR_CONFIG,
-    USER_CONFIG,
+    APP_COMPOSE, ENCRYPTED_ENV, SEALED_ENV, SYS_CONFIG, TEE_SIMULATOR_CONFIG, USER_CONFIG,
 };
 use dstack_types::version::Version;
 use dstack_types::AppCompose;
@@ -448,7 +447,6 @@ impl App {
                 manifest,
                 image,
                 cid,
-                workdir: vm_work_dir.path().to_path_buf(),
                 gateway_enabled: app_compose.gateway_enabled(),
             };
             match states.get_mut(&vm_id) {
@@ -1451,7 +1449,6 @@ impl App {
                 manifest,
                 image,
                 cid,
-                workdir: vm_work_dir.path().to_path_buf(),
                 gateway_enabled: app_compose.gateway_enabled(),
             };
 
@@ -1584,7 +1581,6 @@ impl App {
             error!("Event body too large, skipping");
             return Ok(());
         }
-        // Persist outside the global state lock so disk I/O does not stall other VMs.
         let mut state = self.lock();
         let Some(vm) = state.vms.values_mut().find(|vm| vm.config.cid == cid) else {
             bail!("VM not found");
@@ -1628,10 +1624,14 @@ impl App {
                     tokio::spawn(async move { app.record_guest_power_off(&id).await });
                 }
             }
+            // Only the VMM writes `.instance_info`. Refuse sealing parameters
+            // so a sealing guest stops before it formats a disk it cannot
+            // unlock after a restart.
             "instance.info" => {
-                let workdir = VmWorkDir::new(vm.config.workdir.clone());
-                drop(state);
-                safe_write::safe_write(workdir.instance_info_path(), &body)?;
+                let report: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                if !report["snp_sealing"].is_null() || !report["tdx_sealing"].is_null() {
+                    bail!("persisting sealing parameters is not supported");
+                }
             }
             _ => error!("Guest reported unknown event: {event}"),
         }
@@ -1741,12 +1741,7 @@ impl App {
         Ok(self.config.run_path.join(id).join("shared"))
     }
 
-    pub(crate) fn prepare_work_dir(
-        &self,
-        id: &str,
-        req: &VmConfiguration,
-        app_id: &str,
-    ) -> Result<VmWorkDir> {
+    pub(crate) fn prepare_work_dir(&self, id: &str, req: &VmConfiguration) -> Result<VmWorkDir> {
         VmWorkDir::validate_env_update(&req.encrypted_env, &req.sealed_env)?;
         let work_dir = self.work_dir(id)?;
         let shared_dir = work_dir.join("shared");
@@ -1757,16 +1752,6 @@ impl App {
         if !req.user_config.is_empty() {
             fs::write(shared_dir.join(USER_CONFIG), &req.user_config)
                 .context("Failed to write user config")?;
-        }
-        if !app_id.is_empty() {
-            let instance_info = json!({
-                "app_id": app_id,
-            });
-            fs::write(
-                shared_dir.join(INSTANCE_INFO),
-                serde_json::to_string(&instance_info)?,
-            )
-            .context("Failed to write vm config")?;
         }
         Ok(work_dir)
     }
@@ -1792,8 +1777,10 @@ impl App {
         let app_compose = work_dir
             .app_compose()
             .context("Failed to get app compose")?;
+        let image_dir = cfg.image.image_dir(&manifest.image)?;
+        let image = ImageInfo::load(image_dir.join("metadata.json"))?;
         let mr_config = work_dir
-            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, app_epoch)
+            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, &image, app_epoch)
             .context("Failed to prepare mr_config")?;
         let sys_config_str = make_sys_config(
             cfg,
@@ -2767,7 +2754,6 @@ mod tests {
         }];
         let networks = app.runtime_networks(&manifest);
         let vm = VmConfig {
-            workdir: app.work_dir(id).unwrap().path().to_path_buf(),
             manifest,
             image: test_tdx_image(true),
             cid: 3,
@@ -2788,11 +2774,11 @@ mod tests {
             sealed_env: b"sealed".to_vec(),
             ..Default::default()
         };
-        let workdir = app.prepare_work_dir("vm-1", &request, "").unwrap();
+        let workdir = app.prepare_work_dir("vm-1", &request).unwrap();
         assert_eq!(fs::read(workdir.sealed_env_path()).unwrap(), b"sealed");
         assert!(!workdir.encrypted_env_path().exists());
         request.encrypted_env = b"legacy".to_vec();
-        assert!(app.prepare_work_dir("vm-2", &request, "").is_err());
+        assert!(app.prepare_work_dir("vm-2", &request).is_err());
         assert!(!app.work_dir("vm-2").unwrap().path().exists());
     }
 
@@ -2948,6 +2934,27 @@ mod tests {
         assert!(!marker.exists());
         shutdown.notify();
         server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn guest_instance_info_report_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        let (vm, _) = bridge_vm(&app, "vm-1");
+        let cid = vm.cid;
+        app.lock().vms.insert("vm-1".into(), VmState::new(vm));
+        let workdir = app.work_dir("vm-1").unwrap();
+        fs::create_dir_all(workdir.shared_dir()).unwrap();
+        let report = json!({"app_id": "44".repeat(20)}).to_string();
+        app.vm_event_report(cid, "instance.info", report).unwrap();
+        for field in ["snp_sealing", "tdx_sealing"] {
+            let sealing = json!({ field: {"version": 1} }).to_string();
+            assert!(app.vm_event_report(cid, "instance.info", sealing).is_err());
+        }
+        assert!(!workdir.instance_info_path().exists());
     }
 
     #[tokio::test]
@@ -3375,7 +3382,7 @@ mod tests {
             compose_file: r#"{"manifest_version":2,"name":"test","runner":"none"}"#.into(),
             ..Default::default()
         };
-        app.prepare_work_dir("vm-1", &request, "").unwrap();
+        app.prepare_work_dir("vm-1", &request).unwrap();
         (dir, app, vm)
     }
 
@@ -3622,7 +3629,7 @@ mod tests {
             compose_file: r#"{"manifest_version":2,"name":"test","runner":"none"}"#.into(),
             ..Default::default()
         };
-        app.prepare_work_dir("vm-1", &request, "").unwrap();
+        app.prepare_work_dir("vm-1", &request).unwrap();
         app.load_vm(workdir.path(), &Default::default(), false)
             .await
             .unwrap();
