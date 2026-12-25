@@ -9,6 +9,7 @@
 
 use anyhow::{Context, Result};
 use fs_err as fs;
+use rocket::listener::Endpoint;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -46,6 +47,15 @@ pub struct VmmInstanceInfo {
     pub version: String,
     /// Unix timestamp (seconds) when the instance started.
     pub started_at: u64,
+}
+
+/// `endpoint` as [`VmmInstanceInfo::address`] has it: a TCP address without a
+/// scheme, with brackets around an IPv6 host.
+pub fn listen_address(endpoint: &Endpoint) -> String {
+    match endpoint.tcp() {
+        Some(addr) => addr.to_string(),
+        None => endpoint.to_string(),
+    }
 }
 
 /// Handle that manages the lifecycle of a discovery registration file.
@@ -140,6 +150,24 @@ pub fn cleanup_stale_registrations() {
                 path.display()
             );
             let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_address_puts_brackets_around_an_ipv6_host() {
+        for (address, expected) in [
+            ("127.0.0.1:9080", "127.0.0.1:9080"),
+            ("[::1]:9080", "[::1]:9080"),
+            ("[::]:9080", "[::]:9080"),
+            ("unix:./vmm.sock", "unix:./vmm.sock"),
+        ] {
+            let endpoint: Endpoint = address.parse().unwrap();
+            assert_eq!(listen_address(&endpoint), expected);
         }
     }
 }
