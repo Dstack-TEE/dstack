@@ -3541,6 +3541,52 @@ mod tests {
     }
 
     #[test]
+    fn app_info_reads_the_first_identity_events_before_system_ready() {
+        let names = ["app-id", "compose-hash", "instance-id", "key-provider"];
+        // The payloads of these events, which both copies of the decoder must read alike.
+        let identity = |runtime_events: Vec<RuntimeEvent>| {
+            let attestation = Attestation {
+                quote: AttestationQuote::DstackTdx(TdxQuote {
+                    quote: include_bytes!("../tests/tdx_quote.bin").to_vec(),
+                    event_log: Vec::new(),
+                }),
+                runtime_events,
+                ..dummy_tdx_attestation([0; 64])
+            };
+            let [v1, legacy] = [
+                attestation.clone().into_v1().decode_app_info(false),
+                attestation.decode_app_info(false),
+            ]
+            .map(|info| {
+                let info = info.unwrap();
+                [
+                    info.app_id,
+                    info.compose_hash,
+                    info.instance_id,
+                    info.key_provider_info,
+                ]
+            });
+            assert_eq!(v1, legacy);
+            legacy
+        };
+        let events = |run: &str| {
+            names.map(|name| v1_event(name.into(), format!("{name} {run}").into_bytes()))
+        };
+        let payloads = |run| events(run).map(|event| event.payload);
+        let missing = names.map(|_| Vec::<u8>::new());
+        let ready = [v1_event("system-ready".into(), Vec::new())];
+
+        let twice = [events("1"), events("2")].concat();
+        assert_eq!(identity(twice), payloads("1"));
+        // Events after system-ready are the application's own.
+        let later = [&events("1")[..], &ready, &events("2")].concat();
+        assert_eq!(identity(later), payloads("1"));
+        let only_later = [&ready[..], &events("2")].concat();
+        assert_eq!(identity(only_later), missing);
+        assert_eq!(identity(Vec::new()), missing);
+    }
+
+    #[test]
     fn nitro_pcrs_from_verified_extracts_0_1_2_4() {
         let mut map = std::collections::BTreeMap::new();
         map.insert(0u16, vec![0xaa; 48]);
