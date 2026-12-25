@@ -232,7 +232,7 @@ echo "$RESPONSE" | jq -r '.tcb_info' | jq .
 | `rtmr1` | Kernel measurement — set by OVMF when loading bzImage |
 | `rtmr2` | Cmdline/initrd measurement — set by OVMF |
 | `rtmr3` | Application runtime measurement — set by tappd |
-| `compose_hash` | SHA-256 of the docker compose configuration |
+| `compose_hash` | SHA-256 of `app-compose.json` |
 | `os_image_hash` | SHA-256 of the guest OS image |
 | `event_log` | Array of detailed events for RTMR3 replay verification |
 
@@ -486,8 +486,8 @@ These are the standard events you'll see in the log:
 | Event | Description | What to verify |
 |-------|-------------|----------------|
 | `system-preparing` | System initialization marker | Always present |
-| `app-id` | Application identifier | Should match your app name |
-| `compose-hash` | SHA-256 of docker compose config | Should match `tcb_info.compose_hash` |
+| `app-id` | Application ID (20 bytes) | Should match your app ID |
+| `compose-hash` | SHA-256 of `app-compose.json` | Should match `tcb_info.compose_hash` |
 | `init-script-hash` | SHA-256 of one init script; repeated in configured order (maximum 5) | Should match the independently approved script bytes |
 | `gpu-policy-hash` | SHA-256 of the JCS-canonicalized GPU policy (default `{}`) | Should match the expected `requirements.gpu_policy` digest |
 | `instance-id` | Unique instance identifier | Should match `instance_id` from response |

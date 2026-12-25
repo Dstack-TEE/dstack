@@ -13,7 +13,8 @@ CVMs running in dstack support three boot modes:
 - Generates ephemeral app keys on startup
 - No persistent disk state
 - No external key provider required
-- `app-id` must equal `compose-hash`
+- `app-id` defaults to the first 20 bytes of `compose-hash`, but the deployer can
+  set another one, so [verify both](../../docs/security/cvm-boundaries.md#instance-info)
 - `key-provider` in RTMR: `{"name": "none", "id": ""}`
 
 #### Local-Key-Provider Mode
@@ -21,7 +22,7 @@ CVMs running in dstack support three boot modes:
 - Maintains persistent disk state
 - Validates key provider via SGX quote
 - `key-provider` in RTMR: `{"name": "local-sgx", "id": "<sgx mrenclave>"}`
-- `app-id` must equal `compose-hash`
+- `app-id` as in Non-KMS Mode
 
 #### KMS Mode
 - Enables flexible `app-id` validation in KMS

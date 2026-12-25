@@ -196,7 +196,7 @@ dstack implements layered verification from platform hardware to application ide
 │  └── Freshness binding: challenge, report_data, nonce, or key    │
 ├─────────────────────────────────────────────────────────────────┤
 │  dstack launch event log                                        │
-│  ├── compose-hash: SHA256 of your docker-compose                │
+│  ├── compose-hash: SHA256 of your app-compose.json              │
 │  ├── instance-id: Unique per deployment                         │
 │  └── key-provider: KMS root CA public key                       │
 └─────────────────────────────────────────────────────────────────┘
@@ -268,7 +268,7 @@ Use this checklist to verify a workload running in a dstack CVM.
 - [ ] OS image hash is whitelisted (if using governance)
 
 **Application verification:**
-- [ ] compose-hash matches your docker-compose
+- [ ] compose-hash is the SHA-256 of your app-compose.json
 - [ ] All images use SHA256 digests (no mutable tags)
 - [ ] Launch event log replays correctly (RTMR3 on TDX-family platforms, PCR14 on AWS NitroTPM)
 - [ ] Config commitment matches the expected app/config target (on AWS: PCR14 replay; PCR8 is an optional shortcut — see the [AWS verifier runbook](../aws-ec2-production-verifier-runbook.md))
