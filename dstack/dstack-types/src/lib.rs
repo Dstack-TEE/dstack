@@ -489,11 +489,11 @@ pub struct Requirements {
     /// field is parsed and measured as the default empty policy `{}`.
     ///
     /// Its original JSON value is JCS-canonicalized and its SHA-256 digest is
-    /// emitted as the `gpu-policy-hash` launch event immediately after
-    /// `compose-hash`. When the field is absent, `{}` is measured. An explicitly
-    /// present default-valued field remains part of the raw measurement.
-    /// Rego receives an empty claims array when no GPU attestation is produced,
-    /// allowing applications to enforce an expected GPU count.
+    /// emitted as the `gpu-policy-hash` launch event, right after `compose-hash`
+    /// and any `init-script-hash` events. When the field is absent, `{}` is
+    /// measured. An explicitly present default-valued field remains part of the raw
+    /// measurement. Rego receives an empty claims array when no GPU attestation is
+    /// produced, allowing applications to enforce an expected GPU count.
     #[serde(default, skip_serializing_if = "GpuPolicy::is_default")]
     pub gpu_policy: GpuPolicy,
     /// Whether the gateway should gate this app's traffic on its health, i.e.
