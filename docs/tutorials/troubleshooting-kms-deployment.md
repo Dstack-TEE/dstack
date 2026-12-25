@@ -123,7 +123,11 @@ cp ~/dstack/dstack/kms/auth-eth/{index.ts,package.json,bun.lock} ~/kms-deploymen
 ### Invalid TOML syntax
 
 ```
-Error: invalid TOML
+Error: failed to load config file /etc/kms/kms.toml: TOML parse error at line 38, column 29
+   |
+38 | url = "http://127.0.0.1:9200
+   |                             ^
+invalid basic string
 ```
 
 Validate your configuration:

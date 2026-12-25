@@ -29,7 +29,7 @@ Build and run from the workspace root:
 
 ```bash
 cargo build --release -p dstack-gateway
-sudo ./target/release/dstack-gateway -c gateway.toml
+sudo ./target/release/dstack-gateway -c gateway/gateway.toml
 ```
 
 The gateway needs `CAP_NET_ADMIN` to manage its WireGuard interface, hence
