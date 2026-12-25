@@ -63,7 +63,7 @@ Download the `dstack-cloud` CLI:
 ```bash
 # Clone the repository (temporary until packaged release)
 git clone https://github.com/Dstack-TEE/dstack.git
-export PATH="$PATH:$(pwd)/dstack/scripts/bin"
+export PATH="$PATH:$(pwd)/dstack/dstack/scripts/bin"
 ```
 
 Verify the installation:
