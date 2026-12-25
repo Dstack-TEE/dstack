@@ -245,8 +245,8 @@ product family's CRL from it. An operator can set an AMD-KDS-compatible mirror
 or cache, which must also serve `<product>/crl`:
 
 ```toml
-[core]
-amd_kds_base_url = "https://mirror.example.com/vcek/v1"
+[core.attestation.urls]
+amd_kds = "https://mirror.example.com/vcek/v1"
 ```
 
 Leave the value empty to use the built-in default. A custom endpoint is part of
