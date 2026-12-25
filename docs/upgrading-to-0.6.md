@@ -272,9 +272,10 @@ during the rollout and finish it promptly. Configuration changes:
   guest agent no longer starts.
 - A certificate configured in `[core.proxy]` is ignored. Install it with
   `Admin.ImportCert` instead (see [dstack-gateway.md](./dstack-gateway.md)).
-- `core.pccs_url` and `PCCS_URL` are ignored, as in the KMS. Set `pccs` in
-  `[core.attestation.urls]`; for the Gateway image, in a file mounted at
-  `/etc/gateway/gateway.toml`.
+- `core.pccs_url` and `PCCS_URL` are ignored, as in the KMS. The standard compose
+  file passed the VMM's `cvm.pccs_url` as `PCCS_URL`, so a Gateway that used it
+  needs the setting too. Set `pccs` in `[core.attestation.urls]`; for the Gateway
+  image, in a file mounted at `/etc/gateway/gateway.toml`.
 
 ### VMM hosts
 
