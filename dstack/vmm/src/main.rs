@@ -7,7 +7,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{anyhow, Context, Result};
 use app::App;
 use clap::{Args as ClapArgs, Parser, Subcommand};
-use config::{Config, NetdConfig};
+use config::{AuthConfig, Config, NetdConfig};
 use dstack_api_auth::{Authenticator, HttpAuthConfig, HttpAuthFairing};
 use guest_api_service::GuestApiHandler;
 use host_api_service::HostApiHandler;
@@ -333,6 +333,13 @@ async fn run_netd_command(config: &NetdConfig, command: &NetdCommand) -> Result<
     }
 }
 
+/// Whether credentials are configured that do nothing because the login is off.
+fn ignores_credentials(auth: &AuthConfig) -> bool {
+    let has_credentials = auth.tokens.iter().any(|token| !token.is_empty())
+        || !auth.htpasswd_file.as_os_str().is_empty();
+    !auth.enabled && has_credentials
+}
+
 #[rocket::main]
 async fn main() -> Result<()> {
     {
@@ -483,6 +490,12 @@ async fn main() -> Result<()> {
     if config.auth.enabled && !config.auth.htpasswd_file.as_os_str().is_empty() {
         api_auth = api_auth.with_htpasswd_file(&config.auth.htpasswd_file)?;
     }
+    if ignores_credentials(&config.auth) {
+        warn!(
+            "`[auth]` configures credentials, but with `enabled = false` they are ignored and the \
+             management API accepts requests without them. set `enabled = true` to require them."
+        );
+    }
     if !config.auth.enabled && listen_tcp_public {
         warn!(
             "the management API is bound to a non-loopback address ({listen_address}) with \
@@ -520,4 +533,26 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_ignored_only_beside_a_disabled_login() {
+        let ignores = |enabled, tokens: &[&str], htpasswd_file: &str| {
+            ignores_credentials(&AuthConfig {
+                enabled,
+                tokens: tokens.iter().map(|token| token.to_string()).collect(),
+                htpasswd_file: htpasswd_file.into(),
+            })
+        };
+        assert!(ignores(false, &["secret"], ""));
+        assert!(ignores(false, &[], "/etc/dstack/admin.htpasswd"));
+        // The shipped default, an empty token, and a login that is on.
+        assert!(!ignores(false, &[], ""));
+        assert!(!ignores(false, &[""], ""));
+        assert!(!ignores(true, &["secret"], "/etc/dstack/admin.htpasswd"));
+    }
 }
