@@ -9,11 +9,13 @@ use std::{fmt, sync::Arc, time::Duration};
 use anyhow::{bail, Context, Result};
 use moka::future::Cache;
 use sev::firmware::guest::AttestationReport;
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::{
-    amd_snp_product_candidates_for_report, collateral_unavailable, decode_amd_snp_report,
-    ensure_report_data, parse_certificate, verify_amd_snp_attestation_with_cert_chain,
-    AmdSnpProduct, AmdSnpTcbVersion, CertBytes, CertEncoding, CollateralUnavailable, QuoteVerifier,
+    amd_snp_product_candidates_for_report, certificate_der, collateral_unavailable,
+    decode_amd_snp_report, ensure_report_data, parse_certificate,
+    verify_amd_snp_attestation_with_cert_chain, verify_certificate_signature, AmdSnpProduct,
+    AmdSnpTcbVersion, CertBytes, CertEncoding, CollateralUnavailable, QuoteVerifier,
     VerifiedAmdSnpReport, AMD_KDS_DEFAULT_BASE_URL,
 };
 
@@ -24,8 +26,9 @@ const AMD_KDS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const AMD_KDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const AMD_KDS_CA_CACHE_CAPACITY: u64 = 16;
 const AMD_KDS_VCEK_CACHE_CAPACITY: u64 = 1024;
-/// AMD reissues each CRL every few weeks; refetch well within that.
-const AMD_KDS_CRL_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// AMD reissues each CRL every few weeks; refetch well within that. The
+/// certificate chain shares the expiry, so that a replaced ASK is dropped.
+const AMD_KDS_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Preserve typed causes when a coalesced cache initialization fails.
 #[derive(Debug)]
@@ -132,6 +135,8 @@ struct AmdKdsCaCacheKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AmdKdsVcekCacheKey {
     product: AmdSnpProduct,
+    /// A VCEK is only good for the ASK that signed it.
+    ask: CertBytes,
     chip_id: [u8; 64],
     tcb: AmdSnpTcbVersion,
 }
@@ -151,7 +156,11 @@ impl AmdKdsClient {
     }
 
     pub fn with_base_url(base_url: impl AsRef<str>) -> Result<Self> {
-        let base_url = normalize_amd_kds_base_url(base_url.as_ref())?;
+        Self::with_cache_ttl(base_url.as_ref(), AMD_KDS_CACHE_TTL)
+    }
+
+    fn with_cache_ttl(base_url: &str, ttl: Duration) -> Result<Self> {
+        let base_url = normalize_amd_kds_base_url(base_url)?;
         let http_client = reqwest::Client::builder()
             .connect_timeout(AMD_KDS_CONNECT_TIMEOUT)
             .timeout(AMD_KDS_REQUEST_TIMEOUT)
@@ -160,11 +169,14 @@ impl AmdKdsClient {
         Ok(Self {
             base_url,
             http_client,
-            ca_cache: Cache::new(AMD_KDS_CA_CACHE_CAPACITY),
+            ca_cache: Cache::builder()
+                .max_capacity(AMD_KDS_CA_CACHE_CAPACITY)
+                .time_to_live(ttl)
+                .build(),
             vcek_cache: Cache::new(AMD_KDS_VCEK_CACHE_CAPACITY),
             crl_cache: Cache::builder()
                 .max_capacity(AMD_KDS_CA_CACHE_CAPACITY)
-                .time_to_live(AMD_KDS_CRL_CACHE_TTL)
+                .time_to_live(ttl)
                 .build(),
         })
     }
@@ -184,7 +196,7 @@ impl AmdKdsClient {
                 .context("amd sev-snp chip_id too short")?,
         );
         let vcek = self
-            .fetch_vcek(product, &chip_id, report.reported_tcb.into())
+            .fetch_vcek(product, &ask, &chip_id, report.reported_tcb.into())
             .await?;
         Ok(AmdKdsCollateral { ark, ask, vcek })
     }
@@ -223,11 +235,13 @@ impl AmdKdsClient {
     async fn fetch_vcek(
         &self,
         product: AmdSnpProduct,
+        ask: &CertBytes,
         chip_id: &[u8; 64],
         tcb: AmdSnpTcbVersion,
     ) -> Result<CertBytes> {
         let key = AmdKdsVcekCacheKey {
             product,
+            ask: ask.clone(),
             chip_id: *chip_id,
             tcb,
         };
@@ -239,6 +253,7 @@ impl AmdKdsClient {
                     encoding: CertEncoding::Der,
                 };
                 parse_certificate(&vcek, "vcek")
+                    .and_then(|_| verify_vcek_signature(ask, &vcek))
                     .map_err(|err| CollateralUnavailable::unusable(product, "vcek", err))?;
                 Ok::<_, anyhow::Error>(vcek)
             })
@@ -264,6 +279,15 @@ impl AmdKdsClient {
         .await;
         result.map_err(|err| CollateralUnavailable(err).into())
     }
+}
+
+/// Keeps a VCEK of a replaced ASK out of the cache. Verification still checks the
+/// whole chain.
+fn verify_vcek_signature(ask: &CertBytes, vcek: &CertBytes) -> Result<()> {
+    let vcek_der = certificate_der(vcek)?;
+    let (_, vcek) = X509Certificate::from_der(&vcek_der).context("failed to parse VCEK X.509")?;
+    verify_certificate_signature(&certificate_der(ask)?, &vcek)
+        .context("VCEK is not signed by the ASK")
 }
 
 fn normalize_amd_kds_base_url(base_url: &str) -> Result<String> {
