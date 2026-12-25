@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   firmware update that raises the TCB now changes the key; migrate state off
   these CVMs before such an update.
 
+### Changed
+
+- guest: with storage encryption on, `requirements.ephemeral_data_disk`
+  encrypts the data disk with a random per-boot key instead of the app's disk
+  key, and a boot that turns the option off initializes the disk again. A disk
+  last formatted by 0.6.3 to 0.6.8 still opens with its old data; boot this
+  release once with the option on before turning it off.
+
 ## [0.6.8] - 2026-12-10
 
 ### Upgrade notes

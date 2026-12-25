@@ -396,8 +396,9 @@ where
     Ok(state)
 }
 
-/// Set by luksFormat and cleared once the filesystem exists, so a disk still
-/// carrying it was interrupted mid-initialization and holds no data.
+/// Set by luksFormat and cleared once the filesystem exists, except on an
+/// ephemeral disk. A disk still carrying it holds no data to keep: its
+/// initialization was interrupted, or its random key is gone.
 pub(super) const LUKS_INITIALIZING_LABEL: &str = "dstack-initializing";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -947,6 +948,19 @@ async fn test_luks_epoch_zero_disk_is_left_untouched() {
     disk.sync("k0", (0, 0), None).await.unwrap();
     assert_eq!(disk.state(), unchanged);
     assert_eq!(unchanged.token_keyslot, None);
+}
+
+#[test]
+fn test_luks_initializing_label_is_detected() {
+    let Some(disk) = TestDisk::new("random", None) else {
+        return;
+    };
+    assert!(!disk.state().initializing);
+    let status = cryptsetup(&["config", "--label", LUKS_INITIALIZING_LABEL], &disk.image)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(disk.state().initializing);
 }
 
 #[test]
