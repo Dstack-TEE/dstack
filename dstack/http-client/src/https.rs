@@ -7,12 +7,20 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{self, Poll};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use hickory_resolver::{config::LookupIpStrategy, net::NetError, TokioResolver};
+use hickory_resolver::{
+    config::LookupIpStrategy,
+    lookup_ip::LookupIp,
+    net::NetError,
+    proto::{
+        op::Query,
+        rr::{self, RecordType},
+    },
+    Hosts, TokioResolver,
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1::{self, SendRequest};
@@ -24,7 +32,7 @@ use hyper_util::client::legacy::{
 };
 use hyper_util::rt::TokioExecutor;
 use rustls::NamedGroup;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 use tower_service::Service;
 
 /// A non-success HTTP status, kept as a typed error in the chain so a caller
@@ -70,23 +78,27 @@ async fn within<T>(
 /// Resolves names without blocking a thread, unlike hyper's default, which runs
 /// `getaddrinfo` on one that a timeout cannot stop.
 ///
-/// The system configuration is read on the first lookup, so an IP address needs none.
-#[derive(Clone, Default)]
-struct DnsResolver(Arc<OnceCell<TokioResolver>>);
+/// Like `getaddrinfo`, it reads the system configuration on every lookup and caches
+/// nothing, so that a client kept for long follows its peers to new addresses.
+#[derive(Clone)]
+struct DnsResolver;
 
-impl DnsResolver {
-    async fn lookup(&self, name: &str) -> Result<Vec<SocketAddr>, NetError> {
-        let resolver = self
-            .0
-            .get_or_try_init(|| async {
-                let mut builder = TokioResolver::builder_tokio()?;
-                builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
-                builder.build()
-            })
-            .await?;
-        let ips = resolver.lookup_ip(name).await?;
-        Ok(ips.iter().map(|ip| SocketAddr::new(ip, 0)).collect())
+async fn resolve(hosts: Hosts, name: &str) -> Result<Vec<SocketAddr>, NetError> {
+    // Unlike the utf8 and default parsers, this one takes underscores.
+    let name = rr::Name::from_ascii(name)?;
+    // The resolver would look for each address family in hosts by itself, and ask DNS
+    // for one that the entry leaves out.
+    let mut ips: Vec<_> = [RecordType::AAAA, RecordType::A]
+        .into_iter()
+        .filter_map(|family| hosts.lookup_static_host(&Query::query(name.clone(), family)))
+        .flat_map(LookupIp::from)
+        .collect();
+    if ips.is_empty() {
+        let mut builder = TokioResolver::builder_tokio()?;
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
+        ips = builder.build()?.lookup_ip(name).await?.iter().collect();
     }
+    Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect())
 }
 
 impl Service<Name> for DnsResolver {
@@ -99,8 +111,10 @@ impl Service<Name> for DnsResolver {
     }
 
     fn call(&mut self, name: Name) -> Self::Future {
-        let resolver = self.clone();
-        Box::pin(async move { Ok(resolver.lookup(name.as_str()).await?.into_iter()) })
+        Box::pin(async move {
+            let hosts = Hosts::from_system().unwrap_or_default();
+            Ok(resolve(hosts, name.as_str()).await?.into_iter())
+        })
     }
 }
 
@@ -117,7 +131,7 @@ impl HttpsClient {
     /// `timeout` bounds one whole exchange (connect, request, response body); hyper's
     /// client has none.
     pub fn new(tls_config: rustls::ClientConfig, timeout: Duration) -> Self {
-        let mut http = HttpConnector::new_with_resolver(DnsResolver::default());
+        let mut http = HttpConnector::new_with_resolver(DnsResolver);
         http.enforce_http(false);
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
@@ -251,10 +265,16 @@ impl HttpsConnection {
 mod tests {
     use super::*;
 
+    /// A hosts entry is the whole answer: a peer pinned to an IPv4 address must not be
+    /// reached at the IPv6 address DNS has for the name.
     #[tokio::test]
-    async fn names_are_resolved() {
-        let addresses = DnsResolver::default().lookup("localhost").await.unwrap();
-        assert!(!addresses.is_empty() && addresses.iter().all(|a| a.ip().is_loopback()));
+    async fn a_hosts_entry_overrides_dns_for_both_address_families() {
+        let mut hosts = Hosts::default();
+        hosts
+            .read_hosts_conf(&b"10.0.0.1 example.com\n"[..])
+            .unwrap();
+        let found = resolve(hosts, "example.com").await.unwrap();
+        assert_eq!(found, ["10.0.0.1:0".parse().unwrap()]);
     }
 
     #[test]
