@@ -45,6 +45,7 @@ tpm-attest.workspace = true
 sev-snp-attest.workspace = true
 tpm2.workspace = true
 tpm-qvl = { workspace = true, features = ["crl-download"] }
+http-client = { workspace = true, features = ["https", "prpc"] }
 host-api = { workspace = true, features = ["client"] }
 key-provider-client.workspace = true
 guest-api.workspace = true

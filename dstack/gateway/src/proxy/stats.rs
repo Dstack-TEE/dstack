@@ -19,6 +19,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dstack_gateway_rpc::ProxyAccelStatus;
+use http_client::https::is_post_quantum;
 use tokio_rustls::rustls::NamedGroup;
 
 use crate::config::{EngageAfter, ProxyConfig};
@@ -93,19 +94,6 @@ pub(crate) fn record_key_exchange(group: Option<NamedGroup>) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-fn is_post_quantum(group: Option<NamedGroup>) -> bool {
-    matches!(
-        group,
-        Some(
-            NamedGroup::X25519MLKEM768
-                | NamedGroup::secp256r1MLKEM768
-                | NamedGroup::MLKEM512
-                | NamedGroup::MLKEM768
-                | NamedGroup::MLKEM1024
-        )
-    )
-}
-
 /// `(post_quantum, classical)` handshake counts since start.
 pub(crate) fn key_exchanges() -> (u64, u64) {
     (
@@ -175,24 +163,5 @@ mod tests {
         // once it is on, the gate is the useful thing to report.
         let gate = EngageAfter::default();
         assert_eq!(describe_ktls(Some(&gate), true), "immediate");
-    }
-
-    #[test]
-    fn only_groups_with_ml_kem_count_as_post_quantum() {
-        for group in [
-            NamedGroup::X25519MLKEM768,
-            NamedGroup::secp256r1MLKEM768,
-            NamedGroup::MLKEM768,
-        ] {
-            assert!(is_post_quantum(Some(group)), "{group:?}");
-        }
-        for group in [
-            NamedGroup::X25519,
-            NamedGroup::secp256r1,
-            NamedGroup::secp384r1,
-        ] {
-            assert!(!is_post_quantum(Some(group)), "{group:?}");
-        }
-        assert!(!is_post_quantum(None));
     }
 }

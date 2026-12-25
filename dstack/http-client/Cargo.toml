@@ -22,7 +22,7 @@ prpc = { workspace = true, optional = true }
 reqwest.workspace = true
 rustls = { workspace = true, optional = true }
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 tokio-vsock.workspace = true
 tower-service = "0.3.3"
 

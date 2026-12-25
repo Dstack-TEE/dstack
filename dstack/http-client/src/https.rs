@@ -10,10 +10,14 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::{Request, Response};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper::{Request, Response, Uri};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder, MaybeHttpsStream};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
+use rustls::NamedGroup;
+use tokio::sync::Mutex;
+use tower_service::Service;
 
 /// A non-success HTTP status, kept as a typed error in the chain so a caller
 /// can react to a specific code. The gateway's sync path needs to tell an HTTP
@@ -59,6 +63,7 @@ async fn within<T>(
 /// during the TLS handshake, before any application data is sent.
 #[derive(Clone)]
 pub struct HttpsClient {
+    connector: HttpsConnector<HttpConnector>,
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     timeout: Duration,
 }
@@ -73,7 +78,8 @@ impl HttpsClient {
             .enable_http1()
             .build();
         Self {
-            client: Client::builder(TokioExecutor::new()).build(connector),
+            client: Client::builder(TokioExecutor::new()).build(connector.clone()),
+            connector,
             timeout,
         }
     }
@@ -103,5 +109,117 @@ impl HttpsClient {
             read_body_bounded(response.into_body(), max_response_bytes).await
         })
         .await
+    }
+
+    /// Open one connection to the server at `base_url`, for a caller that decides what to
+    /// send by what its TLS handshake negotiated.
+    pub async fn connect(&self, base_url: &str) -> Result<HttpsConnection> {
+        let base: Uri = base_url.parse().context("invalid URL")?;
+        let authority = base.authority().context("the URL has no host")?.to_string();
+        let mut connector = self.connector.clone();
+        within(self.timeout, base_url, async {
+            let stream = connector
+                .call(base.clone())
+                .await
+                .map_err(|err| anyhow::anyhow!(err))
+                .with_context(|| format!("failed to connect to {base_url}"))?;
+            let MaybeHttpsStream::Https(tls) = &stream else {
+                bail!("the connection to {base_url} is not over TLS");
+            };
+            let key_exchange = tls.inner().get_ref().1.negotiated_key_exchange_group();
+            let post_quantum = is_post_quantum(key_exchange.map(|group| group.name()));
+            let (sender, connection) = http1::handshake(stream).await?;
+            tokio::spawn(connection);
+            Ok(HttpsConnection {
+                sender: Mutex::new(sender),
+                base_path: base.path().trim_end_matches('/').to_string(),
+                authority,
+                post_quantum,
+                timeout: self.timeout,
+            })
+        })
+        .await
+    }
+}
+
+/// Whether a key exchange group includes ML-KEM.
+pub fn is_post_quantum(group: Option<NamedGroup>) -> bool {
+    matches!(
+        group,
+        Some(
+            NamedGroup::X25519MLKEM768
+                | NamedGroup::secp256r1MLKEM768
+                | NamedGroup::MLKEM512
+                | NamedGroup::MLKEM768
+                | NamedGroup::MLKEM1024
+        )
+    )
+}
+
+/// One HTTPS connection, never replaced by another: once it closes, requests fail.
+pub struct HttpsConnection {
+    sender: Mutex<SendRequest<Full<Bytes>>>,
+    base_path: String,
+    authority: String,
+    post_quantum: bool,
+    timeout: Duration,
+}
+
+impl HttpsConnection {
+    /// Whether the TLS handshake used a post-quantum key exchange. An attacker on the path
+    /// cannot turn that into false: a handshake it tampers with does not complete.
+    pub fn is_post_quantum(&self) -> bool {
+        self.post_quantum
+    }
+
+    /// Send a POST request and return the status and body of the response, refusing a body
+    /// larger than `max_response_bytes`.
+    pub async fn post(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        max_response_bytes: usize,
+    ) -> Result<(u16, Bytes)> {
+        let path = format!("{}/{path}", self.base_path);
+        let request = Request::post(&path)
+            .header("host", &self.authority)
+            .body(Full::new(Bytes::from(body)))
+            .context("failed to build request")?;
+        within(self.timeout, &path, async {
+            let mut sender = self.sender.lock().await;
+            sender.ready().await.context("the connection is closed")?;
+            let response = sender
+                .send_request(request)
+                .await
+                .with_context(|| format!("failed to send request to {path}"))?;
+            let status = response.status().as_u16();
+            let body = read_body_bounded(response.into_body(), max_response_bytes).await?;
+            Ok((status, body))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_groups_with_ml_kem_count_as_post_quantum() {
+        for group in [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::secp256r1MLKEM768,
+            NamedGroup::MLKEM768,
+        ] {
+            assert!(is_post_quantum(Some(group)), "{group:?}");
+        }
+        for group in [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ] {
+            assert!(!is_post_quantum(Some(group)), "{group:?}");
+        }
+        assert!(!is_post_quantum(None));
     }
 }
