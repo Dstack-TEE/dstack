@@ -382,5 +382,5 @@ mod tests {
 mod gcp_ak;
 pub use gcp_ak::{
     create_quote_with_gcp_ak, create_quote_with_gcp_ak_algo, gcp_nv_index, load_gcp_ak_ecc,
-    load_gcp_ak_rsa, KeyAlgorithm,
+    load_gcp_ak_rsa, load_gcp_identity_ak, KeyAlgorithm,
 };

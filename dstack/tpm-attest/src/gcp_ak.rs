@@ -48,9 +48,11 @@ pub struct LoadedAk {
 /// 2. Creates a primary key under Endorsement hierarchy with the template
 /// 3. TPM deterministically recreates the same key pair (same template + same parent)
 pub fn load_gcp_ak_ecc(tcti_path: Option<&str>) -> Result<LoadedAk> {
-    debug!("loading GCP pre-provisioned ECC AK...");
+    load_ak_ecc(TpmContext::new(tcti_path)?)
+}
 
-    let mut context = TpmContext::new(tcti_path)?;
+fn load_ak_ecc(mut context: TpmContext) -> Result<LoadedAk> {
+    debug!("loading GCP pre-provisioned ECC AK...");
 
     // Read AK template from NV
     let template_bytes = context
@@ -86,9 +88,11 @@ pub fn load_gcp_ak_ecc(tcti_path: Option<&str>) -> Result<LoadedAk> {
 /// 2. Creates a primary key under Endorsement hierarchy with the template
 /// 3. TPM deterministically recreates the same key pair (same template + same parent)
 pub fn load_gcp_ak_rsa(tcti_path: Option<&str>) -> Result<LoadedAk> {
-    debug!("loading GCP pre-provisioned RSA AK...");
+    load_ak_rsa(TpmContext::new(tcti_path)?)
+}
 
-    let mut context = TpmContext::new(tcti_path)?;
+fn load_ak_rsa(mut context: TpmContext) -> Result<LoadedAk> {
+    debug!("loading GCP pre-provisioned RSA AK...");
 
     // Read AK template from NV
     let template_bytes = context
@@ -115,6 +119,21 @@ pub fn load_gcp_ak_rsa(tcti_path: Option<&str>) -> Result<LoadedAk> {
         cert_nv_index: gcp_nv_index::AK_RSA_CERT,
         pub_area,
     })
+}
+
+/// Load the AK that identifies this VM: the ECC AK, or the RSA AK on a vTPM that
+/// has no ECC AK.
+///
+/// Unlike for a quote, the RSA AK must not stand in for an ECC AK that fails to
+/// load. The instance id is derived from this key and the disk key from the
+/// instance id, so a disk encrypted in such a boot would stay locked in every
+/// boot that loads the ECC AK.
+pub fn load_gcp_identity_ak(mut context: TpmContext) -> Result<LoadedAk> {
+    if context.nv_exists(gcp_nv_index::AK_ECC_TEMPLATE)? {
+        load_ak_ecc(context).context("failed to load ECC AK")
+    } else {
+        load_ak_rsa(context).context("failed to load RSA AK")
+    }
 }
 
 /// Key algorithm preference for quote generation
@@ -263,4 +282,104 @@ pub fn create_quote_with_gcp_ak_algo(
         platform,
         event_log,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read, Write};
+
+    use tpm2::{
+        CommandBuffer, Marshal as _, Tpm2bNvPublic, TpmCc, TpmResponse, TpmSt, TpmaNv, TpmsNvPublic,
+    };
+
+    use super::gcp_nv_index::{AK_ECC_TEMPLATE, AK_RSA_TEMPLATE};
+    use super::*;
+
+    const BOTH: &[u32] = &[AK_ECC_TEMPLATE, AK_RSA_TEMPLATE];
+
+    /// A vTPM with these AK templates. The content of a template is its NV
+    /// index, and so is the public area of the AK created from it.
+    struct Vtpm {
+        templates: &'static [u32],
+        /// The command it refuses for the ECC AK.
+        refused: Option<TpmCc>,
+        response: Cursor<Vec<u8>>,
+    }
+
+    impl Vtpm {
+        fn execute(&self, command: &[u8]) -> TpmResponse {
+            let error = |response_code| TpmResponse {
+                tag: TpmSt::NoSessions,
+                response_code,
+                data: vec![],
+            };
+            let is = |code: TpmCc| command[6..10] == code.to_u32().to_be_bytes();
+            let names = |index: &&u32| command.windows(4).any(|word| word == index.to_be_bytes());
+            let Some(&index) = self.templates.iter().find(names) else {
+                return error(0x18b); // TPM_RC_HANDLE for handle 1
+            };
+            if index == AK_ECC_TEMPLATE && self.refused.is_some_and(is) {
+                return error(0x902); // TPM_RC_OBJECT_MEMORY
+            }
+            let mut data = CommandBuffer::new();
+            if is(TpmCc::NvReadPublic) {
+                let nv_public = TpmsNvPublic::new(index, 4, TpmaNv(TpmaNv::WRITTEN));
+                Tpm2bNvPublic { nv_public }.marshal(&mut data);
+                data.put_tpm2b(b"name");
+            } else {
+                if is(TpmCc::CreatePrimary) {
+                    data.put_u32(0x8000_0000); // the handle of the key
+                }
+                data.put_u32(6); // the size of the parameters
+                data.put_tpm2b(&index.to_be_bytes());
+            }
+            TpmResponse {
+                tag: TpmSt::Sessions,
+                response_code: 0,
+                data: data.into_vec(),
+            }
+        }
+    }
+
+    impl Write for Vtpm {
+        fn write(&mut self, command: &[u8]) -> std::io::Result<usize> {
+            self.response = Cursor::new(self.execute(command).to_bytes());
+            Ok(command.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Vtpm {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.response.read(buf)
+        }
+    }
+
+    fn identity(templates: &'static [u32], refused: Option<TpmCc>) -> Result<Vec<u8>> {
+        let vtpm = Vtpm {
+            templates,
+            refused,
+            response: Cursor::default(),
+        };
+        let ak = load_gcp_identity_ak(TpmContext::from_stream(vtpm, "vtpm"))?;
+        Ok(ak.pub_area)
+    }
+
+    #[test]
+    fn the_rsa_ak_identifies_only_a_vtpm_without_an_ecc_ak() {
+        let ecc = identity(BOTH, None).unwrap();
+        assert_eq!(ecc, AK_ECC_TEMPLATE.to_be_bytes());
+        let rsa = identity(&[AK_RSA_TEMPLATE], None).unwrap();
+        assert_eq!(rsa, AK_RSA_TEMPLATE.to_be_bytes());
+    }
+
+    #[test]
+    fn the_rsa_ak_does_not_replace_a_failing_ecc_ak() {
+        let err = identity(BOTH, Some(TpmCc::CreatePrimary)).unwrap_err();
+        assert!(format!("{err:#}").contains("902"), "{err:#}");
+        assert!(identity(BOTH, Some(TpmCc::NvRead)).is_err());
+    }
 }

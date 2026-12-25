@@ -1126,18 +1126,13 @@ fn truncate(s: &[u8], len: usize) -> &[u8] {
 /// Returns `Ok(None)` on platforms with no such binding; the `instance_id` then
 /// keeps its previous seed-only derivation. Fails closed: if the platform is known
 /// to provide a binding but it cannot be read, we error rather than silently fall
-/// back to a duplication-prone id.
+/// back to a duplication-prone id or to another key, and so to another id.
 fn platform_instance_binding() -> Result<Option<Vec<u8>>> {
     use dstack_types::Platform;
     match Platform::detect() {
         Some(Platform::Gcp) => {
-            // Prefer the ECC AK, fall back to RSA (matches the quote path).
-            let ak = match tpm::load_gcp_ak_ecc(None) {
-                Ok(ak) => ak,
-                Err(ecc_err) => tpm::load_gcp_ak_rsa(None).with_context(|| {
-                    format!("failed to load gcp vTPM AK (ecc error: {ecc_err:#})")
-                })?,
-            };
+            let vtpm = tpm2::TpmContext::new(None).context("failed to open gcp vTPM")?;
+            let ak = tpm::load_gcp_identity_ak(vtpm).context("failed to load gcp vTPM AK")?;
             if ak.pub_area.is_empty() {
                 bail!("gcp vTPM AK public area is empty");
             }
