@@ -97,7 +97,7 @@ sudo apt install -y build-essential pkg-config libssl-dev
 ### Configuration file not found
 
 ```
-Error: Could not find configuration file
+Error: failed to load config file /etc/kms/kms.toml: No such file or directory (os error 2)
 ```
 
 Verify the file exists and has correct permissions:
@@ -123,7 +123,11 @@ cp ~/dstack/dstack/kms/auth-eth/{index.ts,package.json,bun.lock} ~/kms-deploymen
 ### Invalid TOML syntax
 
 ```
-Error: invalid TOML
+Error: failed to load config file /etc/kms/kms.toml: TOML parse error at line 38, column 29
+   |
+38 | url = "http://127.0.0.1:9200
+   |                             ^
+invalid basic string
 ```
 
 Validate your configuration:

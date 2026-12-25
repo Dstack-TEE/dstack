@@ -4,7 +4,8 @@
 
 use figment::{
     providers::{Data, Format, Json, Toml},
-    Figment,
+    value::{Dict, Map},
+    Error, Figment, Metadata, Profile, Provider,
 };
 use tracing::info;
 
@@ -25,14 +26,41 @@ impl<T: Format> MaybeNested for Data<T> {
     }
 }
 
+/// A config file that has to be there. figment's `file` looks for a relative
+/// path in the parent directories too, and takes a file it does not find for an
+/// empty one.
+struct ConfigFile<'a, F: Format> {
+    path: &'a str,
+    data: Data<F>,
+}
+
+impl<'a, F: Format> ConfigFile<'a, F> {
+    fn new(path: &'a str, nested: bool) -> Self {
+        let data = F::file_exact(path).maybe_nested(nested);
+        Self { path, data }
+    }
+}
+
+impl<F: Format> Provider for ConfigFile<'_, F> {
+    fn metadata(&self) -> Metadata {
+        self.data.metadata()
+    }
+
+    fn data(&self) -> Result<Map<Profile, Dict>, Error> {
+        self.data
+            .data()
+            .map_err(|err| format!("failed to load config file {}: {err}", self.path).into())
+    }
+}
+
 fn load_config_file(path: &str, nested: bool, figment: Figment) -> Figment {
     if path.ends_with(".json") {
-        return figment.merge(Json::file(path).maybe_nested(nested));
+        return figment.merge(ConfigFile::<Json>::new(path, nested));
     }
     if path.ends_with(".toml") {
-        return figment.merge(Toml::file(path).maybe_nested(nested));
+        return figment.merge(ConfigFile::<Toml>::new(path, nested));
     }
-    figment.merge(Json::file(path).maybe_nested(nested))
+    figment.merge(ConfigFile::<Json>::new(path, nested))
 }
 
 fn load_config_in_dir(name: &str, path: &str, nested: bool, mut figment: Figment) -> Figment {
@@ -64,6 +92,11 @@ fn search_load_config(
     }
 }
 
+/// The config of service `name`. Each source overrides the ones before it:
+/// Rocket's defaults, `default_toml`, `<name>.toml` and `<name>.json` in
+/// `/etc/<name>` and in the working directory where they exist, and
+/// `leaf_config`, the file the operator named, which has to exist. A file that
+/// cannot be loaded makes every read of the figment fail.
 pub fn load_config(
     name: &str,
     default_toml: &str,
@@ -236,6 +269,32 @@ common = "default"
             result.extract_inner::<String>("leaf_only").unwrap(),
             "leaf_value"
         );
+    }
+
+    #[test]
+    fn a_missing_named_file_is_an_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let default_toml = "[core]\nfoo = \"default\"";
+        for name in ["typo.toml", "typo.json", "typo"] {
+            let path = temp_dir.path().join(name);
+            let path = path.to_str().unwrap();
+            let expected = format!("failed to load config file {path}: ");
+            let figment = search_load_config("app", &[], default_toml, Some(path), false);
+            let err = figment.extract_inner::<String>("core.foo").unwrap_err();
+            assert!(err.to_string().starts_with(&expected), "{err}");
+            // the first read of the KMS and the gateway
+            let err = reject_moved_settings(&figment, &[]).unwrap_err();
+            assert!(err.to_string().starts_with(&expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_named_file_is_not_looked_up_in_parent_directories() {
+        // Tests run in the crate directory; this path exists relative to its parent only.
+        let path = "load_config/Cargo.toml";
+        let figment = search_load_config("app", &[], "", Some(path), false);
+        let err = figment.extract_inner::<String>("package.name").unwrap_err();
+        assert!(err.to_string().contains(path), "{err}");
     }
 
     #[test]
