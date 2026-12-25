@@ -789,6 +789,26 @@ fn test_validate_luks2_header_rejects_copies_cryptsetup_would_not_use() {
 }
 
 #[test]
+fn test_validate_luks2_header_rejects_epochs_recorded_in_one_copy() {
+    let good = include_bytes!("../../tests/fixtures/luks_header_good").to_vec();
+    let hdr_size = LuksHeader::parse(&good).unwrap().hdr_size as usize;
+    let mut with_epochs = good.clone();
+    let patched = patch_luks_json(
+        &mut with_epochs,
+        br#""tokens":{}"#,
+        br#""tokens":{"0":{"type":"dstack-kms","keyslots":["0"],"root_epoch":2}}"#,
+    );
+    assert_eq!(patched, 2, "expected to patch both header copies");
+    assert!(validate_luks2_headers(&mut &with_epochs[..]).is_ok());
+    for copy in [0, hdr_size] {
+        let mut header = good.clone();
+        header[copy..copy + hdr_size].copy_from_slice(&with_epochs[copy..copy + hdr_size]);
+        let error = validate_luks2_headers(&mut &header[..]).unwrap_err();
+        assert!(error.to_string().contains("LUKS header copies disagree"));
+    }
+}
+
+#[test]
 fn test_validate_luks2_header() {
     let mut header_data = include_bytes!("../../tests/fixtures/luks_header_good").to_vec();
     let state =

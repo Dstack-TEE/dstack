@@ -9,6 +9,7 @@ use dstack_types::{
     shared_filenames::{host_shared_dir, SYS_CONFIG},
     KeyProviderKind, SysConfig,
 };
+use tdx_attest::TdxReport;
 use tracing::info;
 
 #[derive(Clone, Copy)]
@@ -29,6 +30,10 @@ const TDREPORT_MR_CONFIG_ID: usize = 512 + 8 + 8 + 48;
 /// Reads the local TDREPORT, so booting does not depend on the host QGS.
 fn read_mr_config_id() -> Result<[u8; 48]> {
     let report = tdx_attest::get_report(&[0u8; 64]).context("Failed to get TDREPORT")?;
+    tdreport_mr_config_id(&report)
+}
+
+fn tdreport_mr_config_id(report: &TdxReport) -> Result<[u8; 48]> {
     report.0[TDREPORT_MR_CONFIG_ID..TDREPORT_MR_CONFIG_ID + 48]
         .try_into()
         .context("Failed to read mr_config_id")
@@ -226,6 +231,34 @@ fn verify_mr_config_v3_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mr_config_id_is_read_from_its_tdreport_field() {
+        // TDREPORT_STRUCT, every field filled with a value of its own.
+        let fields = [
+            (0x01, 256), // REPORTMACSTRUCT
+            (0x02, 239), // TEE_TCB_INFO
+            (0x03, 17),  // reserved
+            (0x04, 8),   // TDINFO: ATTRIBUTES
+            (0x05, 8),   // XFAM
+            (0x06, 48),  // MRTD
+            (0x07, 48),  // MRCONFIGID
+            (0x08, 48),  // MROWNER
+            (0x09, 48),  // MROWNERCONFIG
+            (0x0a, 48),  // RTMR0
+            (0x0b, 48),  // RTMR1
+            (0x0c, 48),  // RTMR2
+            (0x0d, 48),  // RTMR3
+            (0x0e, 48),  // SERVTD_HASH
+            (0x0f, 64),  // reserved
+        ];
+        let report: Vec<u8> = fields
+            .iter()
+            .flat_map(|&(value, size)| vec![value; size])
+            .collect();
+        let report = TdxReport(report.try_into().unwrap());
+        assert_eq!(tdreport_mr_config_id(&report).unwrap(), [0x07; 48]);
+    }
 
     #[test]
     fn tdx_mr_config_id_v1_accepts_expected_value() {

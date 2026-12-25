@@ -269,6 +269,7 @@ mod tests {
         let allowed = ["N: int(0..=9)", "N:  int(5..)"];
         assert!(parse(&allowed, &[("N", "5")]).is_ok());
         assert!(parse(&allowed, &[("N", "4")]).is_err());
+        assert!(parse(&allowed, &[("N", "10")]).is_err());
     }
 
     #[test]
@@ -289,6 +290,7 @@ mod tests {
         assert!(check(&["PORT: int(1..=1024)"]).is_err());
         assert!(check(&["PORT: int", "HOST: /.+/"]).is_err());
         assert!(check(&["PORT: int(8080)", "PORT: int(1..=1024)"]).is_err());
+        assert!(check(&["PORT: int(1..=1024)", "PORT: int(8080)"]).is_err());
         assert!(check(&["PORT: string"]).is_err());
     }
 

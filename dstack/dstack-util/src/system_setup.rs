@@ -165,9 +165,7 @@ struct DstackOptions {
     storage_discard: bool,
 }
 
-fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
-    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
-
+fn parse_dstack_cmdline(cmdline: &str) -> Result<DstackOptions> {
     let mut options = DstackOptions {
         storage_encrypted: true, // Default to encryption enabled
         storage_fs: FsType::Zfs, // Default to ZFS
@@ -187,7 +185,12 @@ fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
             options.storage_fs = value.parse().context("Failed to parse dstack.storage_fs")?;
         }
     }
+    Ok(options)
+}
 
+fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
+    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
+    let mut options = parse_dstack_cmdline(&cmdline)?;
     if let Some(fs) = &shared.app_compose.storage_fs {
         options.storage_fs = fs.parse().context("Failed to parse storage_fs")?;
     }
@@ -1379,11 +1382,11 @@ fn verify_health_check_requirement(app_compose: &AppCompose) -> Result<()> {
 
 /// NTS fixes the absolute time; only a TSC the host cannot move keeps it
 /// between syncs.
-fn verify_secure_clock(platform: TeeVariant) -> Result<()> {
+fn verify_secure_clock(platform: TeeVariant, sysfs: &Path) -> Result<()> {
     match platform {
         TeeVariant::DstackTdx | TeeVariant::DstackGcpTdx => {}
         TeeVariant::DstackAmdSevSnp => {
-            let secure_tsc = fs::read_to_string("/sys/devices/system/cpu/sev/secure_tsc")
+            let secure_tsc = fs::read_to_string(sysfs.join("devices/system/cpu/sev/secure_tsc"))
                 .context("failed to read amd sev-snp Secure TSC status")?;
             if secure_tsc.trim() != "1" {
                 bail!("secure_time requires amd sev-snp Secure TSC, which the host did not enable");
@@ -1393,9 +1396,10 @@ fn verify_secure_clock(platform: TeeVariant) -> Result<()> {
             bail!("secure_time is not supported on AWS")
         }
     }
-    let clocksource =
-        fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
-            .context("failed to read the current clocksource")?;
+    let clocksource = fs::read_to_string(
+        sysfs.join("devices/system/clocksource/clocksource0/current_clocksource"),
+    )
+    .context("failed to read the current clocksource")?;
     if clocksource.trim() != "tsc" {
         bail!(
             "secure_time requires the tsc clocksource, found {}",
@@ -1544,7 +1548,7 @@ async fn do_sys_setup(stage0: Stage0<'_>) -> Result<()> {
     verify_app_compose_policy(&stage0.shared).context("Failed to verify app-compose policy")?;
     if stage0.shared.app_compose.secure_time {
         let platform = detect_tee_variant().context("secure_time requires a TEE platform")?;
-        verify_secure_clock(platform)?;
+        verify_secure_clock(platform, Path::new("/sys"))?;
         info!("Waiting for the system time to be synchronized");
         cmd! {
             chronyc waitsync 30 0.1 0 5;
@@ -4065,6 +4069,65 @@ fn test_launch_token_from_user_config_rejects_missing_or_invalid_token() {
         .contains("failed to parse user_config as JSON"));
 }
 
+/// `dstack.storage_encrypted` decides whether the data disk is written in the
+/// clear, so a value nobody meant must not be taken for either answer.
+#[test]
+fn storage_encryption_takes_exact_spellings_and_the_last_one_counts() {
+    let encrypted =
+        |cmdline: &str| parse_dstack_cmdline(cmdline).map(|options| options.storage_encrypted);
+    assert!(encrypted("console=ttyS0\n").unwrap());
+    for (off, on) in [("0", "1"), ("false", "true"), ("no", "yes"), ("off", "on")] {
+        let off = format!("dstack.storage_encrypted={off}");
+        let on = format!("dstack.storage_encrypted={on}");
+        assert!(!encrypted(&format!("{on} {off}\n")).unwrap(), "{off}");
+        assert!(encrypted(&format!("{off} {on}\n")).unwrap(), "{on}");
+    }
+    for value in ["", "2", "FALSE", "Off", "\"0\"", "0,1"] {
+        let cmdline = format!("dstack.storage_encrypted={value}");
+        assert!(encrypted(&cmdline).is_err(), "{cmdline}");
+    }
+}
+
+/// Each refused case differs from an accepted one in a single input.
+#[test]
+fn secure_time_needs_a_tsc_the_host_cannot_move() {
+    use TeeVariant::*;
+
+    let accepts = |platform, secure_tsc: Option<&str>, clocksource: Option<&str>| {
+        let sysfs = tempfile::tempdir().unwrap();
+        let system = sysfs.path().join("devices/system");
+        for (dir, file, content) in [
+            ("cpu/sev", "secure_tsc", secure_tsc),
+            (
+                "clocksource/clocksource0",
+                "current_clocksource",
+                clocksource,
+            ),
+        ] {
+            fs::create_dir_all(system.join(dir)).unwrap();
+            if let Some(content) = content {
+                fs::write(system.join(dir).join(file), content).unwrap();
+            }
+        }
+        verify_secure_clock(platform, sysfs.path()).is_ok()
+    };
+    let (one, tsc) = (Some("1\n"), Some("tsc\n"));
+    assert!(accepts(DstackTdx, None, tsc));
+    assert!(accepts(DstackGcpTdx, None, tsc));
+    assert!(accepts(DstackAmdSevSnp, one, tsc));
+
+    for clocksource in [Some("kvm-clock\n"), None] {
+        assert!(!accepts(DstackTdx, None, clocksource));
+        assert!(!accepts(DstackGcpTdx, None, clocksource));
+        assert!(!accepts(DstackAmdSevSnp, one, clocksource));
+    }
+    for secure_tsc in [Some("0\n"), None] {
+        assert!(!accepts(DstackAmdSevSnp, secure_tsc, tsc));
+    }
+    assert!(!accepts(DstackAwsNitroTpm, one, tsc));
+    assert!(!accepts(DstackNitroEnclave, one, tsc));
+}
+
 #[cfg(test)]
 mod kms_provider_inventory_tests {
     use super::{kms_rpc_url, validate_key_provider_inputs};
@@ -4528,6 +4591,7 @@ Endpoint = [2001:db8::1]:51822
             "192.0.2.1:99999",
             "0.0.0.0/0:1",
             "192.0.2.1:51820\n[Interface]\nPostUp = id",
+            "gateway\nPostUp:51820",
             "[not-v6]:51820",
         ] {
             assert!(validate_wg_endpoint(endpoint).is_err(), "{endpoint:?}");

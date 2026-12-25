@@ -1323,15 +1323,21 @@ fn cmd_gen_app_keys(args: GenAppKeysArgs) -> Result<()> {
     Ok(())
 }
 
+/// The CA key, disk key and app root key of `seed`.
+fn derive_seed_keys(seed: &[u8]) -> Result<(KeyPair, KeyPair, SigningKey)> {
+    let key = derive_p256_key_pair_from_bytes(seed, &["app-key".as_bytes()])?;
+    let disk_key = derive_p256_key_pair_from_bytes(seed, &["app-disk-key".as_bytes()])?;
+    let k256_key = derive_key(seed, &["app-k256-key".as_bytes()], 32)?;
+    let k256_key = SigningKey::from_bytes(&k256_key).context("Failed to parse k256 key")?;
+    Ok((key, disk_key, k256_key))
+}
+
 fn gen_app_keys_from_seed(
     seed: &[u8],
     provider: KeyProviderKind,
     mr: Option<Vec<u8>>,
 ) -> Result<AppKeys> {
-    let key = derive_p256_key_pair_from_bytes(seed, &["app-key".as_bytes()])?;
-    let disk_key = derive_p256_key_pair_from_bytes(seed, &["app-disk-key".as_bytes()])?;
-    let k256_key = derive_key(seed, &["app-k256-key".as_bytes()], 32)?;
-    let k256_key = SigningKey::from_bytes(&k256_key).context("Failed to parse k256 key")?;
+    let (key, disk_key, k256_key) = derive_seed_keys(seed)?;
     let key_provider = match provider {
         KeyProviderKind::None => KeyProvider::None {
             key: key.serialize_pem(),
@@ -1919,6 +1925,27 @@ mod tests {
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    /// Without a KMS, a guest that keeps its data disk derives these keys from
+    /// the same seed on every boot. Any other output would lock it out of the
+    /// disk and change every key its app was given. The expected values were
+    /// computed outside this code.
+    #[test]
+    fn keys_derived_from_a_seed_do_not_change() {
+        let (key, disk_key, k256_key) = derive_seed_keys(&[0x11; 32]).unwrap();
+        assert_eq!(
+            hex::encode(sha256(&key.serialize_der())),
+            "94a1762baf474fbed5d339e7704b2df097a4d9d540d995ef7f9536fdb7f534fa"
+        );
+        assert_eq!(
+            hex::encode(sha256(&disk_key.serialize_der())),
+            "d1072319e6d7102f5e5f9ba19db0b13911e79fe3df29ad06272b4f597ebd2b0c"
+        );
+        assert_eq!(
+            hex::encode(k256_key.to_bytes()),
+            "5b131929ac8c9df157b396049f4366bce0654bce7d67d1a6a08dee4f1c782b28"
         );
     }
 
