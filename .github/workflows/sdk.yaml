@@ -90,7 +90,7 @@ jobs:
       # the PyO3 versions in the Python SDK's locked dependencies support.
       - name: Install Python
         if: steps.changes.outputs.relevant == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
