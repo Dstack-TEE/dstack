@@ -139,10 +139,17 @@ impl TpmContext {
                 result.extend_from_slice(&data);
             }
 
+            let read = result.len() - offset as usize;
+            if read != read_size as usize {
+                anyhow::bail!(
+                    "NV_Read returned {read} bytes instead of {read_size} \
+                     for index 0x{index:08x} at offset {offset}"
+                );
+            }
+
             offset += read_size;
         }
 
-        result.truncate(total_size);
         Ok(Some(result))
     }
 
@@ -871,6 +878,62 @@ impl TpmContext {
 mod tests {
     use super::*;
 
+    const NV_INDEX: u32 = 0x0180_1101;
+
+    /// A TPM that gives `answers` in order, whatever it is asked, then hangs up.
+    fn scripted_tpm(answers: &[TpmResponse]) -> TpmContext {
+        struct Script(std::io::Cursor<Vec<u8>>);
+        impl Read for Script {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Script {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let answers = answers.iter().flat_map(|answer| answer.to_bytes());
+        let script = Script(std::io::Cursor::new(answers.collect()));
+        TpmContext::from_stream(script, "scripted TPM")
+    }
+
+    fn error(response_code: u32) -> TpmResponse {
+        TpmResponse {
+            tag: TpmSt::NoSessions,
+            response_code,
+            data: vec![],
+        }
+    }
+
+    /// The NV_ReadPublic answer for an index of `size` bytes.
+    fn nv_public(size: u16, attributes: u32) -> TpmResponse {
+        let nv_public = TpmsNvPublic::new(NV_INDEX, size, TpmaNv(attributes));
+        let mut data = CommandBuffer::new();
+        Tpm2bNvPublic { nv_public }.marshal(&mut data);
+        data.put_tpm2b(&[0x00, 0x0b]);
+        TpmResponse {
+            tag: TpmSt::NoSessions,
+            response_code: 0,
+            data: data.into_vec(),
+        }
+    }
+
+    /// The NV_Read answer carrying `chunk`.
+    fn nv_chunk(chunk: &[u8]) -> TpmResponse {
+        let mut data = CommandBuffer::new();
+        data.put_u32(2 + chunk.len() as u32);
+        data.put_tpm2b(chunk);
+        TpmResponse {
+            tag: TpmSt::Sessions,
+            response_code: 0,
+            data: data.into_vec(),
+        }
+    }
+
     #[test]
     fn get_handles_stops_when_the_tpm_goes_backwards() {
         use std::io::{Read, Write};
@@ -917,5 +980,16 @@ mod tests {
         assert_eq!(sel.hash, TpmAlgId::Sha256);
         // PCR 0, 1, 2, 7 = bits 0, 1, 2, 7 = 0b10000111 = 0x87
         assert_eq!(sel.pcr_select[0], 0x87);
+    }
+
+    #[test]
+    fn nv_read_rejects_a_chunk_of_another_length() {
+        for chunk in [&[1, 2][..], &[1, 2, 3, 4]] {
+            let public = || nv_public(3, TpmaNv::WRITTEN);
+            let mut tpm = scripted_tpm(&[public(), nv_chunk(chunk)]);
+            assert!(tpm.nv_read(NV_INDEX).is_err());
+            let mut tpm = scripted_tpm(&[public(), error(0x149), nv_chunk(chunk)]);
+            assert!(tpm.nv_read(NV_INDEX).is_err());
+        }
     }
 }
