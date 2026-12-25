@@ -97,7 +97,7 @@ sudo apt install -y build-essential pkg-config libssl-dev
 ### Configuration file not found
 
 ```
-Error: Could not find configuration file
+Error: failed to load config file /etc/kms/kms.toml: No such file or directory (os error 2)
 ```
 
 Verify the file exists and has correct permissions:
