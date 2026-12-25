@@ -3782,6 +3782,7 @@ name = "http-client"
 version = "0.6.8"
 dependencies = [
  "anyhow",
+ "hickory-resolver",
  "http-body-util",
  "hyper",
  "hyper-rustls",

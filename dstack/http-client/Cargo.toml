@@ -11,6 +11,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+hickory-resolver = { workspace = true, optional = true }
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls = { workspace = true, optional = true }
@@ -32,5 +33,5 @@ tokio = { workspace = true, features = ["full"] }
 
 [features]
 default = ["prpc"]
-https = ["dep:hyper-rustls", "dep:rustls"]
+https = ["dep:hickory-resolver", "dep:hyper-rustls", "dep:rustls"]
 prpc = ["dep:prpc"]
