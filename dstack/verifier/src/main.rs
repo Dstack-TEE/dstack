@@ -260,6 +260,8 @@ async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()
         }),
     };
 
+    println!("{}", serde_json::to_string_pretty(&output)?);
+
     let output_path = format!("{file_path}.ratls-verification.json");
     fs::write(&output_path, serde_json::to_string_pretty(&output)?).map_err(|e| {
         anyhow::anyhow!(
@@ -269,7 +271,6 @@ async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()
         )
     })?;
     info!("stored certificate verification result at {}", output_path);
-    println!("{}", serde_json::to_string_pretty(&output)?);
 
     if output["is_valid"] != serde_json::json!(true) {
         anyhow::bail!("{}", output["reason"].as_str().unwrap_or("invalid"));

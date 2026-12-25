@@ -126,3 +126,15 @@ fn a_certificate_that_could_not_be_checked_gets_no_result() {
         assert_eq!(output.status.code(), Some(1));
     }
 }
+
+#[test]
+fn the_certificate_result_is_printed_even_if_it_cannot_be_written() {
+    // The input is empty, and no file can be created in /dev/fd.
+    let output = Command::new(env!("CARGO_BIN_EXE_dstack-verifier"))
+        .args(["--verify-cert", "/dev/fd/0"])
+        .output()
+        .unwrap();
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["is_valid"], false);
+    assert_eq!(output.status.code(), Some(1));
+}
