@@ -207,12 +207,55 @@ verifies only the registrations it receives, and its peers accept whatever it
 replicates. If the stored policy cannot be decoded, nodes fail closed and
 require proofs until it is overwritten. The proof is checked at registration
 and not stored, so records written before the policy was turned on are not
-re-checked.
+re-checked: see [Records from before the
+policy](#records-from-before-the-policy).
 
 A proof is made for one node's key, so if the CVM's gateway URL is a balancer,
 it must keep a connection on one node (`Info` and `RegisterCvm` share it). A
 balancer that routes each request separately can split the two, and that node
 then refuses the proof.
+
+### Records from before the policy
+
+A record from before can hold another CVM's key, and the CVM that owns the key
+is then refused although its proof is valid. The node it registers with logs
+`cvm registration refused` with `WireGuard public key is already registered to
+another instance`. With proofs required, only a CVM that holds the private key
+gets as far as this error, so the other record is the wrong one. The refused
+CVM's own tunnel can keep that record from expiring, because the gateway counts
+handshakes by key.
+
+Look for such records once, after turning the policy on. A running CVM registers
+again about every three minutes, and each success is logged as `cvm registered`,
+so a record without such a line has not been proven. When `GetWgKeyProofConfig`
+shows the policy on every node, wait ten minutes and save what each node logged
+in that time as `gateway-<node>.log`. With `ADMIN_ADDR` and `AUTH` from Step 3,
+this lists the unproven records of the whole cluster:
+
+```bash
+sed -n 's/.*cvm registered.* instance_id=\([0-9a-f]*\).*/\1/p' gateway-*.log |
+  sort -u > proven.txt
+curl -sf "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/Status" |
+  jq -r '.hosts[].instance_id' | sort | comm -23 - proven.txt
+```
+
+No output means that every record has been proven. If it lists a CVM that runs
+and sends proofs, a node's log is missing or leaves out `info` lines. A stopped
+CVM is listed too and registers again when it starts, but its removal also
+deletes what was set with `SetInstanceReady` and `SetInstancePortPolicy`. A CVM
+that sends no proof is listed as well, and once removed it stays out until it is
+upgraded.
+
+Remove the records, on any one node:
+
+```bash
+curl -sf -X POST "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/RemoveCvm" \
+  -H "Content-Type: application/json" -d '{"instance_id":"<instance id>"}'
+# {"record_existed":true,"removed_locally":true}
+```
+
+The refused CVM gets in on its next attempt. Restarting it works too, because a
+CVM makes a new key when it boots.
 
 ## Metrics
 

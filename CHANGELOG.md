@@ -408,8 +408,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proves it holds the WireGuard key it registers. Old CVMs and gateways keep
   working, and a missing proof is only logged, so the logs show when the fleet
   is ready; then require proofs with `SetWgKeyProofConfig`. The squatting it
-  stops is closed only once every gateway node runs 0.6.6 and proofs are
-  required (#1615).
+  stops is closed only once every gateway node runs 0.6.6, proofs are required,
+  and the [unproven records from
+  before](docs/dstack-gateway.md#records-from-before-the-policy) are removed
+  (#1615).
 
 - **The guest agent logs every API request to the serial console**: socket,
   caller pid and uid, method, status and latency, never the arguments. Whoever
