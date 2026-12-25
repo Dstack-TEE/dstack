@@ -147,3 +147,30 @@ async fn nothing_is_sent_to_a_server_of_another_app() {
         assert_eq!(server.await.unwrap(), reached);
     }
 }
+
+/// Half a client identity is an error however the server is verified, not a
+/// client that presents no certificate.
+#[test]
+fn a_client_identity_needs_both_certificate_and_key() {
+    let identity = TestCert::localhost().self_signed().unwrap();
+    for skip_ca in [true, false] {
+        for (cert, key, ok) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let client = RaClientConfig::builder()
+                .remote_uri("https://kms".into())
+                .tls_skip_ca_verification(skip_ca)
+                .maybe_tls_client_cert(cert.then(|| identity.cert_pem()))
+                .maybe_tls_client_key(key.then(|| identity.key_pem()))
+                .build()
+                .into_client();
+            assert_eq!(
+                client.is_ok(),
+                ok,
+                "skip_ca={skip_ca} cert={cert} key={key}"
+            );
+        }
+    }
+}
