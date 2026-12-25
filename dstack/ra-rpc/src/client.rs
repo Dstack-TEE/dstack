@@ -44,6 +44,9 @@ pub struct RaClientConfig {
     /// Besides the `tls_ca_cert` chain, require at the handshake a server
     /// certificate carrying one of these app ids.
     tls_server_app_ids: Option<Vec<Vec<u8>>>,
+    /// Verify the attestation in the server certificate, if it carries one,
+    /// before `cert_validator` sees it. Without a `cert_validator` this does
+    /// nothing: the server's attestation is neither verified nor required.
     #[builder(default = true)]
     verify_server_attestation: bool,
     #[builder(default = false)]
