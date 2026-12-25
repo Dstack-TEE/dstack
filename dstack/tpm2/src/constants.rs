@@ -161,9 +161,14 @@ pub mod tpm_rh {
     pub const PW: u32 = 0x40000009; // Password authorization
 }
 
-/// TPM_RC_HANDLE (0x08B) for the first handle of a command (0x100): the TPM
-/// has nothing under this handle.
-pub const TPM_RC_HANDLE_1: u32 = 0x0000018B;
+/// TPM_RC_HANDLE without the number of the handle, which a TPM may leave out.
+///
+/// For an NV index, it says that the index is not defined or that its hierarchy
+/// is disabled.
+pub const TPM_RC_HANDLE: u32 = 0x0000008B;
+
+/// TPM_RC_HANDLE for the first handle of a command.
+pub const TPM_RC_HANDLE_1: u32 = TPM_RC_HANDLE + 0x100;
 
 /// TPM 2.0 Session Types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

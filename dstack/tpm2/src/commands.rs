@@ -79,7 +79,7 @@ impl TpmContext {
         cmd.add_handle(index);
 
         let response = self.device.execute(&cmd.finalize())?;
-        if response.response_code == TPM_RC_HANDLE_1 {
+        if matches!(response.response_code, TPM_RC_HANDLE | TPM_RC_HANDLE_1) {
             return Ok(None);
         }
         response
@@ -1003,10 +1003,13 @@ mod tests {
 
     #[test]
     fn an_undefined_nv_index_is_missing() {
-        let undefined = || scripted_tpm(&[error(0x18b)]);
-        assert!(!undefined().nv_exists(NV_INDEX).unwrap());
-        assert_eq!(undefined().nv_read(NV_INDEX).unwrap(), None);
-        assert!(undefined().nv_read_public(NV_INDEX).is_err());
+        // TPM_RC_HANDLE, with and without the number of the handle.
+        for code in [0x18b, 0x8b] {
+            let undefined = || scripted_tpm(&[error(code)]);
+            assert!(!undefined().nv_exists(NV_INDEX).unwrap(), "0x{code:x}");
+            assert_eq!(undefined().nv_read(NV_INDEX).unwrap(), None);
+            assert!(undefined().nv_read_public(NV_INDEX).is_err());
+        }
     }
 
     #[test]
