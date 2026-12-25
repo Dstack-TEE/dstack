@@ -60,7 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A script run through `dstack-util exec-with-env` now needs a `#!` line.
 - **The instance ID is stable with `key_provider: none`.** The VMM stores the
   seed on the first launch and the guest keeps it, instead of picking a new one
-  on every boot.
+  on every boot. Guest OS 0.6.8 or earlier still picks a new one, except on
+  SEV-SNP, and the VMM shows no instance ID for these CVMs.
 
 ## [0.6.8] - 2026-12-10
 
