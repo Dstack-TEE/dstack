@@ -217,7 +217,7 @@ fn test_nv_operations() {
                         }
                     }
                     Ok(None) => {
-                        println!("  NV index exists but couldn't read (auth required?)");
+                        println!("  NV index exists but was never written");
                     }
                     Err(e) => {
                         println!("✗ NV_Read failed: {}", e);

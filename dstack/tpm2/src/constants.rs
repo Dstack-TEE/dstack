@@ -161,6 +161,10 @@ pub mod tpm_rh {
     pub const PW: u32 = 0x40000009; // Password authorization
 }
 
+/// TPM_RC_HANDLE (0x08B) for the first handle of a command (0x100): the TPM
+/// has nothing under this handle.
+pub const TPM_RC_HANDLE_1: u32 = 0x0000018B;
+
 /// TPM 2.0 Session Types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
