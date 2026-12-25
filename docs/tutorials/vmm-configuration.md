@@ -103,8 +103,8 @@ image_path = "/var/lib/dstack/images"
 
 [cvm]
 qemu_path = ""
-kms_urls = ["http://127.0.0.1:8081"]
-gateway_urls = ["http://127.0.0.1:8082"]
+kms_urls = ["https://kms.dstack.yourdomain.com:9100"]
+gateway_urls = ["https://gateway.dstack.yourdomain.com"]
 pccs_url = "https://pccs.phala.network/sgx/certification/v4"
 # Optional. See "NVIDIA GPU attestation cache" below.
 # nvidia_attestation_proxy_url = "http://10.0.2.2:8090"
