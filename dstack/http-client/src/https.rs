@@ -84,7 +84,7 @@ async fn within<T>(
 struct DnsResolver;
 
 async fn resolve(hosts: Hosts, name: &str) -> Result<Vec<SocketAddr>, NetError> {
-    // Unlike the utf8 and default parsers, this one takes underscores.
+    // `lookup_ip` would parse a `&str` with `from_utf8`, which refuses underscores.
     let name = rr::Name::from_ascii(name)?;
     // The resolver would look for each address family in hosts by itself, and ask DNS
     // for one that the entry leaves out.
@@ -112,7 +112,9 @@ impl Service<Name> for DnsResolver {
 
     fn call(&mut self, name: Name) -> Self::Future {
         Box::pin(async move {
-            let hosts = Hosts::from_system().unwrap_or_default();
+            let hosts = Hosts::from_system()
+                .inspect_err(|err| log::warn!("ignoring the unreadable hosts file: {err}"))
+                .unwrap_or_default();
             Ok(resolve(hosts, name.as_str()).await?.into_iter())
         })
     }
