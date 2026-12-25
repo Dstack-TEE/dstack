@@ -249,11 +249,26 @@ pub(super) fn write_luks_epochs(device: &Path, slot: u8, epoch: u32, app_epoch: 
     Ok(())
 }
 
-/// Whether the area `luksFormat` writes both header copies to is all zeros.
+/// Size of the area `luksFormat` writes both header copies to.
+const HEADER_AREA_SIZE: usize = 2 * 16384;
+
+/// Whether the header area is all zeros.
 pub(super) fn is_luks_header_area_blank(device: &Path) -> Result<bool> {
-    let mut area = [0; 2 * 16384];
+    let mut area = [0; HEADER_AREA_SIZE];
     fs::File::open(device)?.read_exact(&mut area)?;
     Ok(area.iter().all(|byte| *byte == 0))
+}
+
+/// Zero the header area of a disk that is about to be formatted.
+///
+/// `luksFormat` erases the signatures of an old header about a second before it
+/// stores its own. A crash in between must leave a blank header area, which
+/// `setup` formats, and not a damaged header, which it refuses.
+pub(super) fn clear_luks_header_area(device: &Path) -> Result<()> {
+    let mut device = fs::OpenOptions::new().write(true).open(device)?;
+    device.write_all(&[0; HEADER_AREA_SIZE])?;
+    device.sync_all()?;
+    Ok(())
 }
 
 /// Back up the LUKS header of `device` to `header` and validate the copy.
@@ -503,7 +518,8 @@ pub(super) struct LuksHeaderState {
     pub(super) app_epoch: u32,
     /// Keyslot the dstack token records the epochs of.
     pub(super) token_keyslot: Option<u8>,
-    /// Sorted keyslot ids; a second one exists only mid-migration.
+    /// Sorted keyslot ids; a second one exists only mid-migration. Empty only
+    /// with `initializing`, if luksFormat stopped before it added a keyslot.
     pub(super) keyslots: Vec<u8>,
     /// Salt and digest that commit to the volume key.
     pub(super) volume_key_digest: (String, String),
@@ -513,6 +529,19 @@ impl LuksHeaderState {
     /// The dstack token: its keyslot, root epoch and app epoch.
     fn recorded(&self) -> (Option<u8>, Option<u32>, u32) {
         (self.token_keyslot, self.root_epoch, self.app_epoch)
+    }
+
+    /// Whether the disk has to be formatted, as the initializing label says.
+    /// Right after a format (`formatted`) the label is still set. A header
+    /// without keyslots is then not the one `luksFormat` left.
+    pub(super) fn needs_format(&self, formatted: bool) -> Result<bool> {
+        if self.initializing && !formatted {
+            return Ok(true);
+        }
+        if self.keyslots.is_empty() {
+            bail!("the LUKS header was replaced after formatting the data disk");
+        }
+        Ok(false)
     }
 }
 
@@ -606,8 +635,12 @@ fn validate_single_luks2_header(
 
     let mut keyslot_ids: Vec<u8> = keyslots.keys().copied().collect();
     keyslot_ids.sort_unstable();
-    if keyslot_ids != [0] && keyslot_ids != [1] && keyslot_ids != [0, 1] {
-        bail!("Invalid LUKS keyslots");
+    match keyslot_ids[..] {
+        [0] | [1] | [0, 1] => {}
+        // luksFormat stores the header seconds before it adds the keyslot. A
+        // crash in between leaves a disk without data, to be formatted again.
+        [] if initializing => {}
+        _ => bail!("Invalid LUKS keyslots"),
     }
     let (root_epoch, app_epoch, token_keyslot) = match tokens.len() {
         0 => (None, 0, None),
@@ -1285,6 +1318,107 @@ fn test_validate_luks2_header_rejects_keyslot_area_that_overflows() {
         error.to_string().contains("Invalid LUKS keyslot area"),
         "{error:#}"
     );
+}
+
+#[test]
+fn test_validate_luks2_header_without_keyslots_needs_initializing_label() {
+    // luksFormat stores such a header before it adds the keyslot.
+    let mut header = include_bytes!("../../tests/fixtures/luks_header_good").to_vec();
+    let keyslot = concat!(
+        r#""0":{"type":"luks2","key_size":64,"#,
+        r#""af":{"type":"luks1","stripes":4000,"hash":"sha256"},"#,
+        r#""area":{"type":"raw","offset":"32768","size":"258048","#,
+        r#""encryption":"aes-xts-plain64","key_size":64},"#,
+        r#""kdf":{"type":"pbkdf2","hash":"sha256","iterations":3241346,"#,
+        r#""salt":"e2z2iZRzqW0YWFvGhkHg9WOqo0syMosi/iEHiweTO98="}}"#,
+    );
+    let spaces = " ".repeat(keyslot.len());
+    for (needle, replacement) in [
+        (keyslot, spaces.as_str()),
+        (r#""keyslots":["0"]"#, r#""keyslots":[   ]"#),
+    ] {
+        let patched = patch_luks_json(&mut header, needle.as_bytes(), replacement.as_bytes());
+        assert_eq!(patched, 2, "expected to patch both header copies");
+    }
+    let error = validate_luks2_headers(&mut &header[..]).unwrap_err();
+    assert!(
+        error.to_string().contains("Invalid LUKS keyslots"),
+        "{error:#}"
+    );
+
+    let hdr_size = LuksHeader::parse(&header).unwrap().hdr_size as usize;
+    for copy in [0, hdr_size] {
+        header[copy + 24..copy + 24 + LUKS_INITIALIZING_LABEL.len()]
+            .copy_from_slice(LUKS_INITIALIZING_LABEL.as_bytes());
+    }
+    seal_luks_header(&mut header);
+    let state = validate_luks2_headers(&mut &header[..]).unwrap();
+    assert!(state.initializing);
+    assert!(state.keyslots.is_empty());
+}
+
+#[test]
+fn test_interrupted_luks_format_can_be_formatted_again() {
+    let Some(disk) = TestDisk::new("k0", None) else {
+        return;
+    };
+    let blank = fs::File::create(&disk.image).unwrap();
+    blank.set_len(2 * PAYLOAD_OFFSET).unwrap();
+    // As in luks_setup on a disk with 512-byte sectors, apart from the time
+    // spent on the keyslot.
+    let offset = (PAYLOAD_OFFSET / 512).to_string();
+    let format = |pbkdf: [&str; 2]| {
+        let mut command = Command::new("cryptsetup");
+        command
+            .args(["luksFormat", "--type", "luks2", "--offset", &offset])
+            .args(["--cipher", "aes-xts-plain64", "--sector-size", "512"])
+            .args(["--label", LUKS_INITIALIZING_LABEL, "--pbkdf", "pbkdf2"])
+            .args(pbkdf)
+            .arg("-d-")
+            .arg(&disk.image);
+        command
+    };
+
+    // luksFormat stores its header and then derives the key of the keyslot,
+    // here for 30 seconds.
+    let start_format = || {
+        let mut child = format(["--iter-time", "30000"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"k1").unwrap();
+        child
+    };
+
+    // Stop the first one once its header is there.
+    let mut child = start_format();
+    while run_with_input(cryptsetup(&["isLuks"], &disk.image), b"").unwrap() != Some(0) {
+        assert!(child.try_wait().unwrap().is_none(), "luksFormat exited");
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let state = disk.state();
+    assert!(state.initializing);
+    assert!(state.keyslots.is_empty());
+    assert!(state.needs_format(false).unwrap());
+    assert!(state.needs_format(true).is_err());
+
+    // Stop the next one before it stores its header, about a second in.
+    clear_luks_header_area(&disk.image).unwrap();
+    let mut child = start_format();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(is_luks_header_area_blank(&disk.image).unwrap());
+
+    let again = format(["--pbkdf-force-iterations", "1000"]);
+    assert_eq!(run_with_input(again, b"k1").unwrap(), Some(0));
+    let state = disk.state();
+    assert!(state.initializing);
+    assert_eq!(state.keyslots, [0]);
+    assert!(state.needs_format(false).unwrap());
+    assert!(!state.needs_format(true).unwrap());
+    assert!(disk.unlocks("k1"));
 }
 
 #[test]

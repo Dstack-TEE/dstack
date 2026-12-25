@@ -151,7 +151,8 @@ Store the epochs in one LUKS2 JSON token bound to the keyslot holding their key:
 
 The validator rejects nonzero subsystem, unexpected labels, and any token but
 this one. It accepts keyslot 0, keyslot 1, or both (only mid-migration), each
-with the same pinned parameters, and requires both header copies to agree.
+with the same pinned parameters, or no keyslot if the initialization label is
+set, and requires both header copies to agree.
 Disks without the token are epoch 0. Requires cryptsetup 2.5 or later
 (`--token-replace`, `--new-key-slot`); Debian trixie ships 2.7.
 
@@ -195,10 +196,13 @@ current key first resumes the migration. If another rotation happens before
 that boot, the current key unlocks neither of the two keyslots an interrupted
 migration leaves; the token still names the slot of the recorded epochs, so the
 other slot is dropped, but only once the recorded epochs' key is confirmed to
-unlock that slot, and the migration restarts from it. A crash between
-`luksFormat` and the token import leaves the initialization label set, which is
-cleared only after the filesystem exists, so such a disk is reformatted. An
-ephemeral disk keeps the label, as its random key does not outlive the boot.
+unlock that slot, and the migration restarts from it. A crash between the first
+header `luksFormat` stores, which has no keyslot yet, and the token import
+leaves the initialization label set, which is cleared only after the filesystem
+exists, so such a disk is reformatted. An ephemeral disk keeps the label, as its
+random key does not outlive the boot. `luksFormat` erases an old header about a
+second before it stores its own, so the guest zeroes the header area first, and
+a crash in between leaves a blank disk.
 Never format on unlock failure. Invalid or unsupported metadata requires recovery.
 The disk is opened only with the last validated in-memory copy.
 
