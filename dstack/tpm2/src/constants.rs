@@ -170,6 +170,10 @@ pub const TPM_RC_HANDLE: u32 = 0x0000008B;
 /// TPM_RC_HANDLE for the first handle of a command.
 pub const TPM_RC_HANDLE_1: u32 = TPM_RC_HANDLE + 0x100;
 
+/// TPM_RC_NV_UNINITIALIZED: the NV index was never written, or its volatile
+/// contents are gone.
+pub const TPM_RC_NV_UNINITIALIZED: u32 = 0x0000014A;
+
 /// TPM 2.0 Session Types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

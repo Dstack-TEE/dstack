@@ -100,10 +100,6 @@ impl TpmContext {
         let Some((nv_public, _)) = self.nv_read_public_if_exists(index)? else {
             return Ok(None);
         };
-        // An interrupted first write leaves an index that holds nothing.
-        if nv_public.attributes.0 & TpmaNv::WRITTEN == 0 {
-            return Ok(None);
-        }
 
         let total_size = nv_public.data_size as usize;
         let mut result = Vec::with_capacity(total_size);
@@ -129,6 +125,10 @@ impl TpmContext {
             cmd.add_u16(offset);
 
             let response = self.device.execute(&cmd.finalize())?;
+            // An interrupted first write leaves an index that holds nothing.
+            if response.response_code == TPM_RC_NV_UNINITIALIZED {
+                return Ok(None);
+            }
             if !response.is_success() {
                 // Try with NV index as auth handle instead
                 let owner_error = response.error_description();
@@ -1002,6 +1002,12 @@ mod tests {
     }
 
     #[test]
+    fn nv_read_returns_data_not_marked_as_written() {
+        let mut tpm = scripted_tpm(&[nv_public(3, 0), nv_chunk(&[1, 2, 3])]);
+        assert_eq!(tpm.nv_read(NV_INDEX).unwrap(), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
     fn an_undefined_nv_index_is_missing() {
         // TPM_RC_HANDLE, with and without the number of the handle.
         for code in [0x18b, 0x8b] {
@@ -1015,7 +1021,7 @@ mod tests {
     #[test]
     fn an_nv_index_that_was_never_written_reads_as_missing() {
         // Left behind by a `seal` that was interrupted after NV_DefineSpace.
-        let unwritten = || scripted_tpm(&[nv_public(64, 0), error(0x14a), error(0x12f)]);
+        let unwritten = || scripted_tpm(&[nv_public(64, 0), error(0x14a)]);
         assert!(unwritten().nv_exists(NV_INDEX).unwrap());
         assert_eq!(unwritten().nv_read(NV_INDEX).unwrap(), None);
     }
