@@ -222,13 +222,14 @@ then refuses the proof.
 Guests before 0.6.6 send no proof. If you turn the policy on too early, running
 CVMs keep their route, so nothing seems wrong. But the old ones are refused when
 they start again, and a 0.5.x guest then reboots in a loop instead of starting
-its app. Turning the policy off lets them in again.
+its app. Turning the policy off lets them in again. But a VMM from 0.6.0 on stops
+after five restarts by default, and then you have to start the CVM by hand.
 
 Check the images first: on each VMM host, `vmm-cli.py lsvm -v` lists the image
-of every CVM, including the stopped ones. Upgrade the guests before 0.6.6.
+of every CVM, including the stopped ones. Upgrade every guest older than 0.6.6.
 
 Then check what the gateway receives, because a newer guest can fail to send a
-valid proof too. Restart every node with
+valid proof too. Restart every node, one at a time, with
 `RUST_LOG=info,dstack_gateway::main_service=debug`, since a CVM registers with
 only one of them. When all of them run with it, wait ten minutes and save what
 each node logged in that time as `gateway-<node>.log`:
@@ -244,7 +245,8 @@ register, and guests before 0.5.7 do so only when they start or lose their
 tunnel.
 
 A gateway that runs as a CVM sets `RUST_LOG` in its `docker-compose.yaml`, so
-changing it also changes the compose hash.
+changing it also changes the compose hash. Allow the new hash before you restart
+the node.
 
 ### Records from before the policy
 
@@ -264,23 +266,25 @@ what each node logged in that time as `gateway-<node>.log`. With `ADMIN_ADDR`
 and `AUTH` from Step 3, this lists the unproven records of the whole cluster:
 
 ```bash
-sed -n 's/.*cvm registered.* instance_id=\([0-9a-f]*\).*/\1/p' gateway-*.log |
-  sort -u > proven.txt
-curl -sf "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/Status" |
+sed -n '/ ra_rpc/d; s/.*cvm registered.* instance_id=\([0-9a-f]*\).*/\1/p' \
+  gateway-*.log | sort -u > proven.txt
+curl -sSf "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/Status" |
   jq -r '.hosts[].instance_id' | sort | comm -23 - proven.txt
 ```
 
-No output means that every record has been proven. If it lists a CVM that runs
-and sends proofs, a node's log is missing or leaves out `info` lines. A stopped
-CVM is listed too and registers again when it starts, but its removal also
-deletes what was set with `SetInstanceReady` and `SetInstancePortPolicy`. A CVM
-that sends no proof is listed as well, and once removed it stays out until it is
-upgraded.
+No output and no error means that every record has been proven. A healthy CVM is
+listed too if a node's log is missing (rotated, or its container re-created) or
+leaves out `info` lines, so get that log first. Then look for `cvm registration
+refused` with the listed id: a CVM whose proof is missing or invalid stays out
+once removed, until that is fixed.
 
-Remove the records, on any one node:
+Removing a healthy CVM cuts its route until it registers again, about three
+minutes, or until it starts if it is stopped. It also deletes what was set with
+`SetInstanceReady` and `SetInstancePortPolicy`. Remove the records on any one
+node, then run the list again:
 
 ```bash
-curl -sf -X POST "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/RemoveCvm" \
+curl -sSf -X POST "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/RemoveCvm" \
   -H "Content-Type: application/json" -d '{"instance_id":"<instance id>"}'
 # {"record_existed":true,"removed_locally":true}
 ```
