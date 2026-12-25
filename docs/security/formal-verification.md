@@ -8,8 +8,8 @@ We use three tools, each where it fits best. Lean proves properties of the core 
 
 The [`formal/`](../../formal/) directory holds Lean 4 models of the KMS, gateway, guest OS and VMM code, with about 500 machine-checked theorems. Some of the results:
 
-- **Key release.** If the KMS releases a key, every attestation, authorization, epoch and platform check passed for that request. Two different key derivations never feed the same input to HKDF. The RA-TLS certificate encodings are injective, so one claim can't be read as another.
-- **Boot measurement.** The guest requests keys only after it has measured its configuration, and every config value it uses was measured first. Each runtime event has exactly one encoding, so a log that replays to the quoted measurement is the log that was recorded.
+- **Key release.** If the KMS releases app keys, signs an app certificate or hands over its root keys, every attestation, authorization, epoch and platform check passed for that request. Two different KMS key derivations never feed the same input to HKDF. The [key claims](../guest-api-v1.md#link-0-the-key-claim) of guest API v1 have an injective encoding, so one claim can't be read as another.
+- **Boot measurement.** At boot, the guest requests keys only after it has measured its app ID, compose file and instance ID, and mounts the data disk only with the encryption and filesystem options it has measured. As long as no [V1 runtime event](./security-best-practices.md#runtime-event-log-v2-policies) has a colon in its name, no two events share an encoding, so a log that replays to the quoted measurement is the log that was recorded.
 - **Gateway state.** A live instance's IP is never handed to another one. A node never overwrites a certificate lease another node has since taken, as long as clock drift stays within a stated bound. SNI parsing stays inside the declared record lengths.
 - **VMM lifecycle.** Under any interleaving of the async start, stop and remove calls, and across host crashes, each VM has at most one running process, and an acknowledged stop holds until the next explicit start.
 
