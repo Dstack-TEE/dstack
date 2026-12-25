@@ -1541,8 +1541,9 @@ pub struct NumaNodeConfig {
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RootBusDevice {
-    /// Any single-function device other than a PCIe root port.
+    /// Any other single-function device, an empty PCIe root port included.
     Endpoint,
+    /// A PCIe root port with a device behind it.
     RootPort,
 }
 
