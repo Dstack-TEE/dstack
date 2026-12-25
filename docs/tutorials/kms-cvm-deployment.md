@@ -235,7 +235,7 @@ This docker-compose uses a Docker `configs` section to inject a complete `kms.to
 |---------|---------|
 | `[listeners.default.tls]` | TLS certificate paths for HTTPS, shared by the listeners |
 | `[listeners.guest]` | KMS RPC address and port (9100) |
-| `[listeners.admin]` | Admin listener on port 9101 with TLS; other KMS nodes onboard through it with the admin token. Without it (or `core.onboard.public_key_handover = true`) the KMS does not start |
+| `[listeners.admin]` | Admin listener on port 9101 with TLS; other KMS nodes onboard through it with the admin token. Without it the KMS starts only with `enabled = false` here and `core.onboard.public_key_handover = true` |
 | `[listeners.onboard]` | Plain-HTTP onboarding page on port 9100, before the KMS has keys |
 | `[core.image]` | OS image verification — downloads images from `download.dstack.org` to compute expected TDX measurements |
 | `[core.auth_api]` | Authentication via auth-eth webhook on localhost:9200 |
