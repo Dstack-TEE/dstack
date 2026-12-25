@@ -46,6 +46,14 @@ pub const AMD_KDS_DEFAULT_BASE_URL: &str = "https://kdsintf.amd.com/vcek/v1";
 #[derive(Debug)]
 pub struct CollateralUnavailable(anyhow::Error);
 
+impl CollateralUnavailable {
+    /// AMD's KDS answered, but not with the collateral: an error page with status 200, say.
+    fn unusable(product: AmdSnpProduct, label: &str, err: anyhow::Error) -> Self {
+        let product = product.kds_name();
+        Self(err.context(format!("unusable amd sev-snp {product} {label}")))
+    }
+}
+
 impl fmt::Display for CollateralUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "AMD endorsement collateral unavailable: {:#}", self.0)
@@ -285,10 +293,7 @@ impl QuoteVerifier {
         match crl_revokes_ask(&self.ark(product), ask, crl_der, now) {
             Ok(false) => Ok(()),
             Ok(true) => bail!("amd sev-snp {} ASK is revoked", product.kds_name()),
-            Err(err) => {
-                let err = err.context(format!("unusable amd sev-snp {} crl", product.kds_name()));
-                Err(CollateralUnavailable(err).into())
-            }
+            Err(err) => Err(CollateralUnavailable::unusable(product, "crl", err).into()),
         }
     }
 }
