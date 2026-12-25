@@ -11,7 +11,8 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use dstack_attest::{attestation::RootCaPaths, trust_anchors};
 use dstack_types::{TeeSimulatorConfig, TeeVariant};
-use fuser::{Config, Filesystem, MountOption, Session};
+use fuser::{Config, Filesystem, MountOption, Session, SessionUnmounter};
+use nix::sys::signal::{SigSet, Signal};
 use tracing::info;
 
 mod nsm;
@@ -96,7 +97,13 @@ fn run_backend<B: TeeBackend>(
         MountOption::NoDev,
         MountOption::NoExec,
     ];
-    let session = Session::new(fs, mountpoint, &options)
+    // Blocked before the mount exists and before any thread starts, so that only
+    // `unmount_on_signal` receives them.
+    let signals = SigSet::from_iter([Signal::SIGINT, Signal::SIGTERM]);
+    signals
+        .thread_block()
+        .context("failed to block SIGINT and SIGTERM")?;
+    let mut session = Session::new(fs, mountpoint, &options)
         .with_context(|| format!("failed to mount FUSE at {}", mountpoint.display()))?;
 
     info!(
@@ -104,10 +111,27 @@ fn run_backend<B: TeeBackend>(
         mountpoint = %mountpoint.display(),
         "development TEE simulator ready"
     );
+    unmount_on_signal(signals, session.unmount_callable());
     sd_notify::notify(true, &[sd_notify::NotifyState::Ready])
         .context("failed to notify systemd")?;
     session.run().context("fuse session failed")?;
     Ok(())
+}
+
+/// Unmount before a signal ends the process: a FUSE mount outlives its server,
+/// and every access to it then fails.
+fn unmount_on_signal(signals: SigSet, mut unmounter: SessionUnmounter) {
+    std::thread::spawn(move || {
+        let unmounted = signals
+            .wait()
+            .map_err(Into::into)
+            .and_then(|_| unmounter.unmount());
+        if let Err(error) = &unmounted {
+            tracing::error!(?error, "failed to unmount");
+        }
+        // `Session::run` returns only after the last open file is closed.
+        std::process::exit(unmounted.is_err().into())
+    });
 }
 
 fn is_mounted(path: &Path) -> Result<bool> {
