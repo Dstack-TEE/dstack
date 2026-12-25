@@ -8,8 +8,10 @@ use anyhow::{bail, Context, Result};
 use base64::prelude::*;
 use dstack_kms_rpc::{kms_client::KmsClient, SealedEnvPubKeyRequest};
 use dstack_types::mr_config::{MrConfig, MrConfigV3};
+use dstack_types::version::Version;
 use dstack_types::{gpu_policy_hash, AppCompose, InstanceInfo, TeeVariant};
 use fs_err as fs;
+use mock_attestation::platform_provides_tpm;
 use ra_rpc::client::RaClient;
 use sha2::{Digest, Sha256};
 
@@ -133,6 +135,25 @@ fn is_snp_launch(manifest: &Manifest, platform: CvmPlatform) -> bool {
         || (!manifest.no_tee && platform == CvmPlatform::AmdSevSnp)
 }
 
+/// Whether the guest uses the instance ID derived here. On a platform with its
+/// own TPM it also hashes in a key of that TPM. Without a key provider, guests
+/// up to 0.6.8 replace the seed on every boot unless they run on SEV-SNP.
+fn guest_uses_derived_instance_id(
+    manifest: &Manifest,
+    platform: CvmPlatform,
+    app_compose: &AppCompose,
+    image: &ImageInfo,
+) -> bool {
+    const LAST_REPLACING: Version = Version::new(0, 6, 8);
+    let hashes_tpm_key = manifest.simulated_tee.is_some_and(platform_provides_tpm);
+    let keeps_seed = !app_compose.key_provider().is_none()
+        || is_snp_launch(manifest, platform)
+        || image
+            .version()
+            .is_some_and(|version| version > LAST_REPLACING);
+    keeps_seed && !hashes_tpm_key
+}
+
 /// KMS URLs the VMM tries from the host to resolve the current app epoch.
 ///
 /// When the VM manifest does not override `kms_urls`, prefer the host-side
@@ -238,6 +259,14 @@ impl VmWorkDir {
     ) -> Result<Option<String>> {
         let version = launch_mr_config_version(manifest, config, app_compose)?;
         let instance_info = self.prepare_instance_info(&manifest.app_id, app_compose, image)?;
+        let platform = config.resolved_platform();
+        if !guest_uses_derived_instance_id(manifest, platform, app_compose, image) {
+            // The VMM shows the stored ID, and none is better than a wrong one.
+            self.put_instance_info(&InstanceInfo {
+                instance_id: Vec::new(),
+                ..instance_info.clone()
+            })?;
+        }
         match version {
             Some(MrConfigVersion::V3) => self
                 .prepare_mr_config_v3(
@@ -295,12 +324,16 @@ impl VmWorkDir {
             let id_path = [&instance_info.instance_id_seed[..], &instance_info.app_id].concat();
             Sha256::digest(id_path)[..20].to_vec()
         };
+        self.put_instance_info(&instance_info)?;
+        Ok(instance_info)
+    }
+
+    fn put_instance_info(&self, instance_info: &InstanceInfo) -> Result<()> {
         safe_write::safe_write(
             self.instance_info_path(),
-            serde_json::to_string(&instance_info).context("failed to serialize instance info")?,
+            serde_json::to_string(instance_info).context("failed to serialize instance info")?,
         )
-        .context("failed to write instance info")?;
-        Ok(instance_info)
+        .context("failed to write instance info")
     }
 
     fn prepare_mr_config_v3(
@@ -417,7 +450,7 @@ mod tests {
                     &manifest,
                     &config.cvm,
                     &app_compose(serde_json::json!(2)),
-                    &image("0.6.8"),
+                    &image("0.6.9"),
                     None,
                 )
                 .unwrap();
@@ -426,6 +459,64 @@ mod tests {
             assert_eq!(info.app_id, vec![0x33; 20]);
             assert_eq!(info.instance_id_seed.len(), 20);
             assert_eq!(info.instance_id.len(), 20);
+        }
+    }
+
+    #[test]
+    fn launch_stores_the_instance_id_only_if_the_guest_uses_it() {
+        use CvmPlatform::{AmdSevSnp, Tdx};
+        let mut config: Config = crate::Figment::from(crate::config::load_config_figment(None))
+            .extract()
+            .unwrap();
+        for (platform, simulated_tee, key_provider, version, used) in [
+            (Tdx, None, "kms", "0.6.8", true),
+            (Tdx, None, "none", "0.6.8", false),
+            (Tdx, None, "none", "0.6.9", true),
+            (AmdSevSnp, None, "none", "0.6.8", true),
+            (Tdx, Some("dstack-tdx"), "kms", "0.6.8", true),
+            (Tdx, Some("dstack-amd-sev-snp"), "none", "0.6.8", true),
+            (Tdx, Some("dstack-gcp-tdx"), "kms", "0.6.9", false),
+            (Tdx, Some("dstack-aws-nitro-tpm"), "kms", "0.6.9", false),
+        ] {
+            config.cvm.platform = Some(platform);
+            let manifest = Manifest::from_json(serde_json::json!({
+                "id": "vm-1",
+                "name": "vm-1",
+                "app_id": "33".repeat(20),
+                "vcpu": 2,
+                "memory": 2048,
+                "disk_size": 1024,
+                "image": "dstack",
+                "port_map": [],
+                "created_at_ms": 0,
+                "no_tee": simulated_tee.is_some(),
+                "simulated_tee": simulated_tee,
+            }))
+            .unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let workdir = new_workdir(&temp);
+            let compose = serde_json::json!({
+                "manifest_version": 2,
+                "name": "test",
+                "runner": "docker-compose",
+                "key_provider": key_provider,
+            });
+            fs::write(workdir.app_compose_path(), compose.to_string()).unwrap();
+            let compose = workdir.app_compose().unwrap();
+            let document = workdir
+                .prepare_mr_config(&manifest, &config.cvm, &compose, &image(version), None)
+                .unwrap();
+            let info = workdir.instance_info().unwrap();
+            assert_eq!(info.instance_id_seed.len(), 20);
+            assert_eq!(
+                !info.instance_id.is_empty(),
+                used,
+                "{platform:?} {simulated_tee:?} {key_provider} {version}"
+            );
+            if let Some(document) = document {
+                let measured = MrConfigV3::from_document(&document).unwrap().instance_id;
+                assert_eq!(measured, Some(info.instance_id));
+            }
         }
     }
 
