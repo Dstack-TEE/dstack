@@ -282,7 +282,7 @@ impl HostShared {
         let sys_config = deserialize_json_file(host_shared_dir.sys_config_file())?;
         let app_compose = deserialize_json_file(host_shared_dir.app_compose_file())?;
         let instance_info_file = host_shared_dir.instance_info_file();
-        let instance_info = if instance_info_file.exists() {
+        let instance_info = if fs::exists(&instance_info_file)? {
             deserialize_json_file(instance_info_file)?
         } else {
             InstanceInfo::default()
@@ -304,13 +304,22 @@ impl HostShared {
     }
 
     fn copy(host_shared_dir: &Path, host_shared_copy_dir: &Path) -> Result<HostShared> {
+        info!("Mounting host-shared");
+        mount_host_shared(host_shared_dir)?;
+        Self::copy_files(host_shared_dir, host_shared_copy_dir)?;
+        info!("Unmounting host-shared");
+        unmount_host_shared(host_shared_dir)?;
+        HostShared::load(host_shared_copy_dir)
+    }
+
+    fn copy_files(host_shared_dir: &Path, host_shared_copy_dir: &Path) -> Result<()> {
         const SZ_1KB: u64 = 1024;
         const SZ_1MB: u64 = 1024 * SZ_1KB;
 
         let copy = |src: &str, max_size: u64, ignore_missing: bool| -> Result<()> {
             let src_path = host_shared_dir.join(src);
             let dst_path = host_shared_copy_dir.join(src);
-            if !src_path.exists() {
+            if !fs::exists(&src_path)? {
                 if ignore_missing {
                     return Ok(());
                 }
@@ -337,9 +346,6 @@ impl HostShared {
             }
             Ok(())
         };
-        info!("Mounting host-shared");
-        mount_host_shared(host_shared_dir)?;
-
         cmd! {
             mkdir -p $host_shared_copy_dir;
             info "Copying host-shared files";
@@ -358,9 +364,7 @@ impl HostShared {
             copy(ENCRYPTED_ENV, SZ_1KB * 256, true)?;
         }
         copy(USER_CONFIG, SZ_1MB * 50, true)?;
-        info!("Unmounting host-shared");
-        unmount_host_shared(host_shared_dir)?;
-        HostShared::load(host_shared_copy_dir)
+        Ok(())
     }
 }
 
@@ -4756,6 +4760,28 @@ mod sealed_env_file_tests {
         std::os::unix::fs::symlink("missing-target", &sealed_path).unwrap();
         assert!(env_file_exists(&sealed_path).is_err());
         assert!(HostShared::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn instance_info_is_missing_only_if_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (share, copy) = (dir.path().join("share"), dir.path().join("copy"));
+        fs::create_dir(&share).unwrap();
+        fs::write(share.join(SYS_CONFIG), br#"{"vm_config":""}"#).unwrap();
+        fs::write(
+            share.join(APP_COMPOSE),
+            br#"{"manifest_version":"2","name":"test","runner":"docker-compose"}"#,
+        )
+        .unwrap();
+        HostShared::copy_files(&share, &copy).unwrap();
+        let first_boot = HostShared::load(copy.as_path()).unwrap();
+        assert!(first_boot.instance_info.instance_id_seed.is_empty());
+
+        // stat fails on a link to itself, with another error than "not found".
+        std::os::unix::fs::symlink(INSTANCE_INFO, share.join(INSTANCE_INFO)).unwrap();
+        assert!(HostShared::copy_files(&share, &copy).is_err());
+        std::os::unix::fs::symlink(INSTANCE_INFO, copy.join(INSTANCE_INFO)).unwrap();
+        assert!(HostShared::load(copy.as_path()).is_err());
     }
 
     #[test]
