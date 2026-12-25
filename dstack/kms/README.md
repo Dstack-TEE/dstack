@@ -49,12 +49,12 @@ overrides: `tls`, `proxy_protocol` (see below) and Rocket settings such as
 `workers`. The onboard listener serves plain HTTP and does not inherit the
 default `tls`, nor support `proxy_protocol`.
 
-KMS 0.6.4 and earlier read these settings from `[rpc]` (now `guest`),
-`[core.admin]` (now `admin`, credentials included), `[core.onboard]`
-(`address`, `port`, `tls`), and Rocket settings at the top level of the file
-(now in `[listeners.default]`). The KMS refuses to
-start on a config that still sets any of them, naming where each moved, so
-update the config together with the KMS image.
+KMS 0.6.4 and earlier read these settings from `[rpc]` (now `guest`, with its
+`tls` in `[listeners.default]`, without `mutual`), `[core.admin]` (now `admin`,
+credentials included), `[core.onboard]` (`address`, `port`, `tls`), and Rocket
+settings at the top level of the file (now in `[listeners.default]`). The KMS
+refuses to start on a config that still sets any of them, naming where each
+moved, so update the config together with the KMS image.
 
 ## Admin API authentication
 
