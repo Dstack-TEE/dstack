@@ -67,6 +67,35 @@ pub struct PinnedIssuer {
 }
 
 impl RaClientConfig {
+    /// The rustls configuration of a client that checks the server's app id or
+    /// pinned issuer, or skips the CA. `None` for any other, whose TLS is left
+    /// to reqwest.
+    ///
+    /// `cert_validator` and the server's attestation are checked on the
+    /// response, so they are not part of it.
+    pub fn tls_config(&self) -> Result<Option<rustls::ClientConfig>> {
+        let cert = self.tls_client_cert.as_deref();
+        let key = self.tls_client_key.as_deref();
+        if let Some(app_ids) = &self.tls_server_app_ids {
+            if self.tls_skip_ca_verification
+                || self.tls_no_check_hostname
+                || self.tls_pinned_issuer.is_some()
+            {
+                bail!("server app ids are checked on top of full CA verification");
+            }
+            let ca_cert = self
+                .tls_ca_cert
+                .as_deref()
+                .context("server app ids require a CA certificate")?;
+            return tls::config_with_app_ids(ca_cert, cert, key, app_ids.clone()).map(Some);
+        }
+        if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
+            let pinned = self.tls_pinned_issuer.clone();
+            return tls::config_without_ca_verification(cert, key, pinned).map(Some);
+        }
+        Ok(None)
+    }
+
     pub fn into_client(self) -> Result<RaClient> {
         let mut builder = Client::builder()
             .tls_sni(true)
@@ -88,29 +117,8 @@ impl RaClientConfig {
             }
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
-        if let Some(app_ids) = self.tls_server_app_ids {
-            if self.tls_skip_ca_verification
-                || self.tls_no_check_hostname
-                || self.tls_pinned_issuer.is_some()
-            {
-                bail!("server app ids are checked on top of full CA verification");
-            }
-            let ca_cert = self
-                .tls_ca_cert
-                .as_deref()
-                .context("server app ids require a CA certificate")?;
-            builder = builder.use_preconfigured_tls(tls::config_with_app_ids(
-                ca_cert,
-                self.tls_client_cert.as_deref(),
-                self.tls_client_key.as_deref(),
-                app_ids,
-            )?);
-        } else if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
-            builder = builder.use_preconfigured_tls(tls::config_without_ca_verification(
-                self.tls_client_cert.as_deref(),
-                self.tls_client_key.as_deref(),
-                self.tls_pinned_issuer,
-            )?);
+        if let Some(tls_config) = self.tls_config()? {
+            builder = builder.use_preconfigured_tls(tls_config);
         } else if let (Some(cert_pem), Some(key_pem)) = (self.tls_client_cert, self.tls_client_key)
         {
             let identity_pem = format!("{cert_pem}\n{key_pem}");

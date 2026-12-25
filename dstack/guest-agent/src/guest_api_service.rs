@@ -2,7 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashSet, fmt::Debug, path::PathBuf, process::ExitStatus, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    path::PathBuf,
+    process::ExitStatus,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use bollard::{container::ListContainersOptions, Docker};
@@ -18,7 +24,7 @@ use guest_api::{
 use host_api::Notification;
 use ra_rpc::{CallContext, RpcCall};
 use tokio::{process::Command, task::spawn_blocking, time::timeout};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::{rpc_service::ExternalRpcHandler, AppState};
 
@@ -87,7 +93,16 @@ impl GuestApiRpc for GuestApiHandler {
         .await
         .context("NetworkInfo request timed out")?
         .context("NetworkInfo worker failed")??;
-        info.wg_info = get_wg_info().await.unwrap_or_else(|e| e.to_string());
+        info.wg_info = run_wg(&[]).await.unwrap_or_else(|e| e.to_string());
+        let preshared_keys = run_wg(&["show", "all", "preshared-keys"])
+            .await
+            .inspect_err(|err| warn!("failed to read WireGuard preshared keys: {err:#}"))
+            .unwrap_or_default();
+        let uses_preshared_key = wg_preshared_key_usage(&preshared_keys);
+        for interface in &mut info.interfaces {
+            interface.uses_wg_preshared_key =
+                uses_preshared_key.get(interface.name.as_str()).copied();
+        }
         Ok(info)
     }
 
@@ -221,6 +236,7 @@ fn get_interfaces() -> Vec<Interface> {
                 tx_bytes: network.total_transmitted(),
                 rx_errors: network.total_errors_on_received(),
                 tx_errors: network.total_errors_on_transmitted(),
+                uses_wg_preshared_key: None,
             })
         })
         .collect()
@@ -254,15 +270,27 @@ fn get_dns_servers() -> Vec<String> {
     dns_servers
 }
 
-async fn get_wg_info() -> Result<String> {
+async fn run_wg(args: &[&str]) -> Result<String> {
     let mut command = Command::new("wg");
-    command.kill_on_drop(true);
+    command.args(args).kill_on_drop(true);
     let output = timeout(WG_COMMAND_TIMEOUT, command.output())
         .await
         .context("wg command timed out")?
         .context("failed to run wg")?;
     ensure_command_success("wg", output.status)?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Per interface, whether all of its peers have a pre-shared key, from the
+/// output of `wg show all preshared-keys`.
+fn wg_preshared_key_usage(output: &str) -> HashMap<&str, bool> {
+    let mut usage = HashMap::new();
+    for line in output.lines() {
+        if let [interface, _peer, key] = line.split('\t').collect::<Vec<_>>()[..] {
+            *usage.entry(interface).or_insert(true) &= key != "(none)";
+        }
+    }
+    usage
 }
 
 fn ensure_command_success(command: &str, status: ExitStatus) -> Result<()> {
@@ -296,8 +324,18 @@ fn perr<T, E: Debug>(result: Result<T, E>) {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_command_success;
-    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+    use super::{ensure_command_success, wg_preshared_key_usage};
+    use std::{collections::HashMap, os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    #[test]
+    fn an_interface_uses_preshared_keys_only_if_every_peer_does() {
+        let output = "dstack-wg0\tpeer1\tkey\ndstack-wg0\tpeer2\tkey\n\
+                      dstack-wg1\tpeer3\tkey\ndstack-wg1\tpeer4\t(none)\n";
+        assert_eq!(
+            wg_preshared_key_usage(output),
+            HashMap::from([("dstack-wg0", true), ("dstack-wg1", false)])
+        );
+    }
 
     #[test]
     fn command_status_accepts_zero_exit_code() {

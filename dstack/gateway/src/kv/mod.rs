@@ -58,6 +58,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use certbot::ChallengeKind;
+use dstack_gateway_rpc::wg_preshared_key::WgPresharedKey;
 
 use crate::models::InstanceInfo;
 use crate::time::{encode_ts, now_secs};
@@ -139,6 +140,13 @@ pub struct InstanceRecord {
     /// a pre-field record has to read as "not known", not "empty token".
     #[serde(default)]
     pub agent_token: Option<String>,
+    /// WireGuard pre-shared key every node renders for this peer. Present only
+    /// when the registering node told the CVM to use it (see
+    /// [`GlobalWgPresharedKeyConfig`]), so it always matches what the CVM set.
+    ///
+    /// Skipped when absent, so a record without one encodes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_preshared_key: Option<WgPresharedKey>,
 }
 
 /// What an operator has said about an instance's ports, under
@@ -203,6 +211,7 @@ impl From<&InstanceInfo> for InstanceRecord {
             // outlive the instance that earned it.
             health_check: Some(info.health_check()),
             agent_token: info.agent_token.clone(),
+            wg_preshared_key: info.wg_preshared_key.clone(),
         }
     }
 }
@@ -274,6 +283,26 @@ pub struct NodeData {
     pub wg_public_key: String,
     pub wg_endpoint: String,
     pub wg_ip: String,
+}
+
+/// Features this node's build supports, at `node/features/<id>`.
+///
+/// Written at startup right after [`NodeData`], so it is only current while it
+/// is newer than that record: a node rolled back to a build that predates it
+/// rewrites `node/info` and leaves this one behind, and reads as supporting
+/// nothing. See [`KvStore::nodes_without_wg_preshared_keys`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeFeatures {
+    /// Renders the WireGuard pre-shared keys stored in instance records.
+    #[serde(default)]
+    pub wg_preshared_key: bool,
+}
+
+impl NodeFeatures {
+    /// What this build supports.
+    pub const CURRENT: Self = Self {
+        wg_preshared_key: true,
+    };
 }
 
 /// Certificate credentials (ACME account)
@@ -482,6 +511,19 @@ pub struct GlobalWgKeyProofConfig {
     pub require_key_proof: bool,
 }
 
+/// WireGuard pre-shared key policy (stored in KV, synced across nodes).
+///
+/// Read only at registration: the registering node decides whether the
+/// instance record carries the CVM's key and tells the CVM the same, so every
+/// node renders what the CVM was told and a toggle reaches each CVM at its
+/// next registration instead of cutting tunnels off at once. An absent record
+/// means "off"; a corrupt one means "on".
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalWgPresharedKeyConfig {
+    /// Use the pre-shared key a CVM sends at registration.
+    pub use_preshared_keys: bool,
+}
+
 // Key prefixes and builders
 pub mod keys {
     use super::NodeId;
@@ -495,6 +537,7 @@ pub mod keys {
     pub const NODE_PREFIX: &str = "node/";
     pub const NODE_INFO_PREFIX: &str = "node/info/";
     pub const NODE_STATUS_PREFIX: &str = "node/status/";
+    pub const NODE_FEATURES_PREFIX: &str = "node/features/";
     pub const CONN_PREFIX: &str = "conn/";
     pub const HANDSHAKE_PREFIX: &str = "handshake/";
     pub const LAST_SEEN_NODE_PREFIX: &str = "last_seen/node/";
@@ -508,6 +551,7 @@ pub mod keys {
     pub const GLOBAL_CERTBOT_CONFIG: &str = "global/certbot_config";
     pub const GLOBAL_TOMBSTONE_GC_CONFIG: &str = "global/tombstone_gc_config";
     pub const GLOBAL_WG_KEY_PROOF_CONFIG: &str = "global/wg_key_proof_config";
+    pub const GLOBAL_WG_PRESHARED_KEY_CONFIG: &str = "global/wg_preshared_key_config";
     pub const GLOBAL_ACME_CREDENTIALS: &str = "global/acme_credentials";
     pub const GLOBAL_ACME_ATTESTATION: &str = "global/acme_attestation";
     pub const GLOBAL_ACME_ROTATION_LOCK: &str = "global/acme_rotation_lock";
@@ -539,6 +583,10 @@ pub mod keys {
 
     pub fn node_status(node_id: NodeId) -> String {
         format!("{NODE_STATUS_PREFIX}{node_id}")
+    }
+
+    pub fn node_features(node_id: NodeId) -> String {
+        format!("{NODE_FEATURES_PREFIX}{node_id}")
     }
 
     pub fn conn(instance_id: &str, node_id: NodeId) -> String {
@@ -737,10 +785,21 @@ trait GetPutCodec {
         &self,
         prefix: &str,
     ) -> impl Iterator<Item = T>;
-    fn iter_decoded_strict<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        prefix: &str,
-    ) -> impl Iterator<Item = (String, Result<T>)>;
+}
+
+fn nodes_without_wg_preshared_keys(state: &NodeState) -> Vec<NodeId> {
+    state
+        .iter_by_prefix(keys::NODE_INFO_PREFIX)
+        .filter_map(|(key, info)| {
+            let node_id = keys::parse_node_info_key(key)?;
+            let supported = state
+                .get(&keys::node_features(node_id))
+                .filter(|f| f.meta.node == info.meta.node && f.meta.seq > info.meta.seq)
+                .and_then(|f| decode::<NodeFeatures>(f.value.as_ref()?).ok())
+                .is_some_and(|f| f.wg_preshared_key);
+            (!supported).then_some(node_id)
+        })
+        .collect()
 }
 
 impl GetPutCodec for NodeState {
@@ -836,25 +895,6 @@ impl GetPutCodec for NodeState {
                 }
             };
             Some(value)
-        })
-    }
-
-    /// Like [`Self::iter_decoded`], but surfaces undecodable records instead of
-    /// skipping them.
-    ///
-    /// Tombstoned keys are still skipped — a deleted record and an unreadable
-    /// one call for opposite responses, and only this form lets the caller tell
-    /// them apart.
-    fn iter_decoded_strict<T: for<'de> serde::Deserialize<'de>>(
-        &self,
-        prefix: &str,
-    ) -> impl Iterator<Item = (String, Result<T>)> {
-        self.iter_by_prefix(prefix).filter_map(|(key, entry)| {
-            let value = entry.value.as_ref()?;
-            Some((
-                key.to_string(),
-                decode(value).with_context(|| format!("corrupt record at KV key {key}")),
-            ))
         })
     }
 }
@@ -1345,18 +1385,27 @@ impl KvStore {
     }
 
     /// Load all instances from the sync store.
+    ///
+    /// A record last written by a node that does not render pre-shared keys
+    /// loses its key here: that node dropped the key the CVM sent and told it
+    /// to run without one, and the key in the record is a stale copy its
+    /// compat layer carried forward. Rendering it would break the tunnel from
+    /// every other node.
     pub fn load_all_instances(&self) -> LoadedInstances {
+        let state = self.persistent.read();
+        let unsupported = nodes_without_wg_preshared_keys(&state);
         let mut loaded = LoadedInstances::default();
-        for (key, result) in self
-            .persistent
-            .read()
-            .iter_decoded_strict::<InstanceRecord>(keys::INST_PREFIX)
-        {
-            let Some(instance_id) = keys::parse_inst_key(&key) else {
+        for (key, entry) in state.iter_by_prefix(keys::INST_PREFIX) {
+            let (Some(instance_id), Some(value)) = (keys::parse_inst_key(key), &entry.value) else {
                 continue;
             };
-            match result {
-                Ok(data) => {
+            match decode::<InstanceRecord>(value)
+                .with_context(|| format!("corrupt record at KV key {key}"))
+            {
+                Ok(mut data) => {
+                    if unsupported.contains(&entry.meta.node) {
+                        data.wg_preshared_key = None;
+                    }
                     loaded.decoded.insert(instance_id.into(), data);
                 }
                 Err(err) => {
@@ -1376,6 +1425,20 @@ impl KvStore {
         self.persistent
             .write()
             .put_encoded(keys::node_info(node_id), data, true)
+    }
+
+    /// Publish what this node's build supports. Call after [`Self::sync_node`].
+    pub fn sync_node_features(&self, features: &NodeFeatures) -> Result<()> {
+        self.persistent
+            .write()
+            .put_encoded(keys::node_features(self.my_node_id), features, false)
+    }
+
+    /// Nodes that would not render a WireGuard pre-shared key: those without a
+    /// [`NodeFeatures`] record newer than their `node/info`, written by the
+    /// same node, that says they do.
+    pub fn nodes_without_wg_preshared_keys(&self) -> Vec<NodeId> {
+        nodes_without_wg_preshared_keys(&self.persistent.read())
     }
 
     /// Load all nodes from sync store
@@ -1401,11 +1464,11 @@ impl KvStore {
 
     /// Remove a gateway node from replicated state.
     ///
-    /// Writes tombstones for the node's info, status, and sync address, and
-    /// drops this node's own last_seen observation of it. The `__peer_addr`
-    /// tombstone doubles as the cluster-wide removal signal: every gateway
-    /// prunes its sync peer set when it observes the deletion (see
-    /// [`Self::prune_removed_peers`]).
+    /// Writes tombstones for the node's info, features, status, and sync
+    /// address, and drops this node's own last_seen observation of it. The
+    /// `__peer_addr` tombstone doubles as the cluster-wide removal signal:
+    /// every gateway prunes its sync peer set when it observes the deletion
+    /// (see [`Self::prune_removed_peers`]).
     ///
     /// Returns whether any of the node's persistent records was live before
     /// the tombstones were written, so a node known only by its sync address
@@ -1417,6 +1480,7 @@ impl KvStore {
             [
                 persistent.delete(keys::node_info(node_id))?,
                 persistent.delete(keys::node_status(node_id))?,
+                persistent.delete(keys::node_features(node_id))?,
                 persistent.delete(keys::peer_addr(node_id))?,
             ]
         };
@@ -1713,6 +1777,26 @@ impl KvStore {
     pub fn set_wg_key_proof_config(&self, config: &GlobalWgKeyProofConfig) -> Result<()> {
         self.persistent.write().put_encoded(
             keys::GLOBAL_WG_KEY_PROOF_CONFIG.to_string(),
+            config,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Get the WireGuard pre-shared key policy, if an operator has stored one.
+    ///
+    /// `None` means "off". A corrupt record is an error, which registration
+    /// reads as "on" (see `ProxyInner::use_wg_preshared_keys`).
+    pub fn get_wg_preshared_key_config(&self) -> Result<Option<GlobalWgPresharedKeyConfig>> {
+        self.persistent
+            .read()
+            .decode_strict(keys::GLOBAL_WG_PRESHARED_KEY_CONFIG)
+    }
+
+    /// Store the WireGuard pre-shared key policy, replicating it to every node.
+    pub fn set_wg_preshared_key_config(&self, config: &GlobalWgPresharedKeyConfig) -> Result<()> {
+        self.persistent.write().put_encoded(
+            keys::GLOBAL_WG_PRESHARED_KEY_CONFIG.to_string(),
             config,
             true,
         )?;
@@ -2925,6 +3009,7 @@ mod value_encoding_tests {
                 port_policy_hash: String::new(),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .expect("sync should succeed");
@@ -3200,6 +3285,7 @@ mod corruption_tests {
                 port_policy_hash: String::new(),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .expect("seed");
@@ -3671,6 +3757,7 @@ mod corruption_tests {
                     port_policy_hash: String::new(),
                     health_check: None,
                     agent_token: None,
+                    wg_preshared_key: None,
                 },
             )
             .expect("sync should succeed");
@@ -3858,6 +3945,7 @@ mod tombstone_gc_tests {
                 port_policy_hash: String::new(),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .expect("seed");

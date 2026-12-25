@@ -24,7 +24,7 @@ use dstack_gateway_rpc::{
     SetCertbotConfigRequest, SetDefaultDnsCredentialRequest, SetInstancePortPolicyRequest,
     SetInstanceReadyRequest, SetNodeStatusRequest, SetNodeUrlRequest, SetTombstoneGcConfigRequest,
     StatusResponse, StoreSyncStatus, TombstoneGcConfigResponse, UpdateDnsCredentialRequest,
-    WaveKvStatusResponse, WgKeyProofConfig, ZtDomainCertStatus,
+    WaveKvStatusResponse, WgKeyProofConfig, WgPresharedKeyConfig, ZtDomainCertStatus,
     ZtDomainConfig as ProtoZtDomainConfig, ZtDomainInfo,
 };
 use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
@@ -36,8 +36,8 @@ use crate::{
     distributed_certbot::MAX_RENEW_TIMEOUT_SECS,
     kv::{
         import::Rejection, CertData, DnsCredential, DnsProvider, GlobalCertbotConfig,
-        GlobalTombstoneGcConfig, GlobalWgKeyProofConfig, NodeStatus, PortFlags, PortPolicy,
-        ZtDomainConfig,
+        GlobalTombstoneGcConfig, GlobalWgKeyProofConfig, GlobalWgPresharedKeyConfig, NodeStatus,
+        PortFlags, PortPolicy, ZtDomainConfig,
     },
     main_service::Proxy,
     models::PortPolicyView,
@@ -103,6 +103,7 @@ impl AdminRpcHandler {
                     num_connections: instance.num_connections(),
                     ready: Some(instance.is_ready()),
                     health: instance.health().as_str().to_string(),
+                    uses_wg_preshared_key: Some(instance.wg_preshared_key.is_some()),
                 })
                 .collect::<Vec<_>>()
         };
@@ -208,6 +209,7 @@ impl AdminRpc for AdminRpcHandler {
                 num_connections: instance.num_connections(),
                 ready: Some(instance.is_ready()),
                 health: instance.health().as_str().to_string(),
+                uses_wg_preshared_key: Some(instance.wg_preshared_key.is_some()),
             };
             Ok(GetInfoResponse {
                 found: true,
@@ -941,6 +943,37 @@ impl AdminRpc for AdminRpcHandler {
         }
         .await;
         self.audit("set_wg_key_proof_config", &subject, result)
+    }
+
+    // ==================== WireGuard Pre-Shared Key Policy ====================
+
+    async fn get_wg_preshared_key_config(self) -> Result<WgPresharedKeyConfig> {
+        let stored = self.state.kv_store().get_wg_preshared_key_config()?;
+        Ok(WgPresharedKeyConfig {
+            use_preshared_keys: Some(stored.is_some_and(|c| c.use_preshared_keys)),
+        })
+    }
+
+    async fn set_wg_preshared_key_config(self, request: WgPresharedKeyConfig) -> Result<()> {
+        let subject = format!("use_preshared_keys {:?}", request.use_preshared_keys);
+        let result = async {
+            let use_preshared_keys = request
+                .use_preshared_keys
+                .context("`use_preshared_keys` is required")?;
+            if use_preshared_keys {
+                let unsupported = self.state.kv_store().nodes_without_wg_preshared_keys();
+                ensure!(
+                    unsupported.is_empty(),
+                    "gateway nodes {unsupported:?} do not support WireGuard preshared keys, \
+                     upgrade or remove them first"
+                );
+            }
+            self.state
+                .kv_store()
+                .set_wg_preshared_key_config(&GlobalWgPresharedKeyConfig { use_preshared_keys })
+        }
+        .await;
+        self.audit("set_wg_preshared_key_config", &subject, result)
     }
 
     async fn set_instance_port_policy(self, request: SetInstancePortPolicyRequest) -> Result<()> {

@@ -214,6 +214,64 @@ it must keep a connection on one node (`Info` and `RegisterCvm` share it). A
 balancer that routes each request separately can split the two, and that node
 then refuses the proof.
 
+## WireGuard pre-shared keys
+
+A WireGuard handshake rests on Curve25519, so tunnel traffic recorded today
+could be decrypted by a future quantum computer. WireGuard's mitigation is a
+symmetric pre-shared key mixed into each handshake. Each CVM generates a random
+32-byte key per gateway cluster and sends it with `RegisterCvm`, which runs
+over RA-TLS, so the key never travels over WireGuard itself. The CVM keeps the
+key as long as it keeps its WireGuard key: until it reboots.
+
+The CVM sends the key only over a post-quantum TLS key exchange. Gateways up to
+0.6.7 have none, so a CVM registers with them without a key. Do not add such a
+node, or roll one back, while the switch below is on: the other nodes would
+sync the stored keys to it over a classical key exchange.
+
+Both ends of a tunnel must agree. If only one side has the key, every
+handshake fails. Whether the gateway uses the key is one cluster-wide switch
+in the replicated KV, read with `GetWgPresharedKeyConfig` and toggled at
+runtime with `SetWgPresharedKeyConfig` (admin RPCs). It is off until set. When
+it is on, the node that takes a registration stores the key in the instance
+record and replies with `use_preshared_key = true`. Every node then sets the
+key as that peer's `PresharedKey`, and the CVM sets it on every gateway peer.
+When it is off, the node stores no key and the reply says not to use one. Old
+CVMs send no key and keep working without one.
+
+The switch is read only at registration, so each CVM picks up a change at its
+next registration (within three minutes). Its tunnels to other nodes fail
+handshakes until the updated record reaches them through sync. If the stored
+policy cannot be decoded, nodes use keys until it is overwritten.
+
+Every node needs a build that supports the key before the switch goes on. A
+node that predates it renders no key, so its tunnels to CVMs that use one fail.
+Each node therefore publishes its supported features at startup, and
+`SetWgPresharedKeyConfig` refuses to turn the switch on while any node in the
+cluster has not published support, naming those nodes. A node rolled back to
+an older build reads as unsupported again. The check runs only when the switch
+is turned on: before rolling a node back, or adding one on an older build,
+turn the switch off and let every CVM re-register.
+
+If a node was rolled back with the switch still on, turning the switch off is
+not enough: the older build never clears the keys already set on its WireGuard
+interface, so its handshakes keep failing. Turn the switch off, then stop the
+gateway on that node, delete the interface (`ip link del <interface>`) or reboot
+the machine, and start the gateway again.
+
+A CVM that registers through such a node anyway is told to run without a key,
+but the node carries the stored key forward in the instance record. The other
+nodes ignore the key in a record last written by a node without support, so
+they keep matching the CVM.
+
+The admin `Status` and `GetInfo` RPCs report per CVM whether the answering node
+uses a key for it (`uses_wg_preshared_key`). The CVM's guest API reports the
+same for each of its WireGuard interfaces in `NetworkInfo`.
+
+The key itself is kept out of logs, the dashboard and the status, peer and debug
+RPCs. It is stored in the instance record in the replicated KV and in each
+node's rendered WireGuard config (mode `0600`), next to the node's own
+WireGuard private key.
+
 ## Metrics
 
 The admin server exposes Prometheus metrics at `GET /metrics`. It is part of the
