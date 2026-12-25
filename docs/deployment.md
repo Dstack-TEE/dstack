@@ -367,13 +367,16 @@ working WireGuard configuration remains active while other clusters continue
 to register and update normally.
 
 `gateway_urls` and `gateway_clusters` are mutually exclusive in the VMM
-configuration. The VMM refuses to start if both are non-empty. For compatibility
-with sys-config files produced elsewhere, the guest prefers `gateway_clusters`
-and logs a warning when both forms are present.
+configuration, and `dstack-vmm check-config` rejects a file with both. Set
+`gateway_urls = []`: a file that leaves it out gets a built-in default. The VMM
+itself starts with both, and guests from 0.6.0 on then use `gateway_clusters`
+and log a warning. Older guests only read `gateway_urls`, so keep it while the
+host runs any.
 
 ```toml
 [cvm]
 kms_urls = ["https://kms.example.com:9201"]
+gateway_urls = []
 
 [[cvm.gateway_clusters]]
 name = "primary"
