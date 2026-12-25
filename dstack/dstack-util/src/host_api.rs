@@ -6,7 +6,7 @@ use crate::utils::{deserialize_json_file, sha256, SysConfig};
 use anyhow::{anyhow, bail, Context, Result};
 use dcap_qvl::collateral::{CollateralClient, PHALA_PCCS_URL};
 use dstack_types::{
-    shared_filenames::{HOST_SHARED_DIR, SYS_CONFIG},
+    shared_filenames::{host_shared_dir, SYS_CONFIG},
     Platform,
 };
 use host_api::{
@@ -58,7 +58,7 @@ impl HostApi {
             Some(url) => Self::new(Some(url), None),
             None => {
                 let local_config: SysConfig =
-                    deserialize_json_file(format!("{HOST_SHARED_DIR}/{SYS_CONFIG}"))?;
+                    deserialize_json_file(host_shared_dir().join(SYS_CONFIG))?;
                 let pccs = local_config.collateral_urls().pccs;
                 Self::new(local_config.host_api_url, pccs)
             }
