@@ -187,8 +187,11 @@ images moved from Docker Hub to `ghcr.io/dstack-tee`, for example
 `ghcr.io/dstack-tee/dstack-kms:0.6.0`.
 
 The KMS and Gateway admin APIs now fail closed: with the admin API enabled but
-no `auth_token` or `htpasswd_file`, the service refuses to start. Old
-configuration files still parse, and removed keys are ignored.
+no `auth_token` or `htpasswd_file`, the service refuses to start. Removed keys
+are ignored. Listener settings moved to `[listeners.*]`: since 0.6.5, both
+services refuse a file that has them in the old places, and name the new ones.
+0.6.0 to 0.6.4 read only the old places, with `[core.admin]` for
+`[listeners.admin]`.
 
 | Combination | Works? |
 |---|---|
@@ -227,8 +230,11 @@ least 2816 MiB of memory, and it must be able to download the 0.6.0 image.
 
 Configuration changes:
 
+- Move `[rpc]` to `[listeners.guest]`, `[rpc.tls]` to
+  `[listeners.default.tls]`, `address` and `port` of `[core.onboard]` to
+  `[listeners.onboard]`, and `[default]` to `[listeners.default]`.
 - `[rpc.tls.mutual]` and `core.admin_token_hash` are gone. Admin RPCs such as
-  `ClearImageCache` now live on the `[core.admin]` listener.
+  `ClearImageCache` now live on the `[listeners.admin]` listener.
 - Key release on AMD SEV-SNP, AWS NitroTPM, and AWS Nitro Enclaves stays off
   until you set `sev_snp_key_release`, `aws_nitro_tpm_key_release`, or
   `nitro_enclave_key_release`.
@@ -237,12 +243,15 @@ Configuration changes:
   this cluster, it can only use that public entry, so set the option to `true`
   on the source node, and remove it once every node is upgraded.
 - A KMS without a key handover path does not start. Configure the admin
-  listener with `[core.admin.tls]` (`key` and `certs`) and an admin token, or
-  set `core.onboard.public_key_handover = true`. The built-in default enables
-  the admin listener with TLS, so it needs `core.admin.auth_token`,
-  `DSTACK_KMS_ADMIN_TOKEN` or `core.admin.auth_token_hash` to start. In a KMS
-  app compose, which is public, use `auth_token_hash` with a high-entropy random
-  token (`openssl rand -hex 32`), since its hash can be brute-forced offline.
+  listener with TLS (`key` and `certs` in `[listeners.default.tls]` or
+  `[listeners.admin.tls]`) and an admin token, or turn it off with
+  `listeners.admin.enabled = false` and set
+  `core.onboard.public_key_handover = true`. The built-in default enables the
+  admin listener with TLS, so it needs `listeners.admin.auth_token`,
+  `DSTACK_KMS_ADMIN_TOKEN` or `listeners.admin.auth_token_hash` to start. In a
+  KMS app compose, which is public, use `auth_token_hash` with a high-entropy
+  random token (`openssl rand -hex 32`), since its hash can be brute-forced
+  offline.
 - Auto-bootstrap refuses to overwrite existing root keys.
 
 If you use `auth-simple`, replace it with `dstack-auth`, which reads the same
@@ -264,9 +273,14 @@ carry over, and traffic keeps flowing through the other nodes.
 0.5.x and 0.6.0 nodes do not sync with each other, so avoid admin changes
 during the rollout and finish it promptly. Configuration changes:
 
-- Set `core.admin.auth_token`; the admin API had no authentication in 0.5.x.
-- `core.debug.insecure_skip_attestation` is gone, and a Gateway without a
-  guest agent no longer starts.
+- Set `listeners.admin.auth_token`, or `ADMIN_API_TOKEN` for the Gateway image;
+  the admin API had no authentication in 0.5.x.
+- The image writes its own `gateway.toml`. In one you maintain, move `address`,
+  `port` and `[tls]` into `[listeners.guest]`, the other top-level settings into
+  `[listeners.default]`, and `[core.admin]` to `[listeners.admin]`.
+- `[core.debug]` is now `[listeners.debug]`, with `enabled` instead of
+  `insecure_enable_debug_rpc`. `insecure_skip_attestation` is gone, and a
+  Gateway without a guest agent no longer starts.
 - A certificate configured in `[core.proxy]` is ignored. Install it with
   `Admin.ImportCert` instead (see [dstack-gateway.md](./dstack-gateway.md)).
 
