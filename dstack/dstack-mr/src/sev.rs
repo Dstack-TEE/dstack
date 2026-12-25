@@ -197,7 +197,7 @@ pub fn validate_measurement_input(input: &MeasurementInput) -> Result<()> {
 
     let mut has_kernel_hashes_section = false;
     let mut measured_pages = 0u64;
-    for section in &input.ovmf_sections {
+    for (i, section) in input.ovmf_sections.iter().enumerate() {
         if section.size == 0 {
             bail!("ovmf section size must be greater than zero");
         }
@@ -207,6 +207,11 @@ pub fn validate_measurement_input(input: &MeasurementInput) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("ovmf metadata page count overflow"))?;
         if measured_pages > MAX_OVMF_METADATA_PAGES {
             bail!("ovmf metadata page count must not exceed {MAX_OVMF_METADATA_PAGES}");
+        }
+        // `update_zero_pages` measures the page at `gpa + offset`. Without this
+        // check that addition wraps in a release build and panics in a debug one.
+        if section.gpa.checked_add(section.size).is_none() {
+            bail!("ovmf section {i} guest address range wraps past the end of the address space");
         }
         let section_type = SectionType::from_u32(section.section_type).ok_or_else(|| {
             anyhow::anyhow!("unknown ovmf section_type {:#x}", section.section_type)
@@ -1281,6 +1286,23 @@ mod tests {
             section_type: 1,
         });
         assert!(validate_measurement_input(&input).is_err());
+    }
+
+    /// The measured address of a page is `gpa + offset`, and the document names both.
+    #[test]
+    fn rejects_an_ovmf_section_that_wraps_past_the_address_space() {
+        let mut input = valid_input();
+        input.ovmf_sections[0].gpa = 0xffff_ffff_ffff_f000;
+        input.ovmf_sections[0].size = 0x2000;
+        let vm_config = synthetic_vm_config(&input, &synthetic_mr_config());
+
+        let err = verify_sev_launch(&[0; 48], &[0; 32], &vm_config)
+            .expect_err("a wrapping section must be rejected");
+        assert!(
+            err.to_string()
+                .contains("ovmf section 0 guest address range wraps"),
+            "unexpected error: {err:?}"
+        );
     }
 
     fn valid_input() -> MeasurementInput {
