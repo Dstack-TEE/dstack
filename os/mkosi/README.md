@@ -77,6 +77,18 @@ qemu-system-x86_64 -machine q35 -m 2G -nographic \
   -drive if=virtio,format=raw,file=os/mkosi/build/out/prod/dstack-0.6.1/disk.raw
 ```
 
+Each flavor named in `FLAVORS` is defined by `flavors/<flavor>.env`, which must
+set every option. mkosi exports them to every build script, and scripts test
+these options, never the flavor name:
+
+| Option                 | Meaning                                                      |
+|------------------------|--------------------------------------------------------------|
+| `DSTACK_MKOSI_PROFILE` | profile under `mkosi.profiles/` to build                     |
+| `DSTACK_IMAGE_NAME`    | release directory and archive name, without the version      |
+| `DSTACK_IS_DEV`        | `is_dev` in `metadata.json`; `false` enables the prod checks |
+| `DSTACK_TEE_SIMULATOR` | build and install `dstack-tee-simulator`                     |
+| `DSTACK_STRIP_MODULES` | strip debug info from kernel modules                         |
+
 `image` reuses a component-output cache, which is what makes local iteration
 affordable. `--no-cache` forces the cold path; the release workflow and the
 container path above both pass it, and `repro-check` never consults the cache at

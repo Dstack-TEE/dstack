@@ -132,8 +132,9 @@ fi
 # chain, so print it here rather than making every caller dig it out.
 for flavor in ${FLAVORS:-prod}; do
     dist="$BUILD_DIR/out/$flavor"
-    name=dstack
-    [ "$flavor" = dev ] && name=dstack-dev
+    # shellcheck source=/dev/null
+    source "$REPO_ROOT/os/mkosi/flavors/$flavor.env"
+    name=$DSTACK_IMAGE_NAME
     img="$dist/$name-$DSTACK_VERSION"
     [ -d "$img" ] || continue
     echo

@@ -13,5 +13,5 @@ component_cache_key() {
 }
 
 component_build() {
-    "$COMPONENT_PATH/dstack-rust-build.sh" "$WORK/component-stages/dstack-rust" "$FLAVOR"
+    "$COMPONENT_PATH/dstack-rust-build.sh" "$WORK/component-stages/dstack-rust"
 }

@@ -267,6 +267,10 @@ for flag in systemd.gpt_auto=0 systemd.import_credentials=no; do
 done
 grep -q 'Archiving UKI image' "$D/../image/assemble.sh"
 grep -Fq "FLAVORS=\${FLAVORS:-prod}" "$D/build.sh"
+for flavor in "$D"/flavors/*.env; do
+  diff <(cut -d= -f1 "$D/flavors/prod.env") <(cut -d= -f1 "$flavor") || {
+    echo "$flavor does not set the same options as prod.env" >&2; exit 1; }
+done
 # A cache hit must never be able to answer the question repro-check asks.
 grep -Fq "if [[ \$action == repro-check ]]; then cache=0; fi" "$D/build.sh"
 # repro-check compares the release tarballs, so it must archive unconditionally

@@ -10,6 +10,7 @@ TREE=${1:?mkosi root tree required}
 KERNEL_TREE=${2:?kernel staging tree required}
 OUT=${3:?artifact output directory required}
 FLAVOR=${4:?flavor required}
+: "${DSTACK_IMAGE_NAME:?}" "${DSTACK_IS_DEV:?}"
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:?}
 export SOURCE_DATE_EPOCH TZ=UTC LC_ALL=C
 mkdir -p "$OUT/files"
@@ -124,21 +125,18 @@ ukify build --efi-arch=x64 --stub="$stub" --linux="$kernel" \
   --output="$OUT/files/dstack-uki.efi"
 touch -d "@$SOURCE_DATE_EPOCH" "$OUT/files/"*
 
-is_dev=false; name=dstack
-if [[ $FLAVOR == dev ]]; then is_dev=true; name=dstack-dev; fi
-
 # The kernel build tree is also archived beside the measured payload.
 kernel_devel_artifact=
 if [[ ${DSTACK_TAR_RELEASE:-1} == 1 ]]; then
   tar -C "$KERNEL_TREE" --sort=name --mtime="@$SOURCE_DATE_EPOCH" \
     --owner=0 --group=0 --numeric-owner \
-    --transform="s|^kernel-devel|$name-$DSTACK_VERSION-kernel-devel|" \
+    --transform="s|^kernel-devel|$DSTACK_IMAGE_NAME-$DSTACK_VERSION-kernel-devel|" \
     -czf "$OUT/files/kernel-devel.tar.gz" kernel-devel
   touch -d "@$SOURCE_DATE_EPOCH" "$OUT/files/kernel-devel.tar.gz"
   kernel_devel_artifact=files/kernel-devel.tar.gz
 fi
 
-python3 - "$OUT/artifact-manifest.json" "$name" "$FLAVOR" "$is_dev" \
+python3 - "$OUT/artifact-manifest.json" "$DSTACK_IMAGE_NAME" "$FLAVOR" "$DSTACK_IS_DEV" \
   "${DSTACK_SOURCE_REVISION:?}" "$root_hash" "$data_size" "$DSTACK_VERSION" "$OVMF_VARIANT" \
   "$kernel_devel_artifact" <<'PY'
 import json, sys
