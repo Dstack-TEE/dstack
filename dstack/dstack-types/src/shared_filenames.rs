@@ -23,9 +23,9 @@ pub const HOST_SHARED_DIR_ENV: &str = "DSTACK_HOST_SHARED_DIR";
 ///
 /// `dstack-util setup` runs before `/dstack` is bind-mounted to the work dir,
 /// so it exports [`HOST_SHARED_DIR_ENV`] pointing at the real copy directory.
-/// The `dstack-util` commands and the attestation quote path honor it, falling
-/// back to the canonical [`HOST_SHARED_DIR`]. The guest agent does not: its
-/// config names the files.
+/// The `dstack-util` commands and the attestation quote path, also in the guest
+/// agent, honor it, falling back to the canonical [`HOST_SHARED_DIR`]. For the
+/// files it reads itself, the guest agent uses the paths in its config.
 pub fn host_shared_dir() -> std::path::PathBuf {
     std::env::var_os(HOST_SHARED_DIR_ENV)
         .map(std::path::PathBuf::from)
