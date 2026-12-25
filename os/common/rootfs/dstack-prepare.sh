@@ -188,9 +188,15 @@ has_partition_table() {
 	return 1
 }
 
+# Look for the magic of either LUKS2 header copy. Returns 1 if there is none, 2
+# if the disk cannot be read; cryptsetup isLuks exits with 1 in both cases, but
+# also finds a second copy that is not at 16 KiB.
 has_luks_header() {
-	cryptsetup isLuks "$1" 2>/dev/null && return 0
-	return 1
+	local first second
+	first=$(od -An -tx1 -N6 "$1") || return 2
+	second=$(od -An -tx1 -j16384 -N6 "$1") || return 2
+	[ "$first" = " 4c 55 4b 53 ba be" ] || [ "$second" = " 53 4b 55 4c ba be" ] ||
+		cryptsetup isLuks "$1" 2>/dev/null || return 1
 }
 
 create_data_partition() {
@@ -248,7 +254,13 @@ choose_data_device() {
 	fi
 
 	# 3.1. Check if /dev/vdb has LUKS header (0.5.x upgrade path)
-	if has_luks_header /dev/vdb; then
+	rc=0
+	has_luks_header /dev/vdb || rc=$?
+	if [ "$rc" -eq 2 ]; then
+		log "Error: cannot read /dev/vdb, not creating a partition table"
+		return 1
+	fi
+	if [ "$rc" -eq 0 ]; then
 		log "Detected LUKS on /dev/vdb (dstack 0.5.x upgrade), using whole disk"
 		echo /dev/vdb
 		return 0
