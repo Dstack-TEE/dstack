@@ -62,6 +62,11 @@ trait TeeBackend {
 
     fn create_filesystem(config: &TeeSimulatorConfig) -> Result<Self::Fs>;
     fn prepare_mountpoint(mountpoint: &Path) -> Result<()>;
+    /// Expose the guest device node, if the platform has one, from the mounted
+    /// filesystem. Skipped when the mountpoint is overridden.
+    fn publish_device(_mountpoint: &Path) -> Result<()> {
+        Ok(())
+    }
     fn real_tee_available() -> bool;
 }
 
@@ -98,6 +103,9 @@ fn run_backend<B: TeeBackend>(
     ];
     let session = Session::new(fs, mountpoint, &options)
         .with_context(|| format!("failed to mount FUSE at {}", mountpoint.display()))?;
+    if mountpoint == default_mountpoint {
+        B::publish_device(mountpoint)?;
+    }
 
     info!(
         platform = B::PLATFORM,

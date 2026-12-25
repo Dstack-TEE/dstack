@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    os::fd::AsRawFd as _,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -101,6 +102,27 @@ async fn separate_simulator_process_imports_config_seed_for_tsm_platforms() {
     dcap_qvl::verify::QuoteVerifier::new(host.tdx.root_ca_der())
         .verify(&quote, &host.tdx.sample_collateral().unwrap(), now)
         .unwrap();
+
+    let guest = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(provider.join("tdx_guest"))
+        .unwrap();
+    // struct tdx_report_req: REPORTDATA followed by the TDREPORT.
+    let mut req = [0u8; 64 + 1024];
+    req[..64].copy_from_slice(&rd);
+    let get_report0 = 0xc440_5401u32;
+    assert_eq!(
+        unsafe { libc::ioctl(guest.as_raw_fd(), get_report0 as _, req.as_mut_ptr()) },
+        0
+    );
+    let report = &req[64..];
+    let quote = dcap_qvl::quote::Quote::parse(&quote).unwrap();
+    let td = quote.report.as_td10().unwrap();
+    assert_eq!(report[128..192], rd);
+    assert_eq!(report[528..576], td.mr_td);
+    assert_eq!(report[576..624], td.mr_config_id);
+    assert_eq!(report[864..912], td.rt_mr3);
 
     // The guest verifier's trust anchor comes from the simulator, never from
     // the host, so the published root must be the one that signed this quote.
