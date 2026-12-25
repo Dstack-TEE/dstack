@@ -160,7 +160,7 @@ regorus = { version = "0.10.1", default-features = false, features = ["full-opa"
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 safe-write = "0.2.0"
-rustix = { version = "0.38", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs"] }
 nix = "0.29.0"
 # Vendored: 6.0.2 does not build for musl. See vendor/README.md.
 ktls = { path = "vendor/ktls" }
