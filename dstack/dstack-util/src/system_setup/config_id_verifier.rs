@@ -64,8 +64,10 @@ fn read_snp_host_data() -> Result<[u8; 32]> {
 /// Where the instance info is a concatenated bytes of the following fields:
 /// - compose_hash: [u8; 32]
 /// - app_id: [u8; 20]
-/// - key_provider_type: u8 // 0: none, 1: local, 2: kms, 3: tpm
-/// - key_provider_id: [u8] // KMS CA pubkey, local-sgx MR, or empty for none/tpm
+/// - key_provider_type: u8 // 0: none, 1: local, 2: kms, 3: tpm, 4: sev-snp, 5: tdx-seal
+/// - key_provider_id: [u8] // KMS CA pubkey, local-sgx MR, or empty for the others
+///
+/// When version is 3, the next 32 bytes are the hash of the MrConfigV3 document.
 pub fn verify_mr_config_id(local: LocalMrConfigValues<'_>) -> Result<()> {
     let mode = detect_tee_variant().context("Failed to detect attestation mode")?;
     verify_mr_config_id_for_mode(mode, local)

@@ -540,7 +540,8 @@ pub struct CvmConfig {
     /// QGS (Quote Generation Service) vsock port for kernel-level TSM support.
     /// When set, QEMU will pass this port to tdx-guest for configfs-tsm quote generation.
     /// The guest kernel will use this vsock port to communicate with the host QGS.
-    /// Default is None (disabled), common value is 4050.
+    /// Defaults to 4050, from the built-in `vmm.toml`; leaving it out does not
+    /// turn it off.
     pub qgs_port: Option<u32>,
 
     /// SMBIOS product information for cloud environment detection

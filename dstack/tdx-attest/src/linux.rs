@@ -5,12 +5,11 @@
 //! Pure Rust implementation of TDX attestation operations.
 //!
 //! This module provides TDX quote generation, report retrieval, and RTMR extension
-//! without depending on the C tdx-attest library. It supports three methods for
-//! quote generation (in priority order):
+//! without depending on the C tdx-attest library. It supports two methods for
+//! quote generation (in priority order, see [`get_quote`]):
 //!
-//! 1. ConfigFS - via `/sys/kernel/config/tsm/report/` (Linux 6.7+)
-//! 2. VSock - via QGS (Quote Generation Service) over vsock
-//! 3. TDVMCALL - via `/dev/tdx_guest` ioctl (legacy)
+//! 1. VSock - via QGS (Quote Generation Service) over vsock
+//! 2. ConfigFS - via `/sys/kernel/config/tsm/report/` (Linux 6.7+)
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -350,9 +349,11 @@ pub fn get_key(request: &[u8; TDX_KEY_REQUEST_SIZE]) -> Result<Zeroizing<[u8; TD
 ///
 /// RTMR[index] = SHA384(RTMR[index] || digest)
 ///
-/// Only RTMR indices 2 and 3 are user-extensible.
+/// This function, the mainline kernel driver and the TDX module take any index
+/// from 0 to 3. RTMR0-2 hold the boot measurements, so runtime events belong in
+/// RTMR3.
 ///
-/// Tries two methods:
+/// Uses the first method available:
 /// 1. sysfs interface at `/sys/devices/virtual/misc/tdx_guest/measurements/rtmrN:sha384`
 /// 2. ioctl on `/dev/tdx_guest` (legacy)
 pub fn extend_rtmr(index: u32, _event_type: u32, digest: [u8; 48]) -> Result<()> {

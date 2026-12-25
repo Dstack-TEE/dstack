@@ -596,7 +596,7 @@ pub struct SyncConfig {
     pub node_id: u32,
     /// Data directory for WaveKV persistence
     pub data_dir: String,
-    /// Interval for periodic WAL persistence (default: 10s)
+    /// Interval for periodic WAL persistence (default: 5m)
     #[serde(with = "serde_duration")]
     pub persist_interval: Duration,
     /// How long a KV write may sit in the page cache before the write-ahead log

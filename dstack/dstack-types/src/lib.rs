@@ -1541,8 +1541,9 @@ pub struct NumaNodeConfig {
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RootBusDevice {
-    /// Any single-function device other than a PCIe root port.
+    /// Any other single-function device, an empty PCIe root port included.
     Endpoint,
+    /// A PCIe root port with a device behind it.
     RootPort,
 }
 
@@ -1605,8 +1606,9 @@ pub struct VmConfig {
     pub hotplug_off: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// If true, shared files are provided via a second virtual disk (hd2)
-    /// If false (default), shared files are provided via 9p virtfs
+    /// How the host shares files with the guest: `9p` (virtfs), or `vhd` or
+    /// `vvfat` (a second virtual disk). Empty in configs that predate the
+    /// field, when it was always `9p`.
     #[serde(default)]
     pub host_share_mode: String,
     /// OVMF measurement layout declared by the OS image. When present, verifiers
