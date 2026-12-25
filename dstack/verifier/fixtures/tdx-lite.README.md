@@ -62,24 +62,25 @@ Important fixture properties:
   `quote` + `event_log` + `vm_config` instead.
 
 To verify without image download, use a config whose download URL is unreachable;
-the lite verifier should still pass:
+the lite verifier should still pass. Save it as `verifier-no-download.toml` in
+`dstack/`:
 
 ```toml
 address = "127.0.0.1"
-port = 0
+port = 18080
 image_cache_dir = "/tmp/dstack-verifier-tdx-lite-fixture-cache"
 image_download_url = "http://127.0.0.1:9/should-not-download/{OS_IMAGE_HASH}.tar.gz"
 image_download_timeout_secs = 1
 ```
 
-Then run:
+Then run in `dstack/`:
 
 ```bash
 dstack-verifier --config verifier-no-download.toml \
   --verify verifier/fixtures/tdx-lite-attestation.json
 ```
 
-Expected result: `Valid: true`, with quote, event log, OS image hash, and ACPI
+Expected result: `"is_valid":true`, with quote, event log, OS image hash, and ACPI
 tables all verified. The ACPI digests are regenerated in-process from the
 fixture's VM shape (2 vCPUs, 2 GiB, QEMU 8.2.2) and must equal the ones the
 captured CVM reported.
