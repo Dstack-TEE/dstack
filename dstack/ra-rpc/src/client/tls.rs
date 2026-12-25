@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::PinnedIssuer;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use rustls::{
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -150,9 +150,9 @@ fn crypto_provider() -> Arc<CryptoProvider> {
         .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
 }
 
+/// `identity` is the client certificate and key, in PEM.
 pub(super) fn config_without_ca_verification(
-    cert: Option<&str>,
-    key: Option<&str>,
+    identity: Option<(&str, &str)>,
     pinned: Option<PinnedIssuer>,
 ) -> Result<rustls::ClientConfig> {
     let provider = crypto_provider();
@@ -160,13 +160,12 @@ pub(super) fn config_without_ca_verification(
         algorithms: provider.signature_verification_algorithms,
         pinned,
     };
-    client_config(provider, Arc::new(verifier), cert, key)
+    client_config(provider, Arc::new(verifier), identity)
 }
 
 pub(super) fn config_with_app_ids(
     ca_cert: &str,
-    cert: Option<&str>,
-    key: Option<&str>,
+    identity: Option<(&str, &str)>,
     app_ids: Vec<Vec<u8>>,
 ) -> Result<rustls::ClientConfig> {
     use rustls::pki_types::pem::PemObject;
@@ -181,30 +180,27 @@ pub(super) fn config_with_app_ids(
     client_config(
         provider,
         Arc::new(AppIdCertVerifier { webpki, app_ids }),
-        cert,
-        key,
+        identity,
     )
 }
 
 fn client_config(
     provider: Arc<CryptoProvider>,
     verifier: Arc<dyn ServerCertVerifier>,
-    cert: Option<&str>,
-    key: Option<&str>,
+    identity: Option<(&str, &str)>,
 ) -> Result<rustls::ClientConfig> {
     use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
-    match (cert, key) {
-        (Some(cert), Some(key)) => builder
+    match identity {
+        Some((cert, key)) => builder
             .with_client_auth_cert(
                 CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<Vec<_>, _>>()?,
                 PrivateKeyDer::from_pem_slice(key.as_bytes())?,
             )
             .context("invalid RA-TLS client identity"),
-        (None, None) => Ok(builder.with_no_client_auth()),
-        _ => bail!("RA-TLS client identity requires both certificate and key"),
+        None => Ok(builder.with_no_client_auth()),
     }
 }
