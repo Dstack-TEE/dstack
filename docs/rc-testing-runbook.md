@@ -139,8 +139,8 @@ push by hand — do not push those tags.
 
 KMS first, then gateway, then the app. Each needs the previous one's identity.
 
-1. **VMM.** Copy `dstack/vmm/vmm.toml` and edit: `address` **and** `port` (the
-   `check-config` subcommand requires both at top level), `run_path`, `temp_dir`,
+1. **VMM.** Copy `dstack/vmm/vmm.toml` and edit: `address` (the port can be part
+   of it, as in `"tcp:127.0.0.1:9080"`), `run_path`, `temp_dir`,
    `[image] path` (it is commented out by default), `platform = "tdx"` or
    `"amd-sev-snp"`, a `cid_start` that avoids running VMs, `[supervisor]` paths,
    and `[cvm.port_mapping]` — **enabled, with a range covering every port you
