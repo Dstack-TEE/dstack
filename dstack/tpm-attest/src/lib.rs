@@ -337,6 +337,9 @@ impl TpmContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tpm2::{
+        CommandBuffer, Marshal as _, Tpm2bNvPublic, TpmCc, TpmResponse, TpmSt, TpmaNv, TpmsNvPublic,
+    };
 
     #[test]
     fn test_pcr_selection_to_string() {
@@ -354,6 +357,91 @@ mod tests {
 
         assert_eq!(pub_part, pub_data);
         assert_eq!(priv_part, priv_data);
+    }
+
+    /// Unseal from a TPM that must be sent exactly these commands and gives
+    /// these answers.
+    ///
+    /// The TPM is a file: a command overwrites the gap left for it, and the
+    /// 4096 bytes the device reads next are the padded answer.
+    fn unseal_from(script: &[(TpmCc, TpmResponse)]) -> Result<Option<[u8; 32]>> {
+        let command_size = |command: &TpmCc| match command {
+            TpmCc::NvReadPublic => 14,
+            TpmCc::NvRead => 35,
+            TpmCc::NvUndefineSpace => 31,
+            _ => panic!("no size for {command:?}"),
+        };
+        let mut device = vec![];
+        for (command, answer) in script {
+            let answer_at = device.len() + command_size(command);
+            device.resize(answer_at, 0);
+            device.extend(answer.to_bytes());
+            device.resize(answer_at + 4096, 0);
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs_err::write(file.path(), &device).unwrap();
+
+        let tpm = TpmContext::new(file.path().to_str().unwrap()).unwrap();
+        let result = tpm.unseal(SEALED_NV_INDEX, PRIMARY_KEY_HANDLE, &dstack_pcr_policy());
+
+        let sent = fs_err::read(file.path()).unwrap();
+        assert_eq!(sent.len(), device.len(), "more commands than scripted");
+        let mut at = 0;
+        for (command, _) in script {
+            assert_eq!(sent[at + 6..at + 10], command.to_u32().to_be_bytes());
+            at += command_size(command) + 4096;
+        }
+        result
+    }
+
+    fn tpm_answer(tag: TpmSt, response_code: u32, data: Vec<u8>) -> TpmResponse {
+        TpmResponse {
+            tag,
+            response_code,
+            data,
+        }
+    }
+
+    /// The NV_ReadPublic answer for a written index of `size` bytes.
+    fn nv_public(size: u16) -> TpmResponse {
+        let nv_public = TpmsNvPublic::new(SEALED_NV_INDEX, size, TpmaNv(TpmaNv::WRITTEN));
+        let mut data = CommandBuffer::new();
+        Tpm2bNvPublic { nv_public }.marshal(&mut data);
+        data.put_tpm2b(&[0x00, 0x0b]);
+        tpm_answer(TpmSt::NoSessions, 0, data.into_vec())
+    }
+
+    /// The NV_Read answer carrying `data`.
+    fn nv_data(data: &[u8]) -> TpmResponse {
+        let mut parameters = CommandBuffer::new();
+        parameters.put_u32(2 + data.len() as u32);
+        parameters.put_tpm2b(data);
+        tpm_answer(TpmSt::Sessions, 0, parameters.into_vec())
+    }
+
+    #[test]
+    fn a_short_read_does_not_drop_the_sealed_blob() {
+        let blob = SealedBlob::from_parts(&[1; 32], &[2; 32]).data;
+        let result = unseal_from(&[
+            (TpmCc::NvReadPublic, nv_public(blob.len() as u16)),
+            (TpmCc::NvRead, nv_data(&blob[..blob.len() / 2])),
+        ]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_blob_in_an_old_format_is_dropped() {
+        // TPM2B || TPM2B, as sealed before the blob was SCALE encoded.
+        let blob = [0, 5, 1, 2, 3, 4, 5, 0, 3, 0xaa, 0xbb, 0xcc];
+        let result = unseal_from(&[
+            (TpmCc::NvReadPublic, nv_public(blob.len() as u16)),
+            (TpmCc::NvRead, nv_data(&blob)),
+            (
+                TpmCc::NvUndefineSpace,
+                tpm_answer(TpmSt::Sessions, 0, vec![]),
+            ),
+        ]);
+        assert_eq!(result.unwrap(), None);
     }
 
     #[test]
