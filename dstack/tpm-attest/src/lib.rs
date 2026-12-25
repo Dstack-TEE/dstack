@@ -245,14 +245,9 @@ impl TpmContext {
         };
 
         let sealed_blob = SealedBlob::new(sealed_data);
-        let (pub_bytes, priv_bytes) = match sealed_blob.split() {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("sealed blob in NV index 0x{nv_index:08x} is invalid ({e}); regenerating");
-                let _ = ctx.nv_undefine(nv_index);
-                return Ok(None);
-            }
-        };
+        let (pub_bytes, priv_bytes) = sealed_blob
+            .split()
+            .with_context(|| format!("sealed blob in NV index 0x{nv_index:08x} is invalid"))?;
 
         let data = ctx.unseal(&pub_bytes, &priv_bytes, parent_handle, pcr_selection)?;
 
@@ -368,7 +363,6 @@ mod tests {
         let command_size = |command: &TpmCc| match command {
             TpmCc::NvReadPublic => 14,
             TpmCc::NvRead => 35,
-            TpmCc::NvUndefineSpace => 31,
             _ => panic!("no size for {command:?}"),
         };
         let mut device = vec![];
@@ -430,18 +424,13 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_in_an_old_format_is_dropped() {
-        // TPM2B || TPM2B, as sealed before the blob was SCALE encoded.
-        let blob = [0, 5, 1, 2, 3, 4, 5, 0, 3, 0xaa, 0xbb, 0xcc];
+    fn a_blob_that_does_not_decode_is_not_dropped() {
+        let blob = [0xff; 64];
         let result = unseal_from(&[
             (TpmCc::NvReadPublic, nv_public(blob.len() as u16)),
             (TpmCc::NvRead, nv_data(&blob)),
-            (
-                TpmCc::NvUndefineSpace,
-                tpm_answer(TpmSt::Sessions, 0, vec![]),
-            ),
         ]);
-        assert_eq!(result.unwrap(), None);
+        assert!(result.is_err());
     }
 
     #[test]
