@@ -1777,8 +1777,10 @@ impl App {
         let app_compose = work_dir
             .app_compose()
             .context("Failed to get app compose")?;
+        let image_dir = cfg.image.image_dir(&manifest.image)?;
+        let image = ImageInfo::load(image_dir.join("metadata.json"))?;
         let mr_config = work_dir
-            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, app_epoch)
+            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, &image, app_epoch)
             .context("Failed to prepare mr_config")?;
         let sys_config_str = make_sys_config(
             cfg,

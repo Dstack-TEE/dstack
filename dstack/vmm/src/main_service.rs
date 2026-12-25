@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use dstack_types::{version::Version, AppCompose};
+use dstack_types::AppCompose;
 use dstack_vmm_rpc as rpc;
 use dstack_vmm_rpc::vmm_server::{VmmRpc, VmmServer};
 use dstack_vmm_rpc::{
@@ -1010,21 +1010,12 @@ impl RpcHandler {
         Ok(())
     }
 
-    /// Older guests take the seed the VMM stores before the first boot as a
-    /// sign that the data disk is already initialized, and fail to open it.
     fn validate_new_vm_image(&self, image: &str) -> Result<()> {
-        const MIN_VERSION: Version = Version::new(0, 5, 6);
         let image_dir = self.app.config.image.image_dir(image)?;
-        let info = Image::load(&image_dir)
+        Image::load(&image_dir)
             .with_context(|| format!("failed to load image {image:?}"))?
-            .info;
-        if info.version().is_none_or(|version| version < MIN_VERSION) {
-            bail!(
-                "image {image:?} has version {:?}; new VMs require {MIN_VERSION} or later",
-                info.version
-            );
-        }
-        Ok(())
+            .info
+            .ensure_accepts_new_seed()
     }
 
     fn validate_env_image(

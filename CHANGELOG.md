@@ -24,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disk. Disks with `requirements.ephemeral_data_disk` are still formatted on
   every boot.
 - **New CVMs need guest OS 0.5.6 or later.** The VMM refuses to create one on
-  an older image. Existing CVMs on those images still start if they finished
-  their first boot.
+  an older image, or to start one that has no instance ID seed yet. Existing
+  CVMs on those images still start if they finished their first boot. Move a
+  CVM that has never booted to a newer image.
 - **Let CVMs finish their first boot before upgrading the VMM.** The new VMM
   generates the instance ID seed itself and no longer stores one reported by a
   guest. A CVM still in its first boot during the upgrade gets another seed on

@@ -233,10 +233,11 @@ impl VmWorkDir {
         manifest: &Manifest,
         config: &CvmConfig,
         app_compose: &AppCompose,
+        image: &ImageInfo,
         app_epoch: Option<u32>,
     ) -> Result<Option<String>> {
         let version = launch_mr_config_version(manifest, config, app_compose)?;
-        let instance_info = self.prepare_instance_info(&manifest.app_id, app_compose)?;
+        let instance_info = self.prepare_instance_info(&manifest.app_id, app_compose, image)?;
         match version {
             Some(MrConfigVersion::V3) => self
                 .prepare_mr_config_v3(
@@ -256,6 +257,7 @@ impl VmWorkDir {
         &self,
         manifest_app_id: &str,
         app_compose: &AppCompose,
+        image: &ImageInfo,
     ) -> Result<InstanceInfo> {
         let manifest_app_id = manifest_app_id
             .strip_prefix("0x")
@@ -282,6 +284,7 @@ impl VmWorkDir {
             );
         }
         if instance_info.instance_id_seed.is_empty() {
+            image.ensure_accepts_new_seed()?;
             instance_info.instance_id_seed = vec![0_u8; 20];
             getrandom::fill(&mut instance_info.instance_id_seed)
                 .context("failed to generate instance ID seed")?;
@@ -349,6 +352,13 @@ mod tests {
         workdir
     }
 
+    fn image(version: &str) -> ImageInfo {
+        serde_json::from_value(serde_json::json!({
+            "kernel": "bzImage", "initrd": "initrd", "version": version,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn launch_rederives_the_instance_id_of_a_stored_instance_info() {
         let temp = tempfile::tempdir().unwrap();
@@ -361,20 +371,20 @@ mod tests {
         fs::write(workdir.instance_info_path(), stored.to_string()).unwrap();
         let compose = app_compose(serde_json::json!("3"));
         let info = workdir
-            .prepare_instance_info(&"33".repeat(20), &compose)
+            .prepare_instance_info(&"33".repeat(20), &compose, &image("0.5.5"))
             .unwrap();
         let id_path = [[0x11; 20], [0x33; 20]].concat();
         assert_eq!(info.instance_id_seed, vec![0x11; 20]);
         assert_eq!(info.instance_id, Sha256::digest(id_path)[..20].to_vec());
         assert!(workdir
-            .prepare_instance_info(&"44".repeat(20), &compose)
+            .prepare_instance_info(&"44".repeat(20), &compose, &image("0.5.5"))
             .is_err());
         let compose = AppCompose {
             no_instance_id: true,
             ..compose
         };
         let info = workdir
-            .prepare_instance_info(&"33".repeat(20), &compose)
+            .prepare_instance_info(&"33".repeat(20), &compose, &image("0.5.5"))
             .unwrap();
         assert_eq!(info.instance_id_seed, vec![0x11; 20]);
         assert!(info.instance_id.is_empty());
@@ -407,6 +417,7 @@ mod tests {
                     &manifest,
                     &config.cvm,
                     &app_compose(serde_json::json!(2)),
+                    &image("0.6.8"),
                     None,
                 )
                 .unwrap();
@@ -425,12 +436,16 @@ mod tests {
         let stored = serde_json::json!({ "app_id": "33".repeat(20) });
         fs::write(workdir.instance_info_path(), stored.to_string()).unwrap();
         let compose = app_compose(serde_json::json!("3"));
+        assert!(workdir
+            .prepare_instance_info(&"33".repeat(20), &compose, &image("0.5.5"))
+            .is_err());
+        assert!(workdir.instance_info().unwrap().instance_id_seed.is_empty());
         let info = workdir
-            .prepare_instance_info(&"33".repeat(20), &compose)
+            .prepare_instance_info(&"33".repeat(20), &compose, &image("0.5.6"))
             .unwrap();
         assert_eq!(info.instance_id_seed.len(), 20);
         let again = workdir
-            .prepare_instance_info(&"33".repeat(20), &compose)
+            .prepare_instance_info(&"33".repeat(20), &compose, &image("0.5.6"))
             .unwrap();
         assert_eq!(again.instance_id, info.instance_id);
     }
@@ -441,7 +456,7 @@ mod tests {
         let workdir = new_workdir(&temp);
         let compose = app_compose(serde_json::json!("3"));
         let info = workdir
-            .prepare_instance_info(&format!("0x{}", "33".repeat(20)), &compose)
+            .prepare_instance_info(&format!("0x{}", "33".repeat(20)), &compose, &image("0.5.6"))
             .unwrap();
         let id_path = [&info.instance_id_seed[..], &[0x33; 20]].concat();
         assert_eq!(info.app_id, vec![0x33; 20]);
