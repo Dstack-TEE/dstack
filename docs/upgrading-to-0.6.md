@@ -245,15 +245,19 @@ it:
   such a release, check that the compose file sets `keyring_dir` on the volume:
   `/kms/keyring` for one at `/kms`. For one at `/etc/kms`, set
   `keyring_dir = "/etc/kms/keyring"` and `cert_dir = "/etc/kms/certs"`.
-- `core.admin_token_hash` is gone. Admin RPCs such as `ClearImageCache` now live
-  on the admin listener, which is off by default until 0.6.3.
+- `core.admin_token_hash` is ignored, and with the admin listener on, the KMS
+  then says that no credential is configured. The setting is now
+  `listeners.admin.auth_token_hash` (since 0.6.4).
+- Admin RPCs such as `ClearImageCache` now live on the admin listener. It is off
+  by default until 0.6.3, and answers over HTTPS since 0.6.4.
 - Key release on AMD SEV-SNP, AWS NitroTPM, and AWS Nitro Enclaves stays off
   until you set `sev_snp_key_release`, `aws_nitro_tpm_key_release`, or
   `nitro_enclave_key_release`.
 - `core.onboard.public_key_handover` now defaults to `false`, which removes
   `KMS.GetKmsKey` from the public port (since 0.6.4). While a 0.5.x KMS still
   onboards from this cluster, it can only use that public entry, so set the
-  option to `true` on the source node, and remove it once every node is upgraded.
+  option to `true` on the source node, and remove it once every node is
+  upgraded.
 - Since 0.6.4, a KMS without a key handover path does not start. Configure the
   admin listener with TLS (`key` and `certs` in `[listeners.default.tls]` or
   `[listeners.admin.tls]`) and an admin token, or turn it off with
