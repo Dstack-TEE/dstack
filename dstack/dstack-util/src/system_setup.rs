@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt::Display,
     io::Write as _,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::Deref,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -519,6 +519,16 @@ fn wireguard_endpoint_hosts(config: &str) -> Result<Vec<String>> {
                 .context("invalid WireGuard endpoint")
         })
         .collect()
+}
+
+/// The packet filters that take a WireGuard endpoint host as a source. A name
+/// goes to both, because `wg` may pick an address of either family for it.
+fn wireguard_endpoint_filters(host: &str) -> &'static [&'static str] {
+    match host.parse() {
+        Ok(IpAddr::V4(_)) => &["iptables"],
+        Ok(IpAddr::V6(_)) => &["ip6tables"],
+        Err(_) => &["iptables", "ip6tables"],
+    }
 }
 
 // The gateway's WireGuard fields are rendered into a wg-quick config, and
@@ -1085,14 +1095,26 @@ impl<'a> GatewayContext<'a> {
             cmd!(ignore iptables -w $xtables_wait -F DSTACK_WG 2>/dev/null)?;
             cmd!(ignore iptables -w $xtables_wait -X DSTACK_WG 2>/dev/null)?;
         }
-        cmd!(ignore iptables -w $xtables_wait -N $chain 2>/dev/null)?;
-        cmd!(iptables -w $xtables_wait -F $chain)?;
-        cmd!(ignore iptables -w $xtables_wait -D INPUT -p udp --dport $listen_port -j $chain 2>/dev/null)?;
-        cmd!(iptables -w $xtables_wait -I INPUT -p udp --dport $listen_port -j $chain)?;
-        for endpoint_host in endpoint_hosts {
-            cmd!(iptables -w $xtables_wait -A $chain -s $endpoint_host -j ACCEPT)?;
+        for iptables in ["iptables", "ip6tables"] {
+            cmd!(ignore $iptables -w $xtables_wait -N $chain 2>/dev/null)?;
+            cmd!($iptables -w $xtables_wait -F $chain)?;
+            cmd!(ignore $iptables -w $xtables_wait -D INPUT -p udp --dport $listen_port -j $chain 2>/dev/null)?;
+            cmd!($iptables -w $xtables_wait -I INPUT -p udp --dport $listen_port -j $chain)?;
         }
-        cmd!(iptables -w $xtables_wait -A $chain -j DROP)?;
+        for endpoint_host in endpoint_hosts {
+            // One filter is enough: a name can have addresses of one family only.
+            let mut admitted = false;
+            for iptables in wireguard_endpoint_filters(endpoint_host) {
+                admitted |=
+                    cmd!($iptables -w $xtables_wait -A $chain -s $endpoint_host -j ACCEPT).is_ok();
+            }
+            if !admitted {
+                bail!("failed to admit WireGuard endpoint host {endpoint_host}");
+            }
+        }
+        for iptables in ["iptables", "ip6tables"] {
+            cmd!($iptables -w $xtables_wait -A $chain -j DROP)?;
+        }
         info!(%interface, "starting WireGuard");
         cmd!(wg-quick up $interface)?;
         Ok(())
@@ -4142,7 +4164,7 @@ mod gateway_registration_refresh_tests {
     use super::{
         carry_cluster_preference, gateway_app_ids, gateway_rpc_url, order_by_stickiness,
         parse_wg_ip, parse_wg_public_key, record_accepting_url, validate_wg_endpoint,
-        wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts,
+        wireguard_endpoint_filters, wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts,
     };
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -4511,6 +4533,24 @@ Endpoint = [2001:db8::1]:51822
             ["gateway.example.com", "192.0.2.1", "2001:db8::1"]
         );
         assert!(wireguard_endpoint_hosts("Endpoint = missing-port").is_err());
+    }
+
+    #[test]
+    fn wireguard_endpoints_are_admitted_in_every_family_they_can_have() {
+        let config = "Endpoint = 192.0.2.1:51821\nEndpoint = [2001:db8::1]:51822\nEndpoint = gateway.example.com:51823\n";
+        let filters: Vec<_> = wireguard_endpoint_hosts(config)
+            .unwrap()
+            .iter()
+            .map(|host| wireguard_endpoint_filters(host))
+            .collect();
+        assert_eq!(
+            filters,
+            [
+                &["iptables"][..],
+                &["ip6tables"],
+                &["iptables", "ip6tables"],
+            ]
+        );
     }
 
     #[test]
