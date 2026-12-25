@@ -38,10 +38,10 @@ an infrastructure provider contribute initialization code approved by
 multiple parties and let each party verify its code independently without
 reconstructing the complete compose document.
 
-For a GPU launch, any `init-script-hash` events are followed by
-`gpu-policy-hash`. After successful NVIDIA attestation and policy evaluation,
-`gpu-attestation` follows `boot-mr-done` and precedes `key-provider`. The `gpu-policy-hash` payload is
+Every launch, with or without a GPU, then emits `gpu-policy-hash`. Its payload is
 `SHA-256(JCS(requirements.gpu_policy))`, using `{}` when the field is omitted.
+On a GPU launch, after successful NVIDIA attestation and policy evaluation,
+`gpu-attestation` follows `boot-mr-done` and precedes `key-provider`.
 The `gpu-attestation` payload is JSON containing the verified device count,
 CC/DevTools state, aggregate signed-claim `dbgstat` and `secboot`, and
 `evidence_sha256`.

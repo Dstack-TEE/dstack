@@ -237,7 +237,7 @@ dstack-auth authorizes the canonical `BootInfo` the KMS derives after verifying
 the NitroTPM evidence; it does not verify raw NitroTPM evidence itself. See
 [dstack-auth operations](./dstack-auth-operations.md) for the remaining fields.
 
-For GPU workloads, PCR14 also contains `gpu-policy-hash` immediately after
+Every launch, with or without a GPU, has `gpu-policy-hash` in PCR14 right after
 `compose-hash` and any `init-script-hash` events. Its 32-byte payload must equal
 `SHA-256(JCS(requirements.gpu_policy))`, using `{}` when the policy is omitted.
 Because the verifier replays the event chain against the signed NitroTPM
