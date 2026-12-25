@@ -203,17 +203,7 @@ fn verify_certificate_profile(cert_der: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()> {
-    use std::fs;
-
-    info!(
-        "running in certificate oneshot mode for file: {}",
-        file_path
-    );
-
-    let cert = fs::read(file_path)
-        .map_err(|e| anyhow::anyhow!("failed to read certificate {}: {}", file_path, e))?;
-
+async fn verify_certificate(cert: Vec<u8>, config: &Config) -> Result<serde_json::Value> {
     let cert_der = if cert.starts_with(b"-----BEGIN") {
         let (_, pem) =
             x509_parser::pem::parse_x509_pem(&cert).context("failed to parse PEM certificate")?;
@@ -237,13 +227,34 @@ async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()
     // `os_image_hash_verified` is true.
     let os_image_hash_verified =
         verify_cert_os_image_hash(&verified.attestation, config, &attestation_verifier).await;
-    let output = cert_oneshot_result(
+    Ok(cert_oneshot_result(
         verified.attestation.quote.variant(),
         &verified.attestation.report_data,
         &verified.public_key_der,
         app_info,
         os_image_hash_verified,
+    ))
+}
+
+async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()> {
+    use std::fs;
+
+    info!(
+        "running in certificate oneshot mode for file: {}",
+        file_path
     );
+
+    let cert = fs::read(file_path)
+        .map_err(|e| anyhow::anyhow!("failed to read certificate {}: {}", file_path, e))?;
+    let output = verify_certificate(cert, config)
+        .await
+        .unwrap_or_else(|err| {
+            serde_json::json!({
+                "is_valid": false,
+                "reason": format!("{err:#}"),
+                "details": {},
+            })
+        });
 
     let output_path = format!("{file_path}.ratls-verification.json");
     fs::write(&output_path, serde_json::to_string_pretty(&output)?).map_err(|e| {

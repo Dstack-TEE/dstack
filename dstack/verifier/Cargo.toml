@@ -20,6 +20,10 @@ name = "dstack-verifier"
 path = "src/main.rs"
 required-features = ["binary"]
 
+[[test]]
+name = "oneshot"
+required-features = ["binary"]
+
 [dependencies]
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }

@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: © 2026 Phala Network <dstack@phala.network>
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! One-shot runs that fail, next to the result file of an earlier run that
+//! passed.
+
+use std::process::{Command, Output};
+
+use ra_tls::cert::CertRequest;
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+use serde_json::Value;
+
+/// The option of a mode and its result file, for an input file `input`.
+const CERTIFICATE: (&str, &str) = ("--verify-cert", "input.ratls-verification.json");
+
+/// Runs the verifier in a directory with these files, and returns its output
+/// and what the result file holds afterwards.
+fn run((option, result): (&str, &str), files: &[(&str, &str)]) -> (Output, Option<Value>) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    std::fs::write(path(result), r#"{"is_valid":true}"#).unwrap();
+    for (name, content) in files {
+        std::fs::write(path(name), content).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_dstack-verifier"))
+        .current_dir(&directory)
+        .args([option, "input"])
+        .output()
+        .unwrap();
+    let written = std::fs::read_to_string(path(result)).ok();
+    let written = written.map(|json| serde_json::from_str(&json).unwrap());
+    (output, written)
+}
+
+#[test]
+fn a_failed_certificate_check_replaces_an_earlier_result() {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let no_attestation = CertRequest::builder()
+        .key(&key)
+        .subject("endpoint.example.test")
+        .alt_names(&["endpoint.example.test".to_string()])
+        .usage_server_auth(true)
+        .build()
+        .self_signed()
+        .unwrap()
+        .pem();
+    let not_self_signed = include_str!("../fixtures/tdx-lite-v0-get-tls-key.pem");
+    for (certificate, reason) in [
+        ("", "failed to parse X.509 certificate"),
+        ("-----BEGIN", "failed to parse PEM certificate"),
+        (not_self_signed, "self-signature verification failed"),
+        (&no_attestation, "RA-TLS attestation extension missing"),
+    ] {
+        let (output, written) = run(CERTIFICATE, &[("input", certificate)]);
+        let written = written.expect(reason);
+        assert_eq!(written["is_valid"], false, "{reason}: {written}");
+        assert!(
+            written["reason"].as_str().unwrap().contains(reason),
+            "{reason}: {written}"
+        );
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed, written);
+        assert_eq!(output.status.code(), Some(1));
+    }
+}
