@@ -2160,6 +2160,53 @@ mod tests {
         );
     }
 
+    /// The VMM attaches an image's `tdx_measurement` document to legacy boots
+    /// too, so evidence that passes as lite can also declare the legacy variant.
+    /// It must then be checked against the image.
+    #[tokio::test]
+    async fn legacy_tdx_boot_needs_its_image_despite_a_measurement_document() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/tdx-lite-getquote.json"))
+                .expect("TDX lite getquote fixture parses");
+        let field = |name: &str| fixture[name].as_str().expect("fixture field is a string");
+        let quote = hex::decode(field("quote")).expect("quote is hex");
+        let report = dcap_qvl::quote::Quote::parse(&quote)
+            .expect("fixture quote parses")
+            .report;
+        let attestation = verified_attestation(
+            AttestationQuote::DstackTdx(TdxQuote {
+                quote,
+                event_log: serde_json::from_str(field("event_log")).expect("event log parses"),
+            }),
+            DstackVerifiedReport::DstackTdx(DcapVerifiedReport {
+                report,
+                ..tdx_report("UpToDate", &[])
+            }),
+        );
+        let mut vm_config: serde_json::Value =
+            serde_json::from_str(field("vm_config")).expect("vm_config parses");
+
+        let (url, downloads) = serve_image_archive(Vec::new(), 0).await;
+        let cache = tempfile::tempdir().expect("temp cache dir");
+        let verifier = test_download_verifier(cache.path(), url);
+        for (variant, accepted, expected_downloads) in [("lite", true, 0), ("legacy", false, 1)] {
+            vm_config["tdx_attestation_variant"] = variant.into();
+            let result = verifier
+                .verify_os_image_hash(
+                    vm_config.to_string(),
+                    &attestation,
+                    &mut VerificationDetails::default(),
+                )
+                .await;
+            assert_eq!(result.is_ok(), accepted, "{variant}: {:?}", result.err());
+            assert_eq!(
+                downloads.load(std::sync::atomic::Ordering::SeqCst),
+                expected_downloads,
+                "image downloads for a {variant} boot"
+            );
+        }
+    }
+
     /// The guest agent's v1 surfaces always hand out the MessagePack V1 schema,
     /// while every captured fixture is the legacy SCALE form. Re-encoding a
     /// fixture as V1 must not change a single verification outcome: the same
