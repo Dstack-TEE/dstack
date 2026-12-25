@@ -4591,6 +4591,7 @@ Endpoint = [2001:db8::1]:51822
             "192.0.2.1:99999",
             "0.0.0.0/0:1",
             "192.0.2.1:51820\n[Interface]\nPostUp = id",
+            "gateway\nPostUp:51820",
             "[not-v6]:51820",
         ] {
             assert!(validate_wg_endpoint(endpoint).is_err(), "{endpoint:?}");
