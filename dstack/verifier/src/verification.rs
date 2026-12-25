@@ -2161,8 +2161,9 @@ mod tests {
     }
 
     /// The VMM attaches an image's `tdx_measurement` document to legacy boots
-    /// too, so evidence that passes as lite can also declare the legacy variant.
-    /// It must then be checked against the image.
+    /// too, so evidence that passes as lite can also declare the legacy variant,
+    /// or none: the VMM leaves the field out for legacy boots. It must then be
+    /// checked against the image.
     #[tokio::test]
     async fn legacy_tdx_boot_needs_its_image_despite_a_measurement_document() {
         let fixture: serde_json::Value =
@@ -2189,8 +2190,20 @@ mod tests {
         let (url, downloads) = serve_image_archive(Vec::new(), 0).await;
         let cache = tempfile::tempdir().expect("temp cache dir");
         let verifier = test_download_verifier(cache.path(), url);
-        for (variant, accepted, expected_downloads) in [("lite", true, 0), ("legacy", false, 1)] {
-            vm_config["tdx_attestation_variant"] = variant.into();
+        for (variant, accepted, expected_downloads) in [
+            (Some("lite"), true, 0),
+            (Some("legacy"), false, 1),
+            (None, false, 2),
+        ] {
+            match variant {
+                Some(variant) => vm_config["tdx_attestation_variant"] = variant.into(),
+                None => {
+                    vm_config
+                        .as_object_mut()
+                        .expect("vm_config is an object")
+                        .remove("tdx_attestation_variant");
+                }
+            }
             let result = verifier
                 .verify_os_image_hash(
                     vm_config.to_string(),
@@ -2198,11 +2211,11 @@ mod tests {
                     &mut VerificationDetails::default(),
                 )
                 .await;
-            assert_eq!(result.is_ok(), accepted, "{variant}: {:?}", result.err());
+            assert_eq!(result.is_ok(), accepted, "{variant:?}: {:?}", result.err());
             assert_eq!(
                 downloads.load(std::sync::atomic::Ordering::SeqCst),
                 expected_downloads,
-                "image downloads for a {variant} boot"
+                "image downloads for a boot that declares {variant:?}"
             );
         }
     }
