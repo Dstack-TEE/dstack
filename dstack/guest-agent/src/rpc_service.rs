@@ -1319,7 +1319,14 @@ pub(crate) mod tests {
             root_epoch: 2,
             app_epoch: 2,
         };
-        for (root, app, byte) in [(2, 0, 0x11), (0, 2, 0x22), (0, 0, 0x33)] {
+        for (root, app, byte) in [
+            (2, 0, 0x11),
+            (0, 2, 0x22),
+            (0, 0, 0x33),
+            // Newer epochs must be refused even with their roots at hand.
+            (3, 2, 0x44),
+            (2, 3, 0x55),
+        ] {
             state.inner.historical_roots.lock().await.insert(
                 (root, app),
                 AppRoot::new(root, app, vec![byte; 32], vec![]).unwrap(),
