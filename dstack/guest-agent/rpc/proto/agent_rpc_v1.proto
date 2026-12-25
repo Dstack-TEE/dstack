@@ -178,7 +178,7 @@ message GetKeyRequest {
   // KDF and `purpose` was merely echoed into the chain claim; here the one
   // field feeds both, alongside `algorithm`.
   string domain = 1;
-  // Key type. Exactly `secp256k1` or `ed25519`.
+  // Key type. Exactly `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`.
   //
   // There is no default and no alias: an empty or unrecognised value is an
   // error. v0 defaulted an empty string to secp256k1 and accepted `k256`,
@@ -198,12 +198,14 @@ message GetKeyRequest {
 }
 
 message GetKeyResponse {
-  // The derived private key: 32 raw bytes for both supported algorithms.
+  // The derived private key, 32 raw bytes for every algorithm: the secp256k1
+  // scalar, the ed25519 seed, or the ML-DSA (FIPS 204) key-generation seed.
   bytes key = 1;
   // The corresponding public key. SEC1 compressed, 33 bytes, for secp256k1;
-  // 32 raw bytes for ed25519. This is the exact byte string the signature
-  // chain's first link commits to, so a relying party never has to re-derive
-  // it from `key` to check the chain.
+  // raw bytes for the others: 32 for ed25519, 1952 for ml-dsa-65, 2592 for
+  // ml-dsa-87. This is the exact byte string the signature chain's first link
+  // commits to, so a relying party never has to re-derive it from `key` to
+  // check the chain.
   bytes public_key = 2;
   // Two links, in order:
   //   [0] the app root key's secp256k1 signature over the v1 key claim, which

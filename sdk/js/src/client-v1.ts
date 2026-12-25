@@ -62,9 +62,9 @@ export interface IssueCertResponseV1 {
 export interface GetKeyResponseV1 {
   __name__: Readonly<'GetKeyResponseV1'>
 
-  /** The derived private key: 32 raw bytes for both supported algorithms. */
+  /** The derived private key: 32 raw bytes for every algorithm (the FIPS 204 seed for ML-DSA). */
   key: Uint8Array
-  /** SEC1 compressed (33 bytes) for secp256k1, raw (32 bytes) for ed25519. */
+  /** SEC1 compressed (33 bytes) for secp256k1, raw (32 bytes) for ed25519, FIPS 204 encoded (1952 or 2592 bytes) for ml-dsa-65 or ml-dsa-87. */
   public_key: Uint8Array
   /** Two links: the app root key over the v1 key claim, then the KMS root key. */
   signature_chain: Uint8Array[]
@@ -352,13 +352,13 @@ export class DstackClientV1 {
    * here can derive another.
    *
    * @param domain Caller-chosen domain-separation string. May be empty.
-   * @param algorithm Exactly `secp256k1` or `ed25519`. No default, no `k256` alias.
+   * @param algorithm Exactly `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`. No default, no `k256` alias.
    */
   async getKey(domain: string, algorithm: string, rootEpoch?: number, appEpoch?: number): Promise<GetKeyResponseV1> {
     // v0 defaulted an empty algorithm to secp256k1, which let a typo hand back a
     // key of the wrong type under a name the caller thought meant something else.
     if (!algorithm) {
-      throw new Error('algorithm is required, use "secp256k1" or "ed25519"')
+      throw new Error('algorithm is required, use "secp256k1", "ed25519", "ml-dsa-65" or "ml-dsa-87"')
     }
     // Unset is the current KMS root key epoch; name an older one only to migrate off it.
     if (rootEpoch !== undefined && (!Number.isInteger(rootEpoch) || rootEpoch < 0 || rootEpoch > 0xffffffff)) {
