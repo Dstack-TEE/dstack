@@ -10,6 +10,7 @@ COMPONENT_KERNEL_TREES=(component-stages/kernel)
 component_cache_key() {
     key_value "$KERNEL_VERSION" "$KERNEL_SHA256"
     key_file "$COMPONENT_PATH/kernel-build.sh" "$COMPONENT_PATH/kernel.config" \
+      "$COMPONENT_PATH/kernel-debug.config" \
       "$ROOT/os/common/kernel/patches/0001-x86-tdx-select-dma-direct-remap.patch" \
       "$ROOT/os/common/kernel/patches/0002-acpi-sandbox-block-aml-systemmemory-ram-access.patch" \
       "$ROOT/os/common/kernel/patches/0004-dma-pool-free-atomic-pool-pages-by-physical-address.patch" \

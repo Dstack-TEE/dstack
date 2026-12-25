@@ -136,6 +136,31 @@ FLAVORS="prod dev" ./os/mkosi/repro-build/repro-build.sh
 The development archive is written to `out/dev/dstack-dev-<version>.tar.gz`
 and records `"is_dev": true` in `metadata.json`.
 
+### Debug kernel
+
+`FLAVORS="dev-debug"` builds the development image with KASAN, lockdep
+(`PROVE_LOCKING`), `DEBUG_ATOMIC_SLEEP` and `DEBUG_LIST` enabled, for testing
+kernel modules. The archive is
+`out/dev-debug/dstack-dev-debug-<version>.tar.gz`. This kernel is much slower
+than the regular one.
+
+lockdep makes `mutex_lock()` a GPL-only symbol, so this image has no ZFS
+module. Set `"storage_fs": "ext4"` in `app-compose.json`, because the data disk
+defaults to ZFS.
+
+lockdep stops after its first report, and starting a GPU container triggers one
+in the NVIDIA driver (`nv_system_pm_lock`). To test a GPU module with lockdep,
+run the workload directly in the guest and check that `debug_locks` in
+`/proc/lockdep_stats` is still 1.
+
+The published `dstack-kernel-builder:<version>` image has the production kernel's
+build tree, so modules built with it have no KASAN instrumentation and may not
+match this kernel's lock layouts. Build against the guest's
+`/lib/modules/$(uname -r)/build` instead, or pass
+`out/dev-debug/dstack-dev-debug-<version>-kernel-devel.tar.gz` to
+`os/image/kernel-builder/build.sh` (see
+[below](#kernel-headers-for-out-of-tree-modules)).
+
 ## Kernel headers for out-of-tree modules
 
 The guest rootfs ships the kernel's build tree at
