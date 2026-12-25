@@ -239,6 +239,11 @@ impl TpmaObject {
         self
     }
 
+    pub fn with_no_da(mut self) -> Self {
+        self.0 |= Self::NO_DA;
+        self
+    }
+
     pub fn with_restricted(mut self) -> Self {
         self.0 |= Self::RESTRICTED;
         self
