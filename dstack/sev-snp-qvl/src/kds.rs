@@ -12,8 +12,8 @@ use sev::firmware::guest::AttestationReport;
 
 use crate::{
     amd_snp_product_candidates_for_report, collateral_unavailable, decode_amd_snp_report,
-    ensure_report_data, verify_amd_snp_attestation_with_cert_chain, AmdSnpProduct,
-    AmdSnpTcbVersion, CertBytes, CertEncoding, CollateralUnavailable, QuoteVerifier,
+    ensure_report_data, parse_certificate, verify_amd_snp_attestation_with_cert_chain,
+    AmdSnpProduct, AmdSnpTcbVersion, CertBytes, CertEncoding, CollateralUnavailable, QuoteVerifier,
     VerifiedAmdSnpReport, AMD_KDS_DEFAULT_BASE_URL,
 };
 
@@ -198,7 +198,12 @@ impl AmdKdsClient {
                     &format!("{}/cert_chain", product.kds_name()),
                 );
                 let chain = self.fetch_url(&url, "cert_chain").await?;
-                let (_fetched_ark, ask) = extract_ark_ask_from_amd_kds_cert_chain(&chain)?;
+                let ask = extract_ark_ask_from_amd_kds_cert_chain(&chain)
+                    .and_then(|(_fetched_ark, ask)| {
+                        parse_certificate(&ask, "ask")?;
+                        Ok(ask)
+                    })
+                    .map_err(|err| CollateralUnavailable::unusable(product, "cert_chain", err))?;
                 Ok::<_, anyhow::Error>((product.builtin_ark(), ask))
             })
             .await
@@ -229,10 +234,13 @@ impl AmdKdsClient {
         self.vcek_cache
             .try_get_with(key, async {
                 let vcek_url = amd_kds_vcek_url_with_base(&self.base_url, product, chip_id, tcb)?;
-                Ok::<_, anyhow::Error>(CertBytes {
+                let vcek = CertBytes {
                     bytes: self.fetch_url(&vcek_url, "vcek").await?,
                     encoding: CertEncoding::Der,
-                })
+                };
+                parse_certificate(&vcek, "vcek")
+                    .map_err(|err| CollateralUnavailable::unusable(product, "vcek", err))?;
+                Ok::<_, anyhow::Error>(vcek)
             })
             .await
             .map_err(|err| SharedFetchError(err).into())

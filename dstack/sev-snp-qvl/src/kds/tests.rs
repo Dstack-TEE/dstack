@@ -34,9 +34,18 @@ async fn mock_kds(
     (url, task)
 }
 
+/// The client only checks that an answer is a certificate, so any will do.
+fn certificate() -> &'static [u8] {
+    let ask = CertBytes {
+        bytes: builtin::milan::ASK.to_vec(),
+        encoding: CertEncoding::Pem,
+    };
+    certificate_der(&ask).unwrap().leak()
+}
+
 #[tokio::test]
 async fn concurrent_vcek_misses_share_one_request_and_cache() {
-    let (url, server) = mock_kds(vec![("200 OK", b"certificate")]).await;
+    let (url, server) = mock_kds(vec![("200 OK", certificate())]).await;
     let client = AmdKdsClient::with_base_url(url).unwrap();
     let barrier = Arc::new(tokio::sync::Barrier::new(64));
     let mut tasks = Vec::new();
@@ -52,7 +61,7 @@ async fn concurrent_vcek_misses_share_one_request_and_cache() {
         }));
     }
     for task in tasks {
-        assert_eq!(task.await.unwrap().bytes, b"certificate");
+        assert_eq!(task.await.unwrap().bytes, certificate());
     }
     server.await.unwrap();
     // The listener is now closed: another request could not succeed.
@@ -62,7 +71,7 @@ async fn concurrent_vcek_misses_share_one_request_and_cache() {
             .await
             .unwrap()
             .bytes,
-        b"certificate"
+        certificate()
     );
 }
 
@@ -70,7 +79,7 @@ async fn concurrent_vcek_misses_share_one_request_and_cache() {
 async fn rate_limit_is_typed_and_not_cached_as_invalid_or_success() {
     let (url, server) = mock_kds(vec![
         ("429 Too Many Requests", b"limited"),
-        ("200 OK", b"certificate"),
+        ("200 OK", certificate()),
     ])
     .await;
     let client = AmdKdsClient::with_base_url(url).unwrap();
@@ -88,21 +97,68 @@ async fn rate_limit_is_typed_and_not_cached_as_invalid_or_success() {
             .await
             .unwrap()
             .bytes,
-        b"certificate"
+        certificate()
     );
     server.await.unwrap();
 }
 
 #[tokio::test]
-async fn malformed_certificate_is_not_a_dependency_outage() {
-    let (url, server) = mock_kds(vec![("200 OK", b"not a certificate")]).await;
+async fn an_unusable_vcek_is_unavailable_collateral_and_is_refetched() {
+    let (url, server) = mock_kds(vec![
+        ("200 OK", b"<html>maintenance</html>"),
+        ("200 OK", certificate()),
+    ])
+    .await;
     let client = AmdKdsClient::with_base_url(url).unwrap();
-    let error = client
-        .fetch_ca_chain(AmdSnpProduct::Milan)
-        .await
-        .unwrap_err();
-    assert!(!collateral_unavailable(&error), "{error:#}");
+    let fetch = || client.fetch_vcek(AmdSnpProduct::Milan, &[7; 64], AmdSnpTcbVersion::default());
+    let error = fetch().await.unwrap_err();
+    assert!(collateral_unavailable(&error), "{error:#}");
+    assert_eq!(fetch().await.unwrap().bytes, certificate());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unusable_cert_chain_is_unavailable_collateral_and_is_refetched() {
+    let framing = "-----BEGIN CERTIFICATE-----\nASK\n-----END CERTIFICATE-----\n".repeat(2);
+    let chain = [builtin::milan::ASK, builtin::milan::ARK].concat();
+    let (url, server) = mock_kds(vec![
+        ("200 OK", b"<html>maintenance</html>"),
+        ("200 OK", framing.into_bytes().leak()),
+        ("200 OK", chain.leak()),
+    ])
+    .await;
+    let client = AmdKdsClient::with_base_url(url).unwrap();
+    for _ in 0..2 {
+        let error = client
+            .fetch_ca_chain(AmdSnpProduct::Milan)
+            .await
+            .unwrap_err();
+        assert!(collateral_unavailable(&error), "{error:#}");
+    }
+    client.fetch_ca_chain(AmdSnpProduct::Milan).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_certificate_in_the_quote_is_not_a_dependency_outage() {
+    // Nothing listens here: a request would fail as unavailable collateral.
+    let client = AmdKdsClient::with_base_url("http://127.0.0.1:1").unwrap();
+    // A version 3 report from a Milan CPU, all zero otherwise.
+    let mut report = [0; 1184];
+    (report[0], report[0x188], report[0x189]) = (3, 0x19, 0x01);
+    let malformed = b"not a certificate";
+    for (ask, expected) in [
+        (&malformed[..], "failed to parse amd ask certificate"),
+        (builtin::milan::ASK, "failed to parse amd vcek certificate"),
+    ] {
+        let cert_chain = [ask.to_vec(), malformed.to_vec()];
+        let error = QuoteVerifier::new_prod()
+            .fetch_and_verify(&client, &report, &cert_chain, &[0; 64])
+            .await
+            .unwrap_err();
+        assert!(!collateral_unavailable(&error), "{error:#}");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
 }
 
 #[tokio::test]
