@@ -385,9 +385,9 @@ external attestation trust anchors are configured but
 insecure_allow_external_trust_anchors is false
 ```
 
-`[core.attestation]` in `kms.toml` has the same shape as `[attestation]` in
-`dstack-verifier.toml`, so a KDS mirror or a test root configured for one can be
-copied into the other once the table names are changed.
+`[core.attestation]` in `kms.toml` and `[attestation]` in `dstack-verifier.toml`
+have the same shape, so a KDS mirror or a test root can be copied between them by
+renaming the tables.
 
 ### 9.2 What the release gate looks like when it is off
 
@@ -451,7 +451,7 @@ and 1024 VCEKs, capacity-bounded, no TTL, no persistence — warm for the life o
 one KMS or verifier process and cold in every one-shot `dstack-verifier --verify`.
 There is no KDS cache service in this repo — compare `nvidia-attest-proxy`, the
 persistent on-disk cache the NVIDIA collateral got and AMD did not — but
-`[core.attestation.urls] amd_kds` accepts any KDS-compatible base URL, and putting
+`amd_kds` accepts any KDS-compatible base URL, and putting
 a caching proxy there works. Four consecutive cold-process `dstack-verifier
 --verify` runs of one attestation pass through a mirror; the same sequence run
 directly against KDS fails on the second. A KMS configured the same way released
