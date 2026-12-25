@@ -366,7 +366,7 @@ start changing things.
 | `sev_snp_key_release` | `kms.toml`, `[core]` | `false` | **`true`**, or no AMD guest ever gets a key |
 | `aws_nitro_tpm_key_release` | `kms.toml`, `[core]` | `false` | leave off; listed because it is another gate of this shape |
 | `nitro_enclave_key_release` | `kms.toml`, `[core]` | `false` | leave off; listed because it is another gate of this shape |
-| `[core.attestation.urls] amd_kds` | `kms.toml`, `dstack-verifier.toml` | `https://kdsintf.amd.com/vcek/v1` | override only to point at a cache or mirror |
+| `[core.attestation.urls] amd_kds` | `kms.toml`; in `dstack-verifier.toml` without `core.` | `https://kdsintf.amd.com/vcek/v1` | override only to point at a cache or mirror |
 | `[core.attestation.root_ca] sev_snp_milan` / `_genoa` / `_turin` | same | unset — vendor ARK compiled in | leave unset unless you are testing against a non-production root |
 | `insecure_allow_external_trust_anchors` | same, `[core.attestation]` | `false` | must be `true` if *any* `root_ca` path above is set |
 
@@ -385,9 +385,9 @@ external attestation trust anchors are configured but
 insecure_allow_external_trust_anchors is false
 ```
 
-The whole `[core.attestation]` block has the same shape in `kms.toml` and
-`dstack-verifier.toml`, so a KDS mirror or a test root configured for one can be
-copied verbatim into the other.
+`[core.attestation]` in `kms.toml` and `[attestation]` in `dstack-verifier.toml`
+have the same shape, so a KDS mirror or a test root can be copied between them by
+renaming the tables.
 
 ### 9.2 What the release gate looks like when it is off
 
@@ -451,7 +451,7 @@ and 1024 VCEKs, capacity-bounded, no TTL, no persistence — warm for the life o
 one KMS or verifier process and cold in every one-shot `dstack-verifier --verify`.
 There is no KDS cache service in this repo — compare `nvidia-attest-proxy`, the
 persistent on-disk cache the NVIDIA collateral got and AMD did not — but
-`[core.attestation.urls] amd_kds` accepts any KDS-compatible base URL, and putting
+`amd_kds` accepts any KDS-compatible base URL, and putting
 a caching proxy there works. Four consecutive cold-process `dstack-verifier
 --verify` runs of one attestation pass through a mirror; the same sequence run
 directly against KDS fails on the second. A KMS configured the same way released
