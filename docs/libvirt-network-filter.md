@@ -134,8 +134,8 @@ name back to the VM.
 ## Deployment modes
 
 Production should run one shared service. `netd` reads the `[netd]` section,
-plus `cvm.network_filter.mode` if the file has one, so its root-owned
-configuration can be small and independent of every VMM instance:
+and `[cvm.network_filter]` where `[netd.network_filter]` is unset, so its
+root-owned configuration can be small and independent of every VMM instance:
 
 ```toml
 # /etc/dstack/netd.toml
@@ -144,8 +144,8 @@ socket = "/run/dstack/netd.sock"
 socket_mode = 0o660
 libvirt_uri = "qemu:///system"
 
-# Required here because this file has no [cvm] section for netd to read the
-# node's policy from.
+# Needed here because this file has no [cvm] section for netd to read the
+# node's policy from. Without it netd binds a filter only on request.
 [netd.network_filter]
 mode = "libvirt"
 filter = "clean-traffic"
@@ -159,6 +159,12 @@ node has to refuse in the daemon rather than in its caller. When netd and the
 VMM share one `vmm.toml`, leaving it unset derives it from
 `[cvm.network_filter]` so the two cannot drift apart; a malformed section is a
 startup error rather than a silent fallback to "filter nothing".
+
+Setting neither section is not an error: netd then runs with the built-in
+`mode = "none"`. It builds an unfiltered TAP, or a macvtap on a host bridge, for
+anyone who can reach the socket. A VMM that asks for a filter still gets
+`clean-traffic`, without parameters. At start, netd logs the policy it runs with
+as `bridge filter policy`.
 
 The request says only *whether* to bind a filter, never which one. A caller that
 named the filter could name `allow-arp`, which contains no drop rule at all, or

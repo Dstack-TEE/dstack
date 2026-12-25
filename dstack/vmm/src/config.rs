@@ -793,8 +793,8 @@ pub struct NetdConfig {
     /// Unset derives it from `cvm.network_filter` in the same file, which is
     /// the whole answer whenever netd and the VMM share one `vmm.toml` -- the
     /// normal deployment. Set it explicitly when netd runs with a config that
-    /// carries no `[cvm]` section, so the daemon holding the privilege is never
-    /// left inferring policy from a file that does not state it.
+    /// carries no `[cvm]` section: with neither, the built-in `mode = "none"`
+    /// applies and netd builds unfiltered TAPs for any caller.
     #[serde(default)]
     pub network_filter: Option<NetworkFilterConfig>,
 }
