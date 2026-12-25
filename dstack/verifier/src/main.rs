@@ -12,7 +12,7 @@ use dstack_verifier::{
 };
 use figment::{
     providers::{Env, Format, Toml},
-    Figment, Provider,
+    Figment,
 };
 use ra_tls::attestation::AttestationVerifier;
 use rocket::{fairing::AdHoc, get, http::Status, post, response::status, serde::json::Json, State};
@@ -80,23 +80,18 @@ impl Config {
     }
 }
 
-fn config_figment(config_file: Option<&str>) -> Result<Figment> {
+fn config_figment(config_file: Option<&str>) -> Figment {
     let file = match config_file {
-        Some(path) => {
-            // The operator named this file, so it has to be there. `Toml::file`
-            // takes a file it does not find for an empty one, and looks for a
-            // relative path in the parent directories too.
-            let file = Toml::file_exact(path);
-            file.data()
-                .map_err(|err| anyhow::anyhow!("failed to load config file {path}: {err}"))?;
-            file
-        }
+        // The operator named this file, so it has to be there. `Toml::file`
+        // takes a file it does not find for an empty one, and looks for a
+        // relative path in the parent directories too.
+        Some(path) => Toml::file_exact(path),
         None => Toml::file("dstack-verifier.toml"),
     };
-    Ok(Figment::new()
+    Figment::new()
         .merge(Toml::string(include_str!("../dstack-verifier.toml")))
         .merge(file)
-        .merge(Env::prefixed("DSTACK_VERIFIER_").split("__")))
+        .merge(Env::prefixed("DSTACK_VERIFIER_").split("__"))
 }
 
 fn load_config(figment: &Figment) -> Result<Config> {
@@ -368,7 +363,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    let config_figment = config_figment(cli.config.as_deref())?;
+    let config_figment = config_figment(cli.config.as_deref());
     let config = load_config(&config_figment)?;
     // Check for oneshot modes
     if let Some(file_path) = cli.verify {
@@ -503,7 +498,7 @@ image_download_timeout_secs = 7
     fn config_file_precedence_validation_and_unknown_field_matrix() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("verifier.toml");
-        let load = || load_config(&config_figment(path.to_str())?);
+        let load = || load_config(&config_figment(path.to_str()));
         std::fs::write(&path, valid_config("")).unwrap();
         let loaded = load().unwrap();
         assert_eq!(loaded.address, "127.0.0.1");
@@ -554,14 +549,27 @@ image_download_timeout_secs = 7
     #[test]
     fn a_named_config_file_has_to_exist_where_it_is_named() {
         let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("typo.toml");
+        let missing = directory.path().join("dstack-verifier.toml");
         // Tests run in the crate directory; the second path exists relative to
         // its parent only.
         for path in [missing.to_str().unwrap(), "verifier/dstack-verifier.toml"] {
-            let error = config_figment(Some(path)).expect_err("ran on another config");
-            let expected = format!("failed to load config file {path}: ");
-            assert!(error.to_string().starts_with(&expected), "{error:#}");
+            let config = load_config(&config_figment(Some(path)));
+            let error = format!("{:#}", config.expect_err("ran on another config"));
+            assert!(error.contains("No such file"), "{error}");
+            assert!(error.contains("dstack-verifier.toml"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_named_config_file_may_be_a_pipe() {
+        use std::{io::Write, os::fd::AsRawFd};
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(valid_config("").as_bytes()).unwrap();
+        drop(writer);
+        let path = format!("/dev/fd/{}", reader.as_raw_fd());
+        let config = load_config(&config_figment(Some(&path))).unwrap();
+        assert_eq!(config.port, 18080);
     }
 }
 
