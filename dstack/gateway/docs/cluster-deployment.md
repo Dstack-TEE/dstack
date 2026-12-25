@@ -165,6 +165,8 @@ This allows a simple deployment order:
 3. Gateway-2 fetches peers from gateway-1 and starts syncing
 4. Gateway-1 auto-discovers gateway-2 from the incoming sync request
 
+When you retire a node for good, call `RemoveNode` with its ID on the admin API of a remaining node. Until then the others keep trying to reach it, and keep every deleted record on disk as a tombstone.
+
 ### 2.5 Consistency Model and Operational Constraints
 
 WaveKV provides per-key, last-writer-wins eventual consistency. It does not
