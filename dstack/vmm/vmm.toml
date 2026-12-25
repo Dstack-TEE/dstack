@@ -70,6 +70,10 @@ max_net_queues = 16
 use_mrconfigid = true
 
 # QEMU flags
+# Order in which this host's QEMU adds and measures the firmware pages; verifiers
+# need it to recompute MRTD. The name says the opposite of what the value means
+# and is kept for compatibility: true is the two-pass order of QEMU 8.x, false
+# the single-pass order of QEMU 9.0 and later. Unset follows the QEMU version.
 #qemu_single_pass_add_pages = false
 #qemu_pic = true
 # Explicit QEMU version override. When unset, the version is read from the

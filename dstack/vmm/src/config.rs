@@ -465,7 +465,10 @@ pub struct CvmConfig {
     /// Use mrconfigid instead of compose hash
     pub use_mrconfigid: bool,
 
-    /// QEMU single pass add page
+    /// Order in which QEMU adds and measures the firmware pages; verifiers need it
+    /// to recompute MRTD. The name says the opposite of what the value means and is
+    /// kept for compatibility: `true` is the two-pass order of QEMU 8.x, `false` the
+    /// single-pass order of QEMU 9.0 and later. Unset follows the QEMU version.
     pub qemu_single_pass_add_pages: Option<bool>,
     /// QEMU pic
     pub qemu_pic: Option<bool>,
