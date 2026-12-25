@@ -86,7 +86,7 @@ workflows:
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
     '.github/workflows/plumber-check.yml':
         - 'actions/checkout@v7'
-        - 'getplumber/plumber@v0.7.37'
+        - 'getplumber/plumber@v0.7.39'
     '.github/workflows/prek-check.yml':
         - 'actions/checkout@v7'
         - 'actions/setup-go@v7'
@@ -322,9 +322,9 @@ dependencies:
         commit: 'sha1-676e2d560c9a403aa252096d99fcab3e1132b0f5'
         owner_id: 27927890
         repo_id: 244390200
-    'getplumber/plumber@v0.7.37':
-        ref: 'v0.7.37'
-        commit: 'sha1-35d38449efa72a2192dc82fb9ff1fff9b169fd17'
+    'getplumber/plumber@v0.7.39':
+        ref: 'v0.7.39'
+        commit: 'sha1-09facb2dc36d715eaa31dc0a4a97008cde99cf5e'
         owner_id: 255179076
         repo_id: 1137327132
         uses:
