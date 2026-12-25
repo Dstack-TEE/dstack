@@ -3106,6 +3106,9 @@ impl<'a> Stage0<'a> {
         if header.initializing && !formatted {
             return Ok(false);
         }
+        if header.keyslots.is_empty() {
+            bail!("the LUKS header was replaced after formatting the data disk");
+        }
         if let Some(current) = kms_root_epoch(keys) {
             let old_key = async |root, app| {
                 if formatted {
