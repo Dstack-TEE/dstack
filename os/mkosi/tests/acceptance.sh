@@ -306,6 +306,7 @@ done
 # The image build and OVMF each implement the setup-header normalization; if
 # they drift, every CVM fails on RTMR[1] and nothing points at why.
 "$D/../tests/test-kernel-header-normalization.sh"
+"$D/../tests/test-data-disk-choice.sh"
 "$D/tests/test-dev-cache.sh"
 "$D/tests/test-component-framework.sh"
 "$D/tests/test-component-merge.sh"
