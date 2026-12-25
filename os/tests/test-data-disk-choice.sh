@@ -25,6 +25,12 @@ log() { :; }
 find_data_partition() { return 1; }
 has_partition_table() { return 1; }
 create_data_partition() { echo partitioned; }
+# Fails the read whose arguments contain $fail.
+od() {
+    [[ -n $fail && "$*" == *"$fail"* ]] && return 1
+    command od "$@"
+}
+fail=""
 
 failures=0
 check() {
@@ -40,13 +46,27 @@ check() {
     fi
 }
 
-truncate -s 64M "$tmp/blank" "$tmp/luks" "$tmp/second"
+truncate -s 64M "$tmp/blank" "$tmp/luks" "$tmp/first" "$tmp/second" "$tmp/offset"
 dd if="$header" of="$tmp/luks" conv=notrunc status=none
+dd if="$header" of="$tmp/first" bs=16K count=1 conv=notrunc status=none
 dd if="$header" of="$tmp/second" bs=16K skip=1 seek=1 conv=notrunc status=none
 check 'blank disk' partitioned "$tmp/blank"
 check 'LUKS disk' "$tmp/luks" "$tmp/luks"
 check 'LUKS disk, first header copy lost' "$tmp/second" "$tmp/second"
+check 'LUKS disk, second header copy lost' "$tmp/first" "$tmp/first"
+if command -v cryptsetup >/dev/null; then
+    printf key | cryptsetup luksFormat -q --type luks2 --luks2-metadata-size 32k \
+        --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file - "$tmp/offset"
+    dd if=/dev/zero of="$tmp/offset" bs=4K count=1 conv=notrunc status=none
+    check 'LUKS disk, only a header copy at 32 KiB' "$tmp/offset" "$tmp/offset"
+else
+    echo 'skip LUKS disk, only a header copy at 32 KiB: no cryptsetup'
+fi
 # Reading address 0 of a process fails with EIO, as reading a broken disk does.
 check 'disk that cannot be read' stopped /proc/self/mem
+fail="-tx1 -N6"
+check 'only the first read fails' stopped "$tmp/second"
+fail=-j16384
+check 'only the second read fails' stopped "$tmp/luks"
 
 [ "$failures" -eq 0 ]
