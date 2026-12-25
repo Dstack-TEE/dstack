@@ -342,7 +342,7 @@ pub struct InfoResponse {
     #[serde(with = "hex::serde")]
     pub compose_hash: Vec<u8>,
     /// The app-compose document, exactly as deployed. Empty on the external
-    /// surface unless the app set `public_tcbinfo`.
+    /// surface when the app set `public_tcbinfo` to false.
     #[serde(default)]
     pub app_compose: String,
     /// App instance ID

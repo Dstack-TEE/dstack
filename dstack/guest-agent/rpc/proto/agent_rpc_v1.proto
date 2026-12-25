@@ -396,8 +396,9 @@ message VersionResponse {
 // Served on the external listener at `/prpc/v1`, alongside the closed
 // unversioned `Worker` at `/prpc`.
 //
-// Anyone who can route to the CVM can call this, so nothing here returns key
-// material, and nothing here lets a caller choose what gets signed or attested.
+// Anyone who can route to the CVM can reach this, and the host can open every
+// method to anonymous callers. So nothing here returns key material, and nothing
+// here lets a caller choose what gets signed or attested.
 //
 // There is deliberately no `AttestAppKey`. v0's version attests the key its own
 // KDF derives at path `vms` with purpose `signing`, and no v1 `GetKey(domain,
@@ -411,10 +412,11 @@ service Worker {
   // Return this application's identity and configuration.
   //
   // The same `InfoResponse` the internal surface returns, minus what the app
-  // asked to keep private: unless the app-compose sets `public_tcbinfo`, the
-  // three document fields (`app_compose`, `vm_config`, `key_provider_info`)
-  // come back empty. Identity and the measurement hashes are always present,
-  // which is what the unversioned `Worker.Info` also did.
+  // asked to keep private: when the app-compose sets `public_tcbinfo` to false
+  // (the default is true), the three document fields (`app_compose`,
+  // `vm_config`, `key_provider_info`) come back empty. Identity and the
+  // measurement hashes are always present, which is what the unversioned
+  // `Worker.Info` also did.
   rpc Info(InfoRequest) returns (InfoResponse) {}
 
   // Return the guest agent version.
@@ -460,8 +462,8 @@ message HealthResponse {
   // The containers that made `healthy` false, so an operator reading gateway
   // logs can tell which one is holding the instance out of rotation. Purely
   // diagnostic -- the gateway routes on `healthy` alone.
-  // Not gated by `public_sysinfo`/`public_logs`: the gateway needs it, and the
-  // external listener is unauthenticated, so it cannot answer only the gateway.
+  // Not gated by `public_sysinfo`/`public_logs`, because the gateway needs it.
+  // Any other caller with the `guest:health` scope gets the same answer.
   repeated ContainerHealth unhealthy = 2;
   // Set when the agent could not see the app at all for several refreshes in
   // a row (container runtime unreachable, permission denied). `healthy` is
