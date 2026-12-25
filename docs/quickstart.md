@@ -5,6 +5,9 @@ Deploy your first confidential workload on GCP (or AWS EC2 NitroTPM) in under
 
 ## Prerequisites
 
+- [Rust](https://rustup.rs) and a C compiler, to build the verifier in
+  [Verify Attestation](#verify-attestation)
+
 **GCP**
 - GCP account with Confidential VM quota (Intel TDX)
 - `gcloud` CLI installed and authenticated
@@ -63,7 +66,7 @@ Download the `dstack-cloud` CLI:
 ```bash
 # Clone the repository (temporary until packaged release)
 git clone https://github.com/Dstack-TEE/dstack.git
-export PATH="$PATH:$(pwd)/dstack/scripts/bin"
+export PATH="$PATH:$(pwd)/dstack/dstack/scripts/bin"
 ```
 
 Verify the installation:
@@ -217,15 +220,22 @@ https://<app-id>-8080.<gateway-domain>
 
 ## Verify Attestation
 
-Users can verify your deployment is running in a genuine TEE:
+Users can verify your deployment is running in a genuine TEE. Your app has to
+give them its attestation: the response of the guest agent's
+[`Attest`](./usage.md#get-attestation-evidence-in-containers), here served at
+`/attestation`. Run this in the `dstack/` folder inside the cloned repository:
 
 ```bash
-# Get attestation quote from your app
-curl https://<your-app>/attestation
+# Get the attestation from your app
+curl https://<your-app>/attestation -o attestation.json
 
 # Verify with dstack-verifier
-dstack-verifier verify <quote>
+cargo run --bin dstack-verifier -- --verify attestation.json
 ```
+
+The result has `"is_valid":true` if the attestation comes from a genuine TEE. To
+see that it is your deployment, compare `compose_hash`, `os_image_hash` and
+`report_data` in the result with the values you expect.
 
 See the [Verification Guide](./verification.md) for details.
 
