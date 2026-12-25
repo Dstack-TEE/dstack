@@ -30,8 +30,3 @@ pub fn host_shared_dir() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(HOST_SHARED_DIR))
 }
-
-pub mod compat_v3 {
-    pub const SYS_CONFIG: &str = "config.json";
-    pub const ENCRYPTED_ENV: &str = "encrypted-env";
-}
