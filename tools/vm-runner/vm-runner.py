@@ -133,9 +133,10 @@ def update_guest_config(config_file: str, data: Dict):
 def detect_qemu_version(qemu_path):
     """Return QEMU's `major.minor.micro`, or None if it cannot be determined.
 
-    MRTD depends on the QEMU version -- 8.x adds pages in two passes, 9.0+ in
-    one -- so a vm_config without this field makes the verifier fall back to a
-    default version and predict the wrong measurement.
+    MRTD depends on the QEMU version -- Canonical's TDX builds of 8.2 and 9.0
+    add pages in two passes, 9.1+ in one -- so a vm_config without this field
+    makes the verifier fall back to a default version, which can predict the
+    wrong measurement.
     """
     try:
         output = subprocess.check_output(

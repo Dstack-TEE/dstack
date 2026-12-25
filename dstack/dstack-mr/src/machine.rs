@@ -95,7 +95,11 @@ impl Machine<'_> {
         if version < (8, 0, 0) {
             bail!("Unsupported QEMU version: {version:?}");
         }
-        if ((8, 0, 0)..(9, 0, 0)).contains(&version) {
+        // Canonical's TDX builds of QEMU 8.2 and 9.0 always set PCAT_COMPAT in the
+        // MADT, and measure a firmware section after adding all of its pages. From
+        // 9.0.50, the development version of 9.1, the flag follows `pic`, which TDX
+        // turns off, and each page is measured as it is added.
+        if ((8, 0, 0)..(9, 0, 50)).contains(&version) {
             default_pic = true;
             default_two_pass = true;
         } else {
@@ -168,5 +172,52 @@ impl Machine<'_> {
             },
             rtmr_logs: [rtmr0_log, rtmr1_log, rtmr2_log],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(pic, two_pass_add_pages)` for a QEMU version and what a VM config sets.
+    fn options(version: &str, pic: Option<bool>, two_pass: Option<bool>) -> (bool, bool) {
+        let options = Machine::builder()
+            .cpu_count(1)
+            .memory_size(2 << 30)
+            .firmware("")
+            .kernel("")
+            .initrd("")
+            .kernel_cmdline("")
+            .hugepages(false)
+            .num_gpus(0)
+            .num_nvswitches(0)
+            .hotplug_off(true)
+            .root_verity(true)
+            .qemu_version(version.to_string())
+            .maybe_pic(pic)
+            .maybe_two_pass_add_pages(two_pass)
+            .build()
+            .versioned_options()
+            .unwrap();
+        (options.pic, options.two_pass_add_pages)
+    }
+
+    #[test]
+    fn defaults_change_after_the_9_0_releases() {
+        for version in ["8.0.0", "8.2.2", "9.0.2", "9.0.49"] {
+            assert_eq!(options(version, None, None), (true, true), "{version}");
+        }
+        for version in ["9.0.50", "9.1.0", "9.2.1", "10.2.1"] {
+            assert_eq!(options(version, None, None), (false, false), "{version}");
+        }
+    }
+
+    #[test]
+    fn set_options_win_over_the_version() {
+        for version in ["8.2.2", "9.0.2", "9.1.0"] {
+            for set in [(true, true), (true, false), (false, true), (false, false)] {
+                assert_eq!(options(version, Some(set.0), Some(set.1)), set, "{version}");
+            }
+        }
     }
 }
