@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, process::Command, s
 use anyhow::{bail, Context, Result};
 use load_config::load_config;
 use path_absolutize::Absolutize;
-use rocket::figment::Figment;
+use rocket::{figment::Figment, listener::Endpoint};
 use serde::{Deserialize, Serialize};
 
 use dstack_types::TdxAttestationVariant;
@@ -1428,6 +1428,23 @@ impl Config {
     }
 }
 
+/// Where Rocket serves the management API: at `address`, whose port a separate
+/// `port` replaces if it is a TCP address.
+pub fn management_endpoint(figment: &Figment) -> Result<Endpoint> {
+    let mut endpoint = figment
+        .extract_inner("address")
+        .context("Invalid management API address")?;
+    if let Endpoint::Tcp(address) = &mut endpoint {
+        if figment.contains("port") {
+            let port = figment
+                .extract_inner("port")
+                .context("Invalid management API port")?;
+            address.set_port(port);
+        }
+    }
+    Ok(endpoint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1605,6 +1622,33 @@ mod tests {
         config.interval = 0;
         config.initial_backoff = 7;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn the_management_port_is_part_of_the_address_unless_set() {
+        use rocket::figment::providers::{Format, Toml};
+
+        for (file, expected) in [
+            ("", "unix:./vmm.sock"),
+            ("address = \"tcp:0.0.0.0:9080\"", "tcp:0.0.0.0:9080"),
+            ("address = \"127.0.0.1:9080\"", "tcp:127.0.0.1:9080"),
+            ("address = \"127.0.0.1\"\nport = 9081", "tcp:127.0.0.1:9081"),
+            (
+                "address = \"tcp:127.0.0.1:9080\"\nport = 9081",
+                "tcp:127.0.0.1:9081",
+            ),
+        ] {
+            let figment = Figment::from(Toml::string(DEFAULT_CONFIG)).merge(Toml::string(file));
+            let endpoint = management_endpoint(&figment).unwrap();
+            assert_eq!(endpoint, expected.parse::<Endpoint>().unwrap(), "{file}");
+        }
+        for file in [
+            "address = \"tcp:nowhere\"",
+            "address = \"127.0.0.1\"\nport = 99999",
+        ] {
+            let figment = Figment::from(Toml::string(DEFAULT_CONFIG)).merge(Toml::string(file));
+            assert!(management_endpoint(&figment).is_err(), "{file}");
+        }
     }
 
     #[test]

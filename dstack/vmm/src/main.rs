@@ -414,12 +414,7 @@ async fn main() -> Result<()> {
         Command::VmLauncher(_) => unreachable!("launcher mode handled before config loading"),
         Command::CheckConfig => {
             config.validate()?;
-            let _: rocket::listener::Endpoint = figment
-                .extract_inner("address")
-                .context("Invalid management API address")?;
-            let _: u16 = figment
-                .extract_inner("port")
-                .context("Invalid management API port")?;
+            config::management_endpoint(&figment)?;
             println!("configuration is valid");
             return Ok(());
         }
@@ -447,15 +442,11 @@ async fn main() -> Result<()> {
     // surface is exposed without authentication.
     let mut listen_tcp_public = false;
     let listen_address = {
-        // Use Rocket's Endpoint type to parse the address exactly as Rocket would,
-        // then override the port with the figment's port value (matching Rocket's behavior).
-        let endpoint: rocket::listener::Endpoint =
-            figment.extract_inner("address").unwrap_or_default();
+        let endpoint = config::management_endpoint(&figment)?;
         match endpoint.tcp() {
             Some(addr) => {
-                let port: u16 = figment.extract_inner("port").unwrap_or(addr.port());
                 listen_tcp_public = !addr.ip().is_loopback();
-                format!("{}:{port}", addr.ip())
+                format!("{}:{}", addr.ip(), addr.port())
             }
             None => endpoint.to_string(),
         }
