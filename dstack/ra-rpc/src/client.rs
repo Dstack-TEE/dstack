@@ -80,13 +80,20 @@ impl RaClientConfig {
                 .tls_info(true)
                 .redirect(reqwest::redirect::Policy::none());
         }
-        if self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some() {
-            // Without TLS, or past a redirect, the request skips the pin.
+        let pins_server = self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some();
+        if pins_server {
+            // Past a redirect, the request skips the pin.
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if pins_server || self.cert_validator.is_some() || self.tls_client_cert.is_some() {
+            // Without TLS neither side presents its certificate, yet the
+            // request would be sent, secrets included.
             let url = reqwest::Url::parse(&self.remote_uri).context("invalid remote URL")?;
             if url.scheme() != "https" {
-                bail!("a pinned server certificate requires an https URL");
+                bail!("checking or presenting a certificate requires an https URL");
             }
-            builder = builder.redirect(reqwest::redirect::Policy::none());
+            // Nor may a redirect lead to `http`.
+            builder = builder.https_only(true);
         }
         if let Some(app_ids) = self.tls_server_app_ids {
             if self.tls_skip_ca_verification
