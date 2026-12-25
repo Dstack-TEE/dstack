@@ -382,10 +382,38 @@ contract upgrades with storage-layout validation.
 Upgrade a live proxy to the current `contracts/DstackKms.sol` /
 `contracts/DstackApp.sol` source. This is the routine upgrade path.
 
+`REFERENCE_CONTRACT` names the release the proxy runs now, whose storage layout
+the new one is checked against. Name the release that was deployed, not the
+current source: a wrong one makes the check meaningless.
+
+| Deployed from | `UpgradeKms` | `UpgradeApp` |
+| --- | --- | --- |
+| 0.5.x | `DstackKmsV059.sol:DstackKms` | `DstackAppV059.sol:DstackApp` |
+| 0.6.0 to 0.6.3 | `DstackKmsV060.sol:DstackKms` | `DstackAppV060.sol:DstackApp` |
+| 0.6.6, 0.6.7 | build info | `DstackAppV067.sol:DstackApp` |
+| other | build info | build info |
+
+For "build info", build the contracts of that release and copy the result:
+```bash
+# in dstack/kms/auth-eth of a checkout of the release, for example kms-auth-eth-v0.6.5
+forge clean && forge build
+cp -r out/build-info /path/to/build-info-v0.6.5
+
+# then, for the upgrade, in dstack/kms/auth-eth of the current source
+export REFERENCE_BUILD_INFO_DIR=/path/to/build-info-v0.6.5
+export REFERENCE_CONTRACT=build-info-v0.6.5:contracts/DstackKms.sol:DstackKms
+```
+
+The upgrade scripts take the signer, the owner of the proxy, from the flags of
+`forge`, such as `--account`, `--ledger` or `--private-key`, and ignore
+`PRIVATE_KEY`. Run `forge clean` first: the check refuses a contract that it
+finds in more than one build.
+
 #### Upgrade KMS
 ```bash
-KMS_CONTRACT_ADDR=0x... \
-forge script script/Upgrade.s.sol:UpgradeKms --broadcast --rpc-url $RPC_URL --ffi
+forge clean
+KMS_CONTRACT_ADDR=0x... REFERENCE_CONTRACT=DstackKmsV060.sol:DstackKms \
+forge script script/Upgrade.s.sol:UpgradeKms --broadcast --rpc-url $RPC_URL --account <account> --ffi
 ```
 
 `DstackKms` deploys apps through its `appImplementation`, which must be a
@@ -397,8 +425,9 @@ another way, also call `setAppImplementation`; until then,
 
 #### Upgrade App
 ```bash
-APP_CONTRACT_ADDR=0x... \
-forge script script/Upgrade.s.sol:UpgradeApp --broadcast --rpc-url $RPC_URL --ffi
+forge clean
+APP_CONTRACT_ADDR=0x... REFERENCE_CONTRACT=DstackAppV060.sol:DstackApp \
+forge script script/Upgrade.s.sol:UpgradeApp --broadcast --rpc-url $RPC_URL --account <account> --ffi
 ```
 
 ### Test-only V2 upgrade targets
@@ -418,7 +447,9 @@ only — **do not run them against live proxies.**
 ### Required
 - `KMS_CONTRACT_ADDR` - Address of deployed KMS proxy
 - `APP_CONTRACT_ADDR` - Address of specific app (for app operations)
-- `PRIVATE_KEY` - Private key for transactions
+- `PRIVATE_KEY` - Private key for transactions of the deployment and
+  management scripts; the upgrade scripts take the signer from the flags of `forge`
+- `REFERENCE_CONTRACT` - Release a proxy runs before its upgrade (see [Production upgrades](#production-upgrades))
 
 ### Optional
 - `RPC_URL` - RPC endpoint (default: http://localhost:8545)
