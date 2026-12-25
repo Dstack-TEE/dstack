@@ -68,7 +68,11 @@ let size = MemorySize::from_bytes(2 * 1024 * 1024 * 1024);
 println!("{}", size); // Prints: "2G"
 ```
 
+`Display` and `format_human()` round to a tenth of the unit. They are for display: `parse` does not accept `"1.5K"`.
+
 ### Serde Support (with "serde" feature)
+
+A size is written in the largest unit that divides it, or else in bytes, so it always reads back as the same size: 1.5 GiB is written as `"1536M"` and 1536 bytes as `"1536"`.
 
 #### Using MemorySize Type
 
