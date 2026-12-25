@@ -4,7 +4,7 @@ A utility crate for parsing and handling memory sizes with serde support.
 
 ## Features
 
-- Parse memory size strings with various suffixes (K, M, G, T)
+- Parse memory size strings with various suffixes (K, M, G, T, P, and spellings such as KB and KiB)
 - Support for hexadecimal values (0x prefix)
 - Optional serde serialization/deserialization support
 - Human-readable formatting
@@ -50,13 +50,16 @@ assert_eq!(size.bytes(), 2 * 1024 * 1024 * 1024);
 
 - Plain numbers: `"1024"`, `"2048"`
 - Hexadecimal: `"0x1000"`, `"0X2000"`
-- With suffixes: `"2K"`, `"4M"`, `"1G"`, `"2T"` (case-insensitive)
+- With suffixes: `"2K"`, `"4M"`, `"1G"`, `"2T"`, `"1P"` (case-insensitive)
+- Longer spellings of the same units: `"4MB"`, `"1GiB"`, and `"512B"` for bytes
 
-Suffixes use binary (1024-based) multipliers:
-- K/k: 1024 bytes
-- M/m: 1024² bytes  
-- G/g: 1024³ bytes
-- T/t: 1024⁴ bytes
+Suffixes use binary (1024-based) multipliers in every spelling, so `"1KB"` is 1024 bytes, not 1000:
+- B: 1 byte
+- K/KB/KiB: 1024 bytes
+- M/MB/MiB: 1024² bytes
+- G/GB/GiB: 1024³ bytes
+- T/TB/TiB: 1024⁴ bytes
+- P/PB/PiB: 1024⁵ bytes
 
 ### Human-readable Formatting
 

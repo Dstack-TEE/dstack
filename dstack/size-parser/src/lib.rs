@@ -5,7 +5,7 @@
 //! A utility crate for parsing and handling memory sizes with serde support.
 //!
 //! This crate provides functionality to parse memory size strings with various
-//! suffixes (K, M, G, T) and hexadecimal values, with optional serde serialization
+//! suffixes (K, M, G, T, P) and hexadecimal values, with optional serde serialization
 //! and deserialization support.
 //!
 //! # Examples
