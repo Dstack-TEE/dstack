@@ -6,23 +6,22 @@ scope, and a scope is granted either by a signed token or by the host's
 configuration.
 
 This is an exposure control, not a confidentiality one. It decides who may
-*ask*. Whether the answer may leave the TEE is decided by the app's measured
-`public_logs` / `public_sysinfo` / `public_tcbinfo` switches, and a token can
-only narrow what those allow. See
-[the two gates](#the-two-gates) below.
+*ask*. The app's measured `public_logs` / `public_sysinfo` / `public_tcbinfo`
+switches decide whether container logs, sysinfo and the app-compose document are
+served here at all. [The two gates](#the-two-gates) lists what they do not cover.
 
 ## Scopes
 
 | Scope | Grants |
 |---|---|
-| `guest:version` | `Worker.Version` on either pRPC surface |
+| `guest:version` | `Worker.Version` on either pRPC surface. Every response, 401s included, carries the same version in `X-App-Version`, so withholding the scope does not hide it |
 | `guest:health` | `Worker.Health` (`/prpc/v1`) |
 | `guest:info` | `Worker.Info` on either surface, and the identity block on the dashboard |
 | `guest:attest-app-key` | the frozen `Worker.GetAttestationForAppKey` |
 | `guest:dashboard` | the dashboard page itself |
 | `guest:containers` | the container table on the dashboard |
 | `guest:logs` | `/logs/<container>`, when the app sets `public_logs` |
-| `guest:metrics` | `/metrics`, and the sysinfo block on the dashboard |
+| `guest:metrics` | `/metrics`, and the sysinfo block on the dashboard, when the app sets `public_sysinfo` |
 
 `/prpc`, `/prpc/v0` and `/prpc/v1` are matched after percent-decoding and
 segment normalisation, so `/prpc/Worker.Info`, `/prpc/v0/Info` and
@@ -128,7 +127,7 @@ The host cannot mint an internal token: the signing key is derived from the app
 root key, which KMS releases only after the boot measurement is verified. The
 host can still name its own [external issuer](#external-issuers) and grant
 itself any scope; that is the same exposure as listing the scope in
-`anonymous_scopes`, and still bounded by the measured switches.
+`anonymous_scopes`, and the measured switches still apply.
 
 ### Trust inside the CVM
 
@@ -147,18 +146,39 @@ Two independent checks decide what a caller sees, and both must pass:
 
 | Gate | Source | Measured | Answers |
 |---|---|---|---|
-| `public_logs`, `public_sysinfo`, `public_tcbinfo` | app-compose | yes | may this data leave the TEE at all? |
+| `public_logs`, `public_sysinfo`, `public_tcbinfo` | app-compose | yes | does this listener serve the data the switch covers? |
 | scopes | sys-config | no | may this caller ask? |
 
-They combine with `&&`. A token cannot reveal logs the app kept private -- with
-`public_logs = false` the route is not even mounted -- and an anonymous caller
-cannot see a block it was not granted, however public the app made it.
+They combine with `&&`. An anonymous caller cannot see a block it was not
+granted, however public the app made it, and a switch that is `false` withholds
+its data from every caller of this listener, whatever scopes they hold:
+
+| Switch | If left out | Withheld when `false` |
+|---|---|---|
+| `public_logs` | `false` | `/logs/<container>` |
+| `public_sysinfo` | `false` | `/metrics`, and the sysinfo and GPU blocks on the dashboard |
+| `public_tcbinfo` | `true` | the app-compose document; `vm_config` in both `Info` methods, `key_provider_info` in v1's, and `tcb_info` in v0's and on the dashboard |
+
+`public_tcbinfo` does not cover attestations, whose contents a verifier needs:
+`GetAttestationForAppKey` returns `vm_config`, the event log and a quote with
+the measurement registers either way, and the `app_cert` in v0's `Info` embeds
+an attestation with the same VM config. v0's `Info` and the dashboard also keep
+serving `key_provider_info`.
+
+Everything else has its scope as the only gate. That includes container names:
+the dashboard lists them, and `Health` names the unhealthy ones if the app sets
+`requirements.health_check` without a `health_status_file`.
+
+Over its vsock API the host gets `SysInfo`, `GpuInfo`, `NetworkInfo` and
+`ListContainers` whatever the switches say. The app-compose document and the VM
+config come from the host in the first place. That API has no method that
+returns container logs.
 
 Scope configuration is deliberately unmeasured. Host-supplied sys-config is not
 part of the attestation, so a host could grant a caller more than the operator
 intended. That grants nothing beyond what anonymous 8090 access already granted
-before this change: the data is still gated by the measured switches, which a
-host cannot alter without changing the app id.
+before this change: the measured switches still apply, and a host cannot alter
+them without changing the compose hash.
 
 ## Compatibility
 
