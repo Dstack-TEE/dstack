@@ -249,11 +249,26 @@ pub(super) fn write_luks_epochs(device: &Path, slot: u8, epoch: u32, app_epoch: 
     Ok(())
 }
 
-/// Whether the area `luksFormat` writes both header copies to is all zeros.
+/// Size of the area `luksFormat` writes both header copies to.
+const HEADER_AREA_SIZE: usize = 2 * 16384;
+
+/// Whether the header area is all zeros.
 pub(super) fn is_luks_header_area_blank(device: &Path) -> Result<bool> {
-    let mut area = [0; 2 * 16384];
+    let mut area = [0; HEADER_AREA_SIZE];
     fs::File::open(device)?.read_exact(&mut area)?;
     Ok(area.iter().all(|byte| *byte == 0))
+}
+
+/// Zero the header area of a disk that is about to be formatted.
+///
+/// `luksFormat` erases the signatures of an old header about a second before it
+/// stores its own. A crash in between must leave a blank disk, which the next
+/// boot formats, and not a damaged header, which it refuses.
+pub(super) fn clear_luks_header_area(device: &Path) -> Result<()> {
+    let mut device = fs::OpenOptions::new().write(true).open(device)?;
+    device.write_all(&[0; HEADER_AREA_SIZE])?;
+    device.sync_all()?;
+    Ok(())
 }
 
 /// Back up the LUKS header of `device` to `header` and validate the copy.
@@ -1352,12 +1367,18 @@ fn test_interrupted_luks_format_can_be_formatted_again() {
     };
 
     // luksFormat stores its header and then derives the key of the keyslot,
-    // here for 30 seconds. Stop it once the header is there.
-    let mut child = format(["--iter-time", "30000"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(b"k1").unwrap();
+    // here for 30 seconds.
+    let start_format = || {
+        let mut child = format(["--iter-time", "30000"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"k1").unwrap();
+        child
+    };
+
+    // Stop the first one once its header is there.
+    let mut child = start_format();
     while run_with_input(cryptsetup(&["isLuks"], &disk.image), b"").unwrap() != Some(0) {
         assert!(child.try_wait().unwrap().is_none(), "luksFormat exited");
     }
@@ -1366,6 +1387,14 @@ fn test_interrupted_luks_format_can_be_formatted_again() {
     let state = disk.state();
     assert!(state.initializing);
     assert!(state.keyslots.is_empty());
+
+    // Stop the next one before it stores its header, about a second in.
+    clear_luks_header_area(&disk.image).unwrap();
+    let mut child = start_format();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(is_luks_header_area_blank(&disk.image).unwrap());
 
     let again = format(["--pbkdf-force-iterations", "1000"]);
     assert_eq!(run_with_input(again, b"k1").unwrap(), Some(0));

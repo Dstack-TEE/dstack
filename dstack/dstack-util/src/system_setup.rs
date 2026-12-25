@@ -3022,6 +3022,8 @@ impl<'a> Stage0<'a> {
     }
 
     async fn luks_setup(&self, keys: &AppKeys, name: &str, discard: bool) -> Result<()> {
+        luks::clear_luks_header_area(&self.args.device)
+            .context("failed to clear the LUKS header area")?;
         let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         let root_hd = &self.args.device;
         let sector_offset = PAYLOAD_OFFSET / 512;
