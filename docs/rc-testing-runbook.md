@@ -483,10 +483,12 @@ export default {
                                   headers: { "cache-control": "no-store" } });
     }
 
-    // 3. Every KDS response says `Cache-Control: no-cache`; override it.
+    // 3. Every KDS response says `Cache-Control: no-cache`; override it. The CRL
+    //    expires, so keep it for a day; the certificates for 30.
+    const maxAge = url.pathname.endsWith("/crl") ? 86400 : 2592000;
     const res = new Response(body, { headers: {
       "content-type": "application/octet-stream",
-      "cache-control": "public, max-age=2592000",
+      "cache-control": `public, max-age=${maxAge}`,
     }});
     ctx.waitUntil(cache.put(key, res.clone()));
     return res;
@@ -499,8 +501,13 @@ the ARK is compiled in, so a mirror can withhold or replay genuine certificates
 but cannot forge one. Two fetches of one VCEK URL return different bytes — AMD
 re-issues rather than serving a fixed object — but any valid copy is as good as
 another, and a VCEK is valid for seven years. Bound the TTL anyway: dstack checks
-no CRL and no certificate validity dates, and an unbounded cache would make that
-permanent rather than merely current.
+no certificate validity dates, and an unbounded cache would make that permanent
+rather than merely current.
+
+The CRL needs a much shorter TTL. dstack rejects every report of a product whose
+CRL is past its `nextUpdate`, and AMD issues a new list only about two weeks before
+the old one expires, so a mirror that keeps it for 30 days can serve an expired one.
+A long TTL also delays a revocation.
 
 Do not plan on serving the certificates from the host instead. The verifier side
 supports it — `normalize_kernel_cert_table` reads ASK and VCEK from the SNP
