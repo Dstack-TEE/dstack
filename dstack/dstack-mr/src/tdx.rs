@@ -1127,6 +1127,14 @@ mod tests {
     }
 
     #[test]
+    fn tdx_lite_rejects_a_legacy_boot() {
+        let (mrs, events, mut vm_config) = parse_fixture(&tdx_lite_getquote_fixture());
+        vm_config.tdx_attestation_variant = TdxAttestationVariant::Legacy;
+        verify_tdx_lite_os(&mrs, &events, &vm_config)
+            .expect_err("a legacy boot must not be verified as lite");
+    }
+
+    #[test]
     fn tdx_lite_rejects_tampered_vm_shape() {
         let fixture = tdx_lite_getquote_fixture();
         let (mrs, events, vm_config) = parse_fixture(&fixture);
