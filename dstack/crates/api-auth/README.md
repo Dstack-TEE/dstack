@@ -26,6 +26,6 @@ supported. VMM's existing `[auth] enabled` and `tokens` fields remain supported;
 when enabled, authentication now covers the complete externally listening
 Rocket server. The separate VMM host-vsock server is intentionally unaffected.
 
-KMS continues to accept the existing SHA-256 `admin_token_hash` and protobuf
-request token. Its comparison uses the constant-time verifier from this crate;
-the public KMS application APIs are not placed behind operator HTTP Basic auth.
+The KMS admin listener uses the same authentication, without `?token=` links.
+Its token can also be configured as a SHA-256, `listeners.admin.auth_token_hash`.
+The public KMS application APIs are not placed behind operator HTTP Basic auth.
