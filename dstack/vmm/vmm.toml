@@ -233,8 +233,8 @@ libvirt_uri = "qemu:///system"
 # only asked for "some filter". Left unset it follows [cvm.network_filter] in
 # this same file, which is the whole answer when netd and the VMM share one
 # vmm.toml. Set it explicitly when netd runs with a config that has no [cvm]
-# section, so the daemon holding the privilege never infers policy from a file
-# that does not state it.
+# section: with neither, mode is "none" and netd builds unfiltered TAPs for any
+# caller that asks.
 #[netd.network_filter]
 #mode = "libvirt"
 #filter = "clean-traffic"

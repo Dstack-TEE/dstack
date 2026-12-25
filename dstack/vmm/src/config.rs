@@ -793,8 +793,8 @@ pub struct NetdConfig {
     /// Unset derives it from `cvm.network_filter` in the same file, which is
     /// the whole answer whenever netd and the VMM share one `vmm.toml` -- the
     /// normal deployment. Set it explicitly when netd runs with a config that
-    /// carries no `[cvm]` section, so the daemon holding the privilege is never
-    /// left inferring policy from a file that does not state it.
+    /// carries no `[cvm]` section: with neither, the built-in `mode = "none"`
+    /// applies and netd builds unfiltered TAPs for any caller that asks.
     #[serde(default)]
     pub network_filter: Option<NetworkFilterConfig>,
 }
@@ -811,8 +811,9 @@ impl Default for NetdConfig {
 }
 
 impl NetdConfig {
-    /// Resolved policy. Unset means the config named no `[cvm]` section to
-    /// derive it from, and an unfiltered node is the historical shape.
+    /// Resolved policy. `dstack-vmm netd` always fills an unset section in from
+    /// `cvm.network_filter`, so only a config built elsewhere, as in tests, gets
+    /// the unfiltered default here.
     pub fn filter_policy(&self) -> &NetworkFilterConfig {
         static UNFILTERED: std::sync::OnceLock<NetworkFilterConfig> = std::sync::OnceLock::new();
         self.network_filter
