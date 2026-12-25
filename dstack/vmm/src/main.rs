@@ -443,13 +443,10 @@ async fn main() -> Result<()> {
     let mut listen_tcp_public = false;
     let listen_address = {
         let endpoint = config::management_endpoint(&figment)?;
-        match endpoint.tcp() {
-            Some(addr) => {
-                listen_tcp_public = !addr.ip().is_loopback();
-                format!("{}:{}", addr.ip(), addr.port())
-            }
-            None => endpoint.to_string(),
+        if let Some(addr) = endpoint.tcp() {
+            listen_tcp_public = !addr.ip().is_loopback();
         }
+        discovery::listen_address(&endpoint)
     };
     let _discovery_reg = match discovery::DiscoveryRegistration::register(
         &listen_address,
