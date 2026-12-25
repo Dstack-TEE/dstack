@@ -377,12 +377,12 @@ mod tests {
     /// The simulator's attestation with the app-id event's payload emptied.
     ///
     /// This is the case the empty app id filter in `sign_csr` exists for and the
-    /// only one that reaches it: `find_event_payload` returns an empty vec for a
-    /// missing or empty payload, so `decode_app_info` SUCCEEDS and hands back an
-    /// AppInfo whose app_id is empty. The undecodable attestation below does not
-    /// reach the filter at all -- it fails earlier, at `.ok()` -- so it cannot
-    /// stand in for this. Only the digest is measured, so clearing the payload
-    /// leaves the RTMR replay intact.
+    /// only one that reaches it: for a missing or empty app-id event,
+    /// `decode_app_info` SUCCEEDS and hands back an AppInfo whose app_id is empty.
+    /// The undecodable attestation below does not reach the filter at all -- it
+    /// fails earlier, at `.ok()` -- so it cannot stand in for this. The emptied
+    /// payload breaks the RTMR3 replay, which does not matter here: a local CA
+    /// decodes the attestation without verifying it.
     fn attestation_with_empty_app_id() -> VersionedAttestation {
         let mut attestation = simulator_attestation().into_v1();
         let StackEvidence::Dstack {
