@@ -187,15 +187,16 @@ images moved from Docker Hub to `ghcr.io/dstack-tee`, for example
 `ghcr.io/dstack-tee/dstack-kms:0.6.0`.
 
 The KMS and Gateway admin APIs now fail closed: with the admin API enabled but
-no `auth_token` or `htpasswd_file`, the service refuses to start. Removed keys
-are ignored. Listener settings moved to `[listeners.*]`: since 0.6.5, both
-services refuse a file that has them in the old places, and name the new ones.
-0.6.0 to 0.6.4 read only the old places, with `[core.admin]` for
-`[listeners.admin]`.
+no `auth_token` or `htpasswd_file`, the service refuses to start. Listener
+settings moved to `[listeners.*]` in 0.6.5: from then on both services refuse a
+file that has them in the old places, and name the new ones. 0.6.0 to 0.6.4 read
+only the old places, with `[core.admin]` for `[listeners.admin]`, and ignore the
+new ones silently. Other removed keys are ignored.
 
 | Combination | Works? |
 |---|---|
-| 0.5.8 or later KMS onboarding a 0.6.0 KMS | Yes |
+| 0.5.8 or later KMS onboarding a 0.6.0 to 0.6.3 KMS | Yes |
+| 0.5.x KMS onboarding a 0.6.4 or later KMS | No; go through 0.6.0 to 0.6.3 |
 | 0.5.5 or earlier KMS onboarding a 0.6.0 KMS | No; onboard a 0.5.8+ KMS first |
 | 0.5.x KMS serving 0.6.0 guests | Yes, with limits (see [KMS](#kms)) |
 | 0.5.x and 0.6.0 Gateway nodes in one cluster | Serve traffic, but do not sync |
@@ -204,7 +205,8 @@ services refuse a file that has them in the old places, and name the new ones.
 ### KMS
 
 A KMS seals its root key to its own measurements, so you cannot upgrade one in
-place. Deploy a 0.6.0 KMS CVM next to the old one and onboard it, following
+place. Deploy a KMS CVM of 0.6.0 to 0.6.3 next to the old one, with the listener
+settings of the 0.5.x file as they are, and onboard it, following
 [deployment.md](./deployment.md#adding-kms-replicas-onboarding). A 0.5.x source
 has no admin listener, so leave `source_token` empty and point `source_url` at
 its public RPC port:
@@ -220,37 +222,40 @@ Both sides must authorize each other first: the new KMS allows the old
 `os_image_hash`. After onboarding, compare the KMS CA public keys; the CA
 certificate itself is reissued. The source must be 0.5.8 or later.
 
-KMS releases after 0.6 can join only from a 0.6+ source: a 0.5.x certificate
+KMS 0.6.4 and later can join only from a 0.6+ source: a 0.5.x certificate
 carries no OS image hash, and they refuse such a source. Upgrade a 0.5.x
-cluster to 0.6.x first, then onboard later releases from it.
+cluster to 0.6.0 to 0.6.3 first, then onboard later releases from it.
 
 Keep the old KMS running until every client has moved. While a 0.5.x KMS still
 verifies 0.6.0 guests, it can only measure guests with exactly 2 GiB or at
 least 2816 MiB of memory, and it must be able to download the 0.6.0 image.
 
-Configuration changes:
+Configuration changes. Leave those that name a later release until you go on to
+it:
 
-- Move `[rpc]` to `[listeners.guest]`, `[rpc.tls]` to
+- Since 0.6.5, move `[rpc]` to `[listeners.guest]`, `[rpc.tls]` to
   `[listeners.default.tls]`, `address` and `port` of `[core.onboard]` to
-  `[listeners.onboard]`, and `[default]` to `[listeners.default]`.
+  `[listeners.onboard]`, `[default]` to `[listeners.default]`, and
+  `[core.admin]` to `[listeners.admin]`. Delete `[rpc.tls.mutual]`: with it left
+  in place, the KMS does not start.
 - Since 0.6.6 the root keys are in `core.keyring_dir`, by default
   `/var/lib/kms/keyring`, and `cert_dir` defaults to `/var/lib/kms/certs`. The
-  volumes of the 0.5.x compose files do not cover these folders: for a volume at
-  `/kms`, add `keyring_dir = "/kms/keyring"` to `[core]`, as the shipped compose
-  files do. Before you switch off the old KMS, check that the new one has
-  `root-epoch` and `epochs/0/` on its volume: root keys outside it are lost when
-  the container is recreated.
-- `[rpc.tls.mutual]` and `core.admin_token_hash` are gone. Admin RPCs such as
-  `ClearImageCache` now live on the `[listeners.admin]` listener.
+  volumes of the 0.5.x compose files do not cover these folders, and root keys
+  outside a volume are lost when the container is recreated. Before you deploy
+  such a release, check that the compose file sets `keyring_dir` on the volume:
+  `/kms/keyring` for one at `/kms`. For one at `/etc/kms`, set
+  `keyring_dir = "/etc/kms/keyring"` and `cert_dir = "/etc/kms/certs"`.
+- `core.admin_token_hash` is gone. Admin RPCs such as `ClearImageCache` now live
+  on the admin listener, which is off by default until 0.6.3.
 - Key release on AMD SEV-SNP, AWS NitroTPM, and AWS Nitro Enclaves stays off
   until you set `sev_snp_key_release`, `aws_nitro_tpm_key_release`, or
   `nitro_enclave_key_release`.
 - `core.onboard.public_key_handover` now defaults to `false`, which removes
-  `KMS.GetKmsKey` from the public port. While a 0.5.x KMS still onboards from
-  this cluster, it can only use that public entry, so set the option to `true`
-  on the source node, and remove it once every node is upgraded.
-- A KMS without a key handover path does not start. Configure the admin
-  listener with TLS (`key` and `certs` in `[listeners.default.tls]` or
+  `KMS.GetKmsKey` from the public port (since 0.6.4). While a 0.5.x KMS still
+  onboards from this cluster, it can only use that public entry, so set the
+  option to `true` on the source node, and remove it once every node is upgraded.
+- Since 0.6.4, a KMS without a key handover path does not start. Configure the
+  admin listener with TLS (`key` and `certs` in `[listeners.default.tls]` or
   `[listeners.admin.tls]`) and an admin token, or turn it off with
   `listeners.admin.enabled = false` and set
   `core.onboard.public_key_handover = true`. The built-in default enables the
@@ -278,13 +283,15 @@ is migrated in place, so registrations, certificates, and DNS credentials
 carry over, and traffic keeps flowing through the other nodes.
 
 0.5.x and 0.6.0 nodes do not sync with each other, so avoid admin changes
-during the rollout and finish it promptly. Configuration changes:
+during the rollout and finish it promptly. Configuration changes, with the names
+that 0.6.5 and later read:
 
 - Set `listeners.admin.auth_token`, or `ADMIN_API_TOKEN` for the Gateway image;
   the admin API had no authentication in 0.5.x.
 - The image writes its own `gateway.toml`. In one you maintain, move `address`,
-  `port` and `[tls]` into `[listeners.guest]`, the other top-level settings into
-  `[listeners.default]`, and `[core.admin]` to `[listeners.admin]`.
+  `port` and `[tls]` with its `[tls.mutual]` into `[listeners.guest]`, the other
+  top-level settings into `[listeners.default]`, and `[core.admin]` to
+  `[listeners.admin]`.
 - `[core.debug]` is now `[listeners.debug]`, with `enabled` instead of
   `insecure_enable_debug_rpc`. `insecure_skip_attestation` is gone, and a
   Gateway without a guest agent no longer starts.
