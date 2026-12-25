@@ -198,7 +198,7 @@ dstack implements layered verification from platform hardware to application ide
 │  dstack launch event log                                        │
 │  ├── compose-hash: SHA256 of your docker-compose                │
 │  ├── instance-id: Unique per deployment                         │
-│  └── key-provider: KMS root CA public key hash                  │
+│  └── key-provider: KMS root CA public key                       │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -210,7 +210,7 @@ dstack implements layered verification from platform hardware to application ide
 
 **Runtime telemetry layer.** Application-owned runtime events remain available after launch. On AWS NitroTPM they extend the same SHA384 PCR14 event lane as OS launch events (like TDX RTMR3). Policy may still treat `system-ready` as a logical boundary when interpreting the event log; there is no separate PCR23 runtime split.
 
-**Key management layer.** The KMS root CA public key hash is recorded as the key-provider launch event. This binds your workload to a specific KMS instance. The KMS itself runs with its own attestation evidence, so you can verify the KMS the same way you verify any workload.
+**Key management layer.** The KMS root CA public key is recorded in the key-provider launch event. This binds your workload to a specific KMS instance. The KMS itself runs with its own attestation evidence, so you can verify the KMS the same way you verify any workload.
 
 ### How `os_image_hash` becomes trusted
 

@@ -494,7 +494,7 @@ These are the standard events you'll see in the log:
 | `boot-mr-done` | Boot measurements complete | Marker event |
 | `os-image-hash` | Guest OS image hash | Should match `tcb_info.os_image_hash` |
 | `gpu-attestation` | Verified GPU state, aggregate `dbgstat`/`secboot`, and digest of the boot-time `nvattest` JSON | Required for an attested GPU launch; verify as described below |
-| `key-provider` | Key provider type | e.g., `kms` |
+| `key-provider` | JSON with the `name` and the hex `id` of the key provider | With a KMS, `name` is `kms` and `id` is its root CA public key |
 | `app-epoch` | KMS keys only: the app key epoch as a 4-byte big-endian integer | Should match the app epoch you expect |
 | `storage-fs` | Storage filesystem type | Storage configuration |
 | `storage-encrypted` | `1` when the data disk is LUKS-encrypted, `0` when it is not | `0` means the host can read the application's data at rest |
