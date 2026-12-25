@@ -61,7 +61,7 @@ jobs:
       with:
         toolchain: 1.92.0
         components: clippy, rustfmt
-        targets: wasm32-unknown-unknown
+        targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl
 
     # The largest job in the repository was compiling the workspace from nothing
     # on every run. `simulator-release.yml` already caches this way; this brings
@@ -97,3 +97,11 @@ jobs:
     - name: Run tests
       if: steps.changes.outputs.relevant == 'true'
       run: ./run-tests.sh
+
+    # The guest image ships dstack-util built for musl.
+    - name: Run dstack-util tests on musl
+      if: steps.changes.outputs.relevant == 'true'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends musl-tools
+        cargo test --locked --target x86_64-unknown-linux-musl -p dstack-util -p tdx-attest -p sev-snp-attest

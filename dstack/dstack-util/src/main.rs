@@ -32,7 +32,6 @@ use utils::AppKeys;
 mod crypto;
 mod docker_compose;
 mod gateway_checker;
-mod gpu_info;
 mod host_api;
 mod host_shared;
 mod parse_env_file;
@@ -102,8 +101,6 @@ enum Commands {
     Decrypt(DecryptArgs),
     /// Encrypt data for an app using its KMS-provided environment encryption key
     Encrypt(EncryptArgs),
-    /// Sample NVIDIA GPU telemetry through NVML and print it as JSON
-    GpuInfo,
     /// Exec a command with extra environment variables from a JSON object file
     ExecWithEnv(ExecWithEnvArgs),
     /// Check environment variables of this process against value specs
@@ -1766,14 +1763,7 @@ async fn main() -> Result<()> {
     {
         use tracing_subscriber::{fmt, EnvFilter};
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let builder = fmt().with_env_filter(filter).with_ansi(false);
-        // `gpu-info` writes a machine-readable JSON document to stdout, so its
-        // logs must go to stderr or an NVML warning would corrupt the output.
-        // Every other subcommand keeps the historical stdout behaviour.
-        match cli.command {
-            Commands::GpuInfo => builder.with_writer(std::io::stderr).init(),
-            _ => builder.init(),
-        }
+        fmt().with_env_filter(filter).with_ansi(false).init();
     }
 
     match cli.command {
@@ -1855,9 +1845,6 @@ async fn main() -> Result<()> {
         }
         Commands::Encrypt(args) => {
             cmd_encrypt(args).await?;
-        }
-        Commands::GpuInfo => {
-            gpu_info::cmd_gpu_info()?;
         }
         Commands::ExecWithEnv(args) => cmd_exec_with_env(args)?,
         Commands::ValidateEnv(args) => cmd_validate_env(args)?,

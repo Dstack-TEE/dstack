@@ -453,6 +453,14 @@ impl GpuPolicy {
     }
 }
 
+/// Confidential-computing state of one GPU, as `dstack-gpu state` reports it to
+/// `dstack-util setup`.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct GpuDeviceState {
+    pub cc_enabled: bool,
+    pub devtools: bool,
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Requirements {
