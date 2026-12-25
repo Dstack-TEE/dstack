@@ -30,7 +30,10 @@ use serde_human_bytes as hex_bytes;
 use sha2::Digest as _;
 use tpm_qvl::verify::VerifiedReport as TpmVerifiedReport;
 
-/// A quote that failed content or signature checks. Retrying will not help.
+/// Marks a quote failure that a retry cannot fix, such as a report data mismatch
+/// (for SEV-SNP the library finds it, see [`map_snp_error`]) or runtime events
+/// that do not replay to the quoted register. A failure without this mark counts
+/// as retryable, a bad signature included: for TDX, `verify_tdx_quote` says why.
 ///
 /// `Display` and `source` delegate to the inner error, so wrapping a failure
 /// leaves its rendered message unchanged and avoids duplicating `"invalid quote"`
@@ -58,7 +61,7 @@ impl std::error::Error for QuoteVerdict {
     }
 }
 
-/// Mark a quote verification error as a content/signature verdict.
+/// Mark a quote verification error as a [`QuoteVerdict`].
 /// Existing verdicts are left unchanged.
 fn verdict(err: anyhow::Error) -> anyhow::Error {
     if quote_is_verdict(&err) {
@@ -81,8 +84,8 @@ fn validate_tdx_event_preimages(event_log: &[TdxEvent]) -> Result<()> {
     cc_eventlog::tdx::validate_v2_preimages(event_log).map_err(verdict)
 }
 
-/// Whether `err` is a quote content/signature verdict rather than a collateral
-/// or transport failure. Unknown errors are treated as retryable.
+/// Whether `err` is marked as a [`QuoteVerdict`]. Unmarked errors are treated as
+/// retryable.
 pub fn quote_is_verdict(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.downcast_ref::<QuoteVerdict>().is_some())
