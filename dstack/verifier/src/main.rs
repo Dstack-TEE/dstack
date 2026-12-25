@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{net::IpAddr, path::Path, sync::Arc};
+use std::{net::IpAddr, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -12,7 +12,7 @@ use dstack_verifier::{
 };
 use figment::{
     providers::{Env, Format, Toml},
-    Figment,
+    Figment, Provider,
 };
 use ra_tls::attestation::AttestationVerifier;
 use rocket::{fairing::AdHoc, get, http::Status, post, response::status, serde::json::Json, State};
@@ -23,8 +23,9 @@ use tracing::{error, info};
 #[command(name = "dstack-verifier")]
 #[command(about = "HTTP server providing CVM verification services")]
 struct Cli {
-    #[arg(short, long, default_value = "dstack-verifier.toml")]
-    config: String,
+    /// Path to the configuration file [default: dstack-verifier.toml, if it exists]
+    #[arg(short, long)]
+    config: Option<String>,
 
     /// Oneshot mode: verify a single report JSON file and exit
     #[arg(long, value_name = "FILE")]
@@ -79,11 +80,23 @@ impl Config {
     }
 }
 
-fn config_figment(config_path: &Path) -> Figment {
-    Figment::new()
+fn config_figment(config_file: Option<&str>) -> Result<Figment> {
+    let file = match config_file {
+        Some(path) => {
+            // The operator named this file, so it has to be there. `Toml::file`
+            // takes a file it does not find for an empty one, and looks for a
+            // relative path in the parent directories too.
+            let file = Toml::file_exact(path);
+            file.data()
+                .map_err(|err| anyhow::anyhow!("failed to load config file {path}: {err}"))?;
+            file
+        }
+        None => Toml::file("dstack-verifier.toml"),
+    };
+    Ok(Figment::new()
         .merge(Toml::string(include_str!("../dstack-verifier.toml")))
-        .merge(Toml::file(config_path))
-        .merge(Env::prefixed("DSTACK_VERIFIER_").split("__"))
+        .merge(file)
+        .merge(Env::prefixed("DSTACK_VERIFIER_").split("__")))
 }
 
 fn load_config(figment: &Figment) -> Result<Config> {
@@ -355,8 +368,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    let config_path = Path::new(&cli.config);
-    let config_figment = config_figment(config_path);
+    let config_figment = config_figment(cli.config.as_deref())?;
     let config = load_config(&config_figment)?;
     // Check for oneshot modes
     if let Some(file_path) = cli.verify {
@@ -491,8 +503,9 @@ image_download_timeout_secs = 7
     fn config_file_precedence_validation_and_unknown_field_matrix() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("verifier.toml");
+        let load = || load_config(&config_figment(path.to_str())?);
         std::fs::write(&path, valid_config("")).unwrap();
-        let loaded = load_config(&config_figment(&path)).unwrap();
+        let loaded = load().unwrap();
         assert_eq!(loaded.address, "127.0.0.1");
         assert_eq!(loaded.port, 18080);
         assert_eq!(loaded.image_download_timeout_secs, 7);
@@ -530,12 +543,25 @@ image_download_timeout_secs = 7
             ),
         ] {
             std::fs::write(&path, body).unwrap();
-            let error = load_config(&config_figment(&path)).expect_err(name);
+            let error = load().expect_err(name);
             assert!(format!("{error:#}").contains(expected), "{name}: {error:#}");
         }
 
         std::fs::write(&path, valid_config("")).unwrap();
-        assert_eq!(load_config(&config_figment(&path)).unwrap().port, 18080);
+        assert_eq!(load().unwrap().port, 18080);
+    }
+
+    #[test]
+    fn a_named_config_file_has_to_exist_where_it_is_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("typo.toml");
+        // Tests run in the crate directory; the second path exists relative to
+        // its parent only.
+        for path in [missing.to_str().unwrap(), "verifier/dstack-verifier.toml"] {
+            let error = config_figment(Some(path)).expect_err("ran on another config");
+            let expected = format!("failed to load config file {path}: ");
+            assert!(error.to_string().starts_with(&expected), "{error:#}");
+        }
     }
 }
 
