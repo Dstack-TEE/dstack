@@ -18,8 +18,9 @@ pub fn load_config_figment(config_file: Option<&str>) -> Figment {
 /// of them, so one present was set by the operator and would otherwise be
 /// silently ignored.
 const MOVED_SETTINGS: [(&str, &str); 7] = [
-    // the admin listener serves the same certificate
-    ("rpc.tls", "listeners.default.tls"),
+    // The admin listener serves the same certificate. `mutual` had no effect in
+    // [rpc.tls], but would keep clients off the public listener.
+    ("rpc.tls", "listeners.default.tls (without mutual)"),
     ("rpc", "listeners.guest (except tls)"),
     ("core.admin", "listeners.admin"),
     ("core.onboard.address", "listeners.onboard.address"),
@@ -349,7 +350,7 @@ mod tests {
             ("[rpc]\nport = 9100\n", "rpc -> listeners.guest"),
             (
                 "[rpc]\nport = 9100\n[rpc.tls]\nkey = \"k\"\n",
-                "rpc.tls -> listeners.default.tls, rpc -> listeners.guest (except tls)",
+                "rpc.tls -> listeners.default.tls (without mutual), rpc -> listeners.guest (except tls)",
             ),
             (
                 "[core.admin]\nport = 9101\n",
