@@ -203,7 +203,11 @@ fn verify_certificate_profile(cert_der: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn verify_certificate(cert: Vec<u8>, config: &Config) -> Result<serde_json::Value> {
+async fn verify_certificate(
+    cert: Vec<u8>,
+    config: &Config,
+    attestation_verifier: &Arc<AttestationVerifier>,
+) -> Result<serde_json::Value> {
     let cert_der = if cert.starts_with(b"-----BEGIN") {
         let (_, pem) =
             x509_parser::pem::parse_x509_pem(&cert).context("failed to parse PEM certificate")?;
@@ -213,10 +217,9 @@ async fn verify_certificate(cert: Vec<u8>, config: &Config) -> Result<serde_json
     };
     verify_certificate_profile(&cert_der)?;
 
-    let attestation_verifier = Arc::new(AttestationVerifier::load(&config.attestation)?);
     let verified = ra_tls::attestation::verify_der(&cert_der, attestation_verifier.as_ref())
         .await
-        .map_err(|e| anyhow::anyhow!("failed to verify RA-TLS certificate: {:#}", e))?;
+        .context("failed to verify RA-TLS certificate")?;
 
     let app_info = verified
         .decode_app_info(false)
@@ -226,7 +229,7 @@ async fn verify_certificate(cert: Vec<u8>, config: &Config) -> Result<serde_json
     // download); relying parties should only trust `os_image_hash` when
     // `os_image_hash_verified` is true.
     let os_image_hash_verified =
-        verify_cert_os_image_hash(&verified.attestation, config, &attestation_verifier).await;
+        verify_cert_os_image_hash(&verified.attestation, config, attestation_verifier).await;
     Ok(cert_oneshot_result(
         verified.attestation.quote.variant(),
         &verified.attestation.report_data,
@@ -246,15 +249,16 @@ async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()
 
     let cert = fs::read(file_path)
         .map_err(|e| anyhow::anyhow!("failed to read certificate {}: {}", file_path, e))?;
-    let output = verify_certificate(cert, config)
-        .await
-        .unwrap_or_else(|err| {
-            serde_json::json!({
-                "is_valid": false,
-                "reason": format!("{err:#}"),
-                "details": {},
-            })
-        });
+    let attestation_verifier = Arc::new(AttestationVerifier::load(&config.attestation)?);
+    let output = match verify_certificate(cert, config, &attestation_verifier).await {
+        Ok(output) => output,
+        Err(err) if sev_snp_qvl::collateral_unavailable(&err) => return Err(err),
+        Err(err) => serde_json::json!({
+            "is_valid": false,
+            "reason": format!("{err:#}"),
+            "details": {},
+        }),
+    };
 
     let output_path = format!("{file_path}.ratls-verification.json");
     fs::write(&output_path, serde_json::to_string_pretty(&output)?).map_err(|e| {
