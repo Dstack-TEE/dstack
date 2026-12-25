@@ -200,9 +200,11 @@ app and instance ids.
 Whether registrations with a missing or invalid proof are refused is one
 cluster-wide switch stored in the replicated KV, read with
 `GetWgKeyProofConfig` and toggled at runtime with `SetWgKeyProofConfig`
-(admin RPCs). It is off until set. Off, a missing or invalid proof is accepted,
-and an invalid one is logged as a warning. On, both are refused.
-Turn it on only after every CVM sends a proof and every node is upgraded: a node
+(admin RPCs). It is off until set. Off, a missing or invalid proof is accepted:
+an invalid one is logged as a warning, a missing one only at `debug` level. On,
+both are refused.
+Turn it on only after [every CVM sends a
+proof](#check-that-every-cvm-sends-a-proof) and every node is upgraded: a node
 verifies only the registrations it receives, and its peers accept whatever it
 replicates. If the stored policy cannot be decoded, nodes fail closed and
 require proofs until it is overwritten. The proof is checked at registration
@@ -215,6 +217,35 @@ it must keep a connection on one node (`Info` and `RegisterCvm` share it). A
 balancer that routes each request separately can split the two, and that node
 then refuses the proof.
 
+### Check that every CVM sends a proof
+
+Guests before 0.6.6 send no proof. If you turn the policy on too early, running
+CVMs keep their route, so nothing seems wrong. But the old ones are refused when
+they start again, and a 0.5.x guest then reboots in a loop instead of starting
+its app. Turning the policy off lets them in again.
+
+Check the images first: on each VMM host, `vmm-cli.py lsvm -v` lists the image
+of every CVM, including the stopped ones. Upgrade the guests before 0.6.6.
+
+Then check what the gateway receives, because a newer guest can fail to send a
+valid proof too. Restart every node with
+`RUST_LOG=info,dstack_gateway::main_service=debug`, since a CVM registers with
+only one of them. When all of them run with it, wait ten minutes and save what
+each node logged in that time as `gateway-<node>.log`:
+
+```bash
+grep -h 'WireGuard key proof' gateway-*.log
+# ... [<instance id>] registering without a WireGuard key proof
+```
+
+If every node ran with this value, no output means that every CVM that
+registered sent a valid proof. The log alone is not enough: stopped CVMs do not
+register, and guests before 0.5.7 do so only when they start or lose their
+tunnel.
+
+A gateway that runs as a CVM sets `RUST_LOG` in its `docker-compose.yaml`, so
+changing it also changes the compose hash.
+
 ### Records from before the policy
 
 A record from before can hold another CVM's key, and the CVM that owns the key
@@ -225,12 +256,12 @@ gets as far as this error, so the other record is the wrong one. The refused
 CVM's own tunnel can keep that record from expiring, because the gateway counts
 handshakes by key.
 
-Look for such records once, after turning the policy on. A running CVM registers
-again about every three minutes, and each success is logged as `cvm registered`,
-so a record without such a line has not been proven. When `GetWgKeyProofConfig`
-shows the policy on every node, wait ten minutes and save what each node logged
-in that time as `gateway-<node>.log`. With `ADMIN_ADDR` and `AUTH` from Step 3,
-this lists the unproven records of the whole cluster:
+Look for such records once, after turning the policy on. A CVM that sends proofs
+registers again about every three minutes, and each success is logged as `cvm
+registered`, so a record without such a line has not been proven. When
+`GetWgKeyProofConfig` shows the policy on every node, wait ten minutes and save
+what each node logged in that time as `gateway-<node>.log`. With `ADMIN_ADDR`
+and `AUTH` from Step 3, this lists the unproven records of the whole cluster:
 
 ```bash
 sed -n 's/.*cvm registered.* instance_id=\([0-9a-f]*\).*/\1/p' gateway-*.log |
