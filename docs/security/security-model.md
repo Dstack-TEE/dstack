@@ -135,7 +135,7 @@ gpu-attestation
 key-provider
 ```
 
-The GPU gate itself runs before the app keys are requested, and a failed gate stops the boot before any key is released. Only the `gpu-attestation` event is extended after key provisioning. Its `evidence_sha256` covers `nvattest` output made with a fresh nonce on every boot, and the TPM key provider seals its seed to the runtime register (PCR14 on GCP and AWS). Extending a per-boot value before the unseal would make the sealed seed unrecoverable after a reboot.
+The GPU gate itself runs before the app keys are requested, and a failed gate stops the boot before any key is released. Of its events, only `gpu-attestation` is extended after key provisioning. Its `evidence_sha256` covers `nvattest` output made with a fresh nonce on every boot, and the TPM key provider seals its seed to the runtime register (PCR14 on GCP and AWS). Extending a per-boot value before the unseal would make the sealed seed unrecoverable after a reboot.
 
 `gpu-policy-hash` is emitted even for a GPU-less launch. `gpu-attestation` is emitted only after an attached GPU passes `nvattest`, the built-in checks, the optional Rego policy, and the NVML state checks. Its UTF-8 JSON payload has this shape:
 
@@ -197,8 +197,8 @@ dstack implements layered verification from platform hardware to application ide
 ├─────────────────────────────────────────────────────────────────┤
 │  dstack launch event log                                        │
 │  ├── compose-hash: SHA256 of your docker-compose                │
-│  ├── key-provider: KMS root CA public key hash                  │
-│  └── instance-id: Unique per deployment                         │
+│  ├── instance-id: Unique per deployment                         │
+│  └── key-provider: KMS root CA public key hash                  │
 └─────────────────────────────────────────────────────────────────┘
 ```
 

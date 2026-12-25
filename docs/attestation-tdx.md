@@ -89,4 +89,4 @@ To verify dstack App data trustworthiness:
 - Verify quote measurements:
     - Confirm MRTD, RTMR0, RTMR1, and RTMR2 match pre-calculated values.
     - Verify RTMR3 matches the event log replay result.
-    - Confirm event log details (compose hash, instance id, app id, rootfs hash, key provider) match expectations.
+    - Confirm event log details (compose hash, instance id, app id, key provider) match expectations.
