@@ -689,7 +689,7 @@ impl<'a> GatewayContext<'a> {
         // Not fatal: without a token the gateway's health poll is refused, which
         // costs routing but should not cost the boot.
         let agent_token =
-            gateway_agent_token(&self.shared.instance_info.app_id, &self.keys.k256_key)
+            gateway_agent_token(&self.shared.instance_info.app_id, self.keys.key_seed())
                 .inspect_err(|err| warn!("failed to mint the guest agent token: {err:#}"))
                 .ok();
         let port_policy = RpcPortPolicy {
@@ -2434,6 +2434,7 @@ impl HostShared {
                 root_epoch,
                 app_epoch,
                 launch_ticket: self.sys_config.launch_ticket.clone().unwrap_or_default(),
+                app_key_seed: true,
             },
             cert_pair,
             attestation_verifier(&self.sys_config)?,
@@ -2458,6 +2459,7 @@ impl HostShared {
             sealed_env_xwing_key: response.sealed_env_xwing_key,
             k256_key: response.k256_key,
             k256_signature: response.k256_signature,
+            app_key_seed: response.app_key_seed,
             gateway_app_id: response.gateway_app_id,
             key_provider: KeyProvider::Kms {
                 url: kms_url,
@@ -4590,6 +4592,7 @@ mod sealed_env_file_tests {
                 sealed_env_xwing_key: vec![8; 32],
                 k256_key: vec![],
                 k256_signature: vec![],
+                app_key_seed: vec![],
                 gateway_app_id: String::new(),
                 ca_cert: String::new(),
                 key_provider: KeyProvider::Kms {

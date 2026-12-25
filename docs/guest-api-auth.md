@@ -18,7 +18,7 @@ only narrow what those allow. See
 | `guest:version` | `Worker.Version` on either pRPC surface |
 | `guest:health` | `Worker.Health` (`/prpc/v1`) |
 | `guest:info` | `Worker.Info` on either surface, and the identity block on the dashboard |
-| `guest:attest-app-key` | the frozen `Worker.GetAttestationForAppKey` |
+| `guest:attest-app-key` | the frozen `Worker.GetAttestationForAppKey`, which was [removed](./guest-api-v0.md#workergetattestationforappkey) and always fails |
 | `guest:dashboard` | the dashboard page itself |
 | `guest:containers` | the container table on the dashboard |
 | `guest:logs` | `/logs/<container>`, when the app sets `public_logs` |

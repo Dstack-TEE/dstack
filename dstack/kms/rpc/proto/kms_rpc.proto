@@ -18,6 +18,9 @@ message GetAppKeyRequest {
   // The launch ticket from the CVM's sys-config; empty when it has none. Its
   // hash is checked against the app's allowlist.
   string launch_ticket = 5;
+  // Set by guests that take `AppKeyResponse.app_key_seed`. Root epochs whose
+  // keys have no public parent are served only to such guests.
+  bool app_key_seed = 6;
 }
 
 message AppId {
@@ -79,6 +82,9 @@ message AppKeyResponse {
   // X-Wing private key (seed) for the SealedEnv version 2 HPKE receiver, derived
   // for this epoch independently of sealed_env_key.
   bytes sealed_env_xwing_key = 12;
+  // Root of every key the guest derives, for root epochs of key format v2.
+  // Empty for v1 epochs, where `k256_key` is the root.
+  bytes app_key_seed = 13;
 }
 
 message GetMetaResponse {
@@ -112,11 +118,16 @@ message GetKmsKeyRequest {
 }
 
 message KmsKeys {
+  // Key format v1: the root keys, which every app key is derived from.
+  // Empty for v2.
   string ca_key = 1;
   bytes k256_key = 2;
   // Attestation produced when this epoch's keys were generated, as registered
   // with governance; empty if none. Archived by the receiver, not verified.
   bytes attestation = 3;
+  // Key format v2: the seed the root keys and every app key are derived from.
+  // Empty for v1.
+  bytes root_seed = 4;
 }
 
 message KmsKeyResponse {

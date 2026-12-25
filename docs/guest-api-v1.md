@@ -237,7 +237,7 @@ Joining with `:` or `/` is not sufficient here and is not what v1 does.
 
 ```text
 salt = "dstack-guest-v1"                (15 bytes, ASCII; v0 uses "RATLS")
-IKM  = app root secp256k1 private key   (32 bytes, `k256_key` from .appkeys.json)
+IKM  = app key seed                     (32 bytes, see below)
 info = LP("dstack-guest-v1-key") || LP(algorithm) || LP(domain)
 L    = 32
 
@@ -247,6 +247,11 @@ key = HKDF-SHA256(salt, IKM, info, L)   (RFC 5869: extract, then expand)
 `algorithm` is bound as its canonical name, one of the four above, never as the
 string the caller sent. Every algorithm therefore derives from its own `info`, and
 no two algorithms share key material under the same domain.
+
+The app key seed is `app_key_seed` from `.appkeys.json` where it is set, which
+KMS root epochs of [key format v2](app-key-epochs.md#key-formats) do, and the app
+root secp256k1 private key (`k256_key`) otherwise. v0 derives from the same
+seed. The app root secp256k1 key signs the first chain link either way.
 
 The primitive is unchanged from v0, which also used HKDF-SHA256 over the same
 input key material. Two things changed. The `info` now binds the algorithm and a
@@ -345,6 +350,13 @@ ML-DSA key the chain is therefore only as strong as secp256k1: the key itself is
 post-quantum, but the proof that it belongs to the application is classical. A
 relying party that needs a post-quantum binding must establish it some other way
 until the chain itself moves to a post-quantum scheme.
+
+**Do not publish the public key or the chain of a key you use as a secret**, such
+as an encryption key or a seed for other keys, nor a signature made with it. A
+quantum computer can recover an Ed25519 or secp256k1 private key from its public key, and
+the chain exposes the app root public key as well. Under
+[key format v1](./app-key-epochs.md#key-formats) every key of the app derives from
+that root key; under v2 only the published key itself is at risk.
 
 ### Link 0: the key claim
 
@@ -497,22 +509,17 @@ for how the gateway authenticates its health polls.
 
 ### There is no v1 AttestAppKey
 
-The frozen surface has `Worker.GetAttestationForAppKey`, which attests a key the
-agent derives from an algorithm name alone. v1 has no counterpart, on purpose.
-
-That method attests the key v0's KDF derives at path `vms` with purpose
-`signing`. No v1 `GetKey(domain, algorithm)` call can return that key: the v1
-KDF has a different salt, a different `info`, and no `purpose` input at all. A
-v1 application calling it would receive an attestation of a public key whose
-private half it has no way to obtain, which is worse than having no method --
-it looks like it works.
+The frozen surface had `Worker.GetAttestationForAppKey`, which attested a key
+the agent derives from an algorithm name alone. It was removed, and v1 has no
+counterpart, on purpose: it published an app key's public key to anyone who
+could reach the CVM, whether or not the app ever did.
 
 A v1 application attests its own key instead:
 
 1. Derive the key: `GetKey(domain, algorithm)` on the internal socket.
 2. Commit to it: build `report_data` over `public_key` yourself. Prefix it so a
-   verifier can tell what it is looking at -- see the `dip1::` convention the
-   frozen method uses.
+   verifier can tell what it is looking at, for example
+   `dip1::secp256k1c-pk:` followed by the unpadded base64url public key.
 3. Attest it: `Attest(report_data)` on the internal socket.
 4. Publish it: hand the resulting attestation to relying parties. The
    application serves it; the agent's external listener does not.
@@ -520,9 +527,6 @@ A v1 application attests its own key instead:
 This is strictly more capable than the method it replaces. The application picks
 which of its keys to attest, and picks the commitment format, instead of being
 limited to the single key the agent would derive for it.
-
-Legacy flows keep using `Worker.GetAttestationForAppKey`, unchanged and frozen.
-It is Intel TDX only, because it returns a `GetQuoteResponse`.
 
 `Health` is polled by the gateway to decide whether an instance belongs in its
 application's load-balancing rotation. It answers from a cache the agent
@@ -731,9 +735,9 @@ Both unversioned surfaces stay available and closed, and they have their own
 normative specification: [dstack Guest Agent API v0](./guest-api-v0.md) pins the
 frozen KDF, the `:`-joined chain claim, and the per-algorithm `Sign` and `Verify`
 modes. A v0.5.x client keeps working against a 0.6 agent with no changes: `Sign`, `Verify` and `EmitEvent`
-remain on the internal one (`EmitEvent` fails with a message naming its removal),
-and `GetAttestationForAppKey` remains on the external one. Nothing forces a
-migration.
+remain on the internal one, and `GetAttestationForAppKey` on the external one.
+`EmitEvent` and `GetAttestationForAppKey` fail with a message naming their
+removal. Nothing else forces a migration.
 
 **SDK shape.** All four SDKs ship two clients mirroring the two surfaces, and
 **the unsuffixed client is this one**: `DstackClient` names the v1 client and is
@@ -779,7 +783,7 @@ For readers porting from the unversioned API.
 | `Sign` | — | Removed; sign locally with the key from `GetKey` |
 | `Verify` | — | Removed; verify locally per this document |
 | `EmitEvent` | — | Removed; RTMR3 is system-owned |
-| `Worker.GetAttestationForAppKey` | — | No v1 counterpart; a v1 app attests its own key, see above |
+| `Worker.GetAttestationForAppKey` | — | Removed; an app attests its own key, see above |
 | frozen `Worker.Info` | v1 `Worker.Info` | Also gates `key_provider_info`; see above |
 
 ## Related documents

@@ -401,14 +401,12 @@ message VersionResponse {
 // Anyone who can route to the CVM can call this, so nothing here returns key
 // material, and nothing here lets a caller choose what gets signed or attested.
 //
-// There is deliberately no `AttestAppKey`. v0's version attests the key its own
-// KDF derives at path `vms` with purpose `signing`, and no v1 `GetKey(domain,
-// algorithm)` can return that key -- so a pure-v1 application could be handed
-// an attestation of a public key whose private half it has no way to obtain.
-// A v1 application attests its own key instead: derive it at `/v1/GetKey`,
-// commit the public key into `report_data`, and call `/v1/Attest`. The
-// application then hands that attestation to its relying parties. Legacy flows
-// keep using the frozen `Worker.GetAttestationForAppKey`.
+// There is deliberately no `AttestAppKey`: it would publish an app key's
+// public key to anyone who can reach the CVM, whether or not the app ever
+// does. A v1 application attests its own key instead: derive it at
+// `/v1/GetKey`, commit the public key into `report_data`, and call
+// `/v1/Attest`. The application then hands that attestation to its relying
+// parties.
 service Worker {
   // Return this application's identity and configuration.
   //

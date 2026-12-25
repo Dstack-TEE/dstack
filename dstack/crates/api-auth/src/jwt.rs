@@ -38,7 +38,8 @@ pub mod scope {
     pub const HEALTH: &str = "guest:health";
     /// `Worker.Info` on either pRPC surface.
     pub const INFO: &str = "guest:info";
-    /// `Worker.GetAttestationForAppKey` on the frozen surface.
+    /// `Worker.GetAttestationForAppKey` on the frozen surface, which was
+    /// removed and always fails.
     pub const ATTEST_APP_KEY: &str = "guest:attest-app-key";
     /// The HTML dashboard itself.
     pub const DASHBOARD: &str = "guest:dashboard";

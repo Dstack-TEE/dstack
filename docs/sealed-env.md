@@ -62,6 +62,10 @@ directly from that epoch's P-256 CA private scalar using HKDF-SHA256:
 - IKM: the 32-byte P-256 private scalar;
 - info: the raw 20-byte app ID.
 
+That scalar's public key is published, so version 2 resists a quantum attacker
+only under root epochs of [key format v2](app-key-epochs.md), where both keys
+are derived from the app seed instead, under separate labels.
+
 `GetAppKey` returns them alongside the legacy key: `sealed_env_key`, the
 version 1 X25519 private key, and `sealed_env_xwing_key`, the version 2 X-Wing
 private key (seed), whose public key is 1216 bytes. The two keys are

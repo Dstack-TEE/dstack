@@ -42,8 +42,8 @@ use upgrade_authority::{
 use crate::{
     config::{KmsConfig, RootKeyPaths},
     crypto::{
-        app_epoch_context, derive_k256_key, sealed_env_xwing_public_key, sign_message,
-        sign_message_with_timestamp,
+        app_epoch_context, derive_k256_key, sealed_env_xwing_public_key, sign_app_k256_key,
+        sign_message, sign_message_with_timestamp, RootSeed,
     },
 };
 
@@ -102,21 +102,60 @@ impl std::ops::Deref for KmsState {
 struct RootKeys {
     ca: CaCert,
     k256: SigningKey,
+    /// The seed of a key format v2 epoch; `None` for v1.
+    seed: Option<RootSeed>,
     /// Evidence produced when the keys were generated; empty if there is none.
     attestation: Vec<u8>,
 }
 
 impl RootKeys {
     fn load(paths: &RootKeyPaths) -> Result<Self> {
-        let ca = CaCert::load(&paths.ca_cert, &paths.ca_key)
+        let RootSecret { ca_key, k256, seed } = RootSecret::load(paths)?;
+        let pem_cert =
+            fs::read_to_string(&paths.ca_cert).context("failed to read root CA certificate")?;
+        let ca = CaCert::new(pem_cert, ca_key.serialize_pem())
             .context("failed to load root CA certificate")?;
-        let key_bytes = fs::read(&paths.k256_key).context("failed to read ECDSA root key")?;
-        let k256 = SigningKey::from_slice(&key_bytes).context("failed to load ECDSA root key")?;
         let attestation = read_root_attestation(paths)?;
         Ok(Self {
             ca,
             k256,
+            seed,
             attestation,
+        })
+    }
+}
+
+/// The private root keys of one epoch, as stored.
+pub(crate) struct RootSecret {
+    pub ca_key: KeyPair,
+    pub k256: SigningKey,
+    /// Key format v2 stores only the seed both keys derive from.
+    pub seed: Option<RootSeed>,
+}
+
+impl RootSecret {
+    pub(crate) fn from_seed(seed: RootSeed) -> Result<Self> {
+        Ok(Self {
+            ca_key: seed.ca_key()?,
+            k256: seed.k256_key()?,
+            seed: Some(seed),
+        })
+    }
+
+    pub(crate) fn load(paths: &RootKeyPaths) -> Result<Self> {
+        match fs::read(&paths.seed) {
+            Ok(seed) => return Self::from_seed(RootSeed::from_slice(&seed)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("failed to read root seed"),
+        }
+        let ca_key = KeyPair::from_pem(&fs::read_to_string(&paths.ca_key)?)
+            .context("failed to parse root CA key")?;
+        let k256 = SigningKey::from_slice(&fs::read(&paths.k256_key)?)
+            .context("failed to parse root k256 key")?;
+        Ok(Self {
+            ca_key,
+            k256,
+            seed: None,
         })
     }
 }
@@ -448,9 +487,7 @@ impl KmsState {
         if app_epoch != 0 {
             bail!("epoch-aware applications must use GetSealedEnvPubKey");
         }
-        let secret = kdf::derive_dh_secret(&root.ca.key, &[app_id, b"env-encrypt-key"])
-            .context("Failed to derive env encrypt key")?;
-        let secret = x25519_dalek::StaticSecret::from(secret);
+        let secret = x25519_dalek::StaticSecret::from(derive_env_crypt_key(root, app_id, 0)?);
         let pubkey = x25519_dalek::PublicKey::from(&secret);
         let public_key = pubkey.to_bytes().to_vec();
         let signature = sign_message(
@@ -640,6 +677,7 @@ struct AppKeys {
     k256_signature: Vec<u8>,
     sealed_env_key: Vec<u8>,
     sealed_env_xwing_key: Vec<u8>,
+    app_key_seed: Vec<u8>,
 }
 
 /// The SealedEnv receiver private key of `version`: the X25519 key of version 1
@@ -653,6 +691,14 @@ fn derive_sealed_env_key(
     version: u32,
 ) -> Result<[u8; 32]> {
     ensure_app_id_len(app_id)?;
+    if let Some(seed) = &root.seed {
+        let app = seed.app(app_id, app_epoch)?;
+        return match version {
+            1 => app.sealed_env_key(),
+            2 => app.sealed_env_xwing_key(),
+            _ => bail!("unsupported sealed env version {version}"),
+        };
+    }
     let ca_secret = p256::SecretKey::from_pkcs8_der(root.ca.key.serialized_der())?;
     kdf::derive_key_with_salt(
         format!("dstack-sealed-env-v{version}").as_bytes(),
@@ -665,7 +711,40 @@ fn derive_sealed_env_key(
     .map_err(|_| anyhow!("invalid sealed env key length"))
 }
 
+fn derive_env_crypt_key(root: &RootKeys, app_id: &[u8], app_epoch: u32) -> Result<[u8; 32]> {
+    if let Some(seed) = &root.seed {
+        return seed.app(app_id, app_epoch)?.env_crypt_key();
+    }
+    kdf::derive_dh_secret(
+        &root.ca.key,
+        &[app_id, b"env-encrypt-key", &app_epoch_context(app_epoch)],
+    )
+    .context("Failed to derive env encrypt key")
+}
+
 fn derive_app_keys(
+    root: &RootKeys,
+    app_id: &[u8],
+    instance_id: &[u8],
+    app_epoch: u32,
+) -> Result<AppKeys> {
+    let Some(seed) = &root.seed else {
+        return derive_app_keys_v1(root, app_id, instance_id, app_epoch);
+    };
+    let app = seed.app(app_id, app_epoch)?;
+    let k256_key = app.k256_key()?;
+    Ok(AppKeys {
+        disk_crypt_key: app.disk_crypt_key(instance_id)?.to_vec(),
+        env_crypt_key: app.env_crypt_key()?.to_vec(),
+        k256_signature: sign_app_k256_key(&root.k256, app_id, app_epoch, &k256_key)?,
+        k256_key: k256_key.to_bytes().to_vec(),
+        sealed_env_key: app.sealed_env_key()?.to_vec(),
+        sealed_env_xwing_key: app.sealed_env_xwing_key()?.to_vec(),
+        app_key_seed: app.guest_seed()?.to_vec(),
+    })
+}
+
+fn derive_app_keys_v1(
     root: &RootKeys,
     app_id: &[u8],
     instance_id: &[u8],
@@ -681,12 +760,7 @@ fn derive_app_keys(
         ],
     )
     .context("Failed to derive app disk key")?;
-    let env_crypt_key = kdf::derive_dh_secret(
-        &root.ca.key,
-        &[app_id, b"env-encrypt-key", &app_epoch_context(app_epoch)],
-    )
-    .context("Failed to derive env encrypt key")?;
-    let env_crypt_key = x25519_dalek::StaticSecret::from(env_crypt_key).to_bytes();
+    let env_crypt_key = derive_env_crypt_key(root, app_id, app_epoch)?;
     let (k256_key, k256_signature) =
         derive_k256_key(&root.k256, app_id, app_epoch).context("Failed to derive app ecdsa key")?;
     let sealed_env_key = derive_sealed_env_key(root, app_id, app_epoch, 1)?.to_vec();
@@ -698,6 +772,7 @@ fn derive_app_keys(
         k256_signature,
         sealed_env_key,
         sealed_env_xwing_key,
+        app_key_seed: Vec::new(),
     })
 }
 
@@ -901,10 +976,18 @@ impl RpcHandler {
                 .keyring
                 .roots
                 .iter()
-                .map(|root| KmsKeys {
-                    ca_key: root.ca.key.serialize_pem(),
-                    k256_key: root.k256.to_bytes().to_vec(),
-                    attestation: root.attestation.clone(),
+                .map(|root| match &root.seed {
+                    Some(seed) => KmsKeys {
+                        root_seed: seed.as_bytes().to_vec(),
+                        attestation: root.attestation.clone(),
+                        ..Default::default()
+                    },
+                    None => KmsKeys {
+                        ca_key: root.ca.key.serialize_pem(),
+                        k256_key: root.k256.to_bytes().to_vec(),
+                        attestation: root.attestation.clone(),
+                        root_seed: Vec::new(),
+                    },
                 })
                 .collect(),
         })
@@ -1172,10 +1255,14 @@ impl RpcHandler {
     }
 
     fn derive_app_ca(&self, app_id: &[u8], root: &RootKeys, app_epoch: u32) -> Result<CaCert> {
-        let epoch_context = app_epoch_context(app_epoch);
-        let context_data = vec![app_id, b"app-ca", epoch_context.as_slice()];
-        let app_key = kdf::derive_p256_key_pair(&root.ca.key, &context_data)
-            .context("Failed to derive app disk key")?;
+        let app_key = match &root.seed {
+            Some(seed) => seed.app(app_id, app_epoch)?.ca_key()?,
+            None => {
+                let epoch_context = app_epoch_context(app_epoch);
+                kdf::derive_p256_key_pair(&root.ca.key, &[app_id, b"app-ca", &epoch_context])
+                    .context("failed to derive app CA key")?
+            }
+        };
         let req = CertRequest::builder()
             .key(&app_key)
             .org_name("Dstack")
@@ -1224,6 +1311,12 @@ impl KmsRpc for RpcHandler {
                 .context("App not allowed")?;
             ensure_key_release_allowed(&boot_info, (&self.state.config).into())?;
             let root = self.state.epoch_root(root_epoch)?;
+            if root.seed.is_some() && !request.app_key_seed {
+                bail!(
+                    "root epoch {root_epoch} uses key format v2, which this guest does not \
+                     support; upgrade the guest image"
+                );
+            }
             let keys = derive_app_keys(root, &boot_info.app_id, &boot_info.instance_id, app_epoch)?;
             self.audit_key_release(
                 KeyRelease::AppKey,
@@ -1250,6 +1343,7 @@ impl KmsRpc for RpcHandler {
                 sealed_env_key: keys.sealed_env_key,
                 sealed_env_xwing_key: keys.sealed_env_xwing_key,
                 app_epoch,
+                app_key_seed: keys.app_key_seed,
             })
         }
         .await;
@@ -2322,20 +2416,22 @@ mod tests {
         );
     }
 
-    /// The keyring in `config.keyring_dir` with a second root epoch appended.
+    /// The keyring in `config.keyring_dir` (key format v1) with a second root
+    /// epoch, of key format v2, appended.
     fn rotated_keyring(config: &KmsConfig) -> Keyring {
         let mut keyring = Keyring::load(config).unwrap();
-        let key = KeyPair::generate_for(&ra_tls::rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let secret = RootSecret::from_seed(RootSeed::generate()).unwrap();
         let cert = CertRequest::builder()
-            .key(&key)
+            .key(&secret.ca_key)
             .subject("Root epoch 1")
             .ca_level(1)
             .build()
             .self_signed()
             .unwrap();
         keyring.roots.push(RootKeys {
-            ca: CaCert::from_parts(key, cert),
-            k256: SigningKey::random(&mut rand::rngs::OsRng),
+            ca: CaCert::from_parts(secret.ca_key, cert),
+            k256: secret.k256,
+            seed: secret.seed,
             attestation: Vec::new(),
         });
         keyring.chain_hashes =
@@ -2712,6 +2808,7 @@ mod tests {
         attested: bool,
         root_epoch: Option<u32>,
         app_epoch: Option<u32>,
+        app_key_seed: bool,
     ) -> (
         Result<AppKeyResponse>,
         Vec<(String, serde_json::Value)>,
@@ -2740,6 +2837,7 @@ mod tests {
                 vm_config,
                 root_epoch,
                 app_epoch,
+                app_key_seed,
                 ..Default::default()
             })
             .await;
@@ -2755,7 +2853,7 @@ mod tests {
             (Some(1), Some(0), 1, 0),
         ] {
             let (result, requests, state, caller) =
-                rotated_app_key(&[true, true], true, requested_root, requested_app).await;
+                rotated_app_key(&[true, true], true, requested_root, requested_app, true).await;
             let response = result.unwrap();
             assert_eq!(
                 (response.root_epoch, response.app_epoch),
@@ -2769,6 +2867,8 @@ mod tests {
             assert_eq!(response.sealed_env_key, expected.sealed_env_key);
             assert_eq!(response.sealed_env_xwing_key, expected.sealed_env_xwing_key);
             assert_eq!(response.k256_key, expected.k256_key);
+            assert_eq!(response.app_key_seed, expected.app_key_seed);
+            assert_eq!(response.app_key_seed.is_empty(), root_epoch == 0);
 
             let [(_, self_check), (route, check)] = &requests[..] else {
                 panic!("unexpected auth API requests: {requests:?}");
@@ -2791,8 +2891,19 @@ mod tests {
     }
 
     #[rocket::async_test]
+    async fn key_format_v2_is_served_only_to_guests_taking_the_app_key_seed() {
+        let (result, ..) = rotated_app_key(&[true, true], true, None, None, false).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("key format v2"), "{err}");
+
+        let (result, ..) = rotated_app_key(&[true, true], true, Some(0), None, false).await;
+        assert!(result.unwrap().app_key_seed.is_empty());
+    }
+
+    #[rocket::async_test]
     async fn get_app_key_fails_unless_the_request_is_authorized() {
-        let (result, requests, state, _) = rotated_app_key(&[true, false], true, None, None).await;
+        let (result, requests, state, _) =
+            rotated_app_key(&[true, false], true, None, None, true).await;
         let err = format!("{:#}", result.unwrap_err());
         assert!(
             err.contains("App not allowed") && err.contains("denied"),
@@ -2803,15 +2914,15 @@ mod tests {
         assert!(released(&metrics, "app_get_key", 0), "{metrics}");
 
         // A backend that authorizes an epoch it reports as inactive is not trusted.
-        let (result, _, _, _) = rotated_app_key(&[true, true], true, None, Some(2)).await;
+        let (result, _, _, _) = rotated_app_key(&[true, true], true, None, Some(2), true).await;
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("requested app epoch is not active"), "{err}");
-        let (result, _, _, _) = rotated_app_key(&[true, true], true, Some(2), None).await;
+        let (result, _, _, _) = rotated_app_key(&[true, true], true, Some(2), None, true).await;
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("root epoch 2 is not active"), "{err}");
 
         // An anonymous caller is refused before the KMS reaches its backend.
-        let (result, requests, _, _) = rotated_app_key(&[], false, None, None).await;
+        let (result, requests, _, _) = rotated_app_key(&[], false, None, None, true).await;
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("No attestation provided"), "{err}");
         assert!(requests.is_empty());
@@ -2888,11 +2999,8 @@ mod tests {
         let chain = result.unwrap().certificate_chain;
         let root = state.epoch_root(1).unwrap();
         assert_eq!(chain[2], root.ca.pem_cert);
-        let app_ca_key = kdf::derive_p256_key_pair(
-            &root.ca.key,
-            &[&[0x22; 20][..], b"app-ca", &app_epoch_context(1)],
-        )
-        .unwrap();
+        let seed = root.seed.as_ref().unwrap();
+        let app_ca_key = seed.app(&[0x22; 20], 1).unwrap().ca_key().unwrap();
         assert_eq!(pem_public_key(&chain[1]), app_ca_key.public_key_der());
         assert_eq!(leaf_app_epoch(&chain[0]), Some(1));
 
@@ -3004,11 +3112,8 @@ mod tests {
     async fn sign_cert_issues_from_the_measured_app_epoch() {
         let (result, requests, state) = snp_sign_cert(true, Some(0)).await;
         let chain = result.unwrap().certificate_chain;
-        let app_ca_key = kdf::derive_p256_key_pair(
-            &state.epoch_root(1).unwrap().ca.key,
-            &[&[0x11; 20][..], b"app-ca", &app_epoch_context(0)],
-        )
-        .unwrap();
+        let seed = state.epoch_root(1).unwrap().seed.clone().unwrap();
+        let app_ca_key = seed.app(&[0x11; 20], 0).unwrap().ca_key().unwrap();
         assert_eq!(pem_public_key(&chain[1]), app_ca_key.public_key_der());
         assert_eq!(leaf_app_epoch(&chain[0]), Some(0));
         let [(route, check)] = &requests[..] else {
@@ -3673,6 +3778,7 @@ mod tests {
             root_epoch: None,
             app_epoch: None,
             launch_ticket: String::new(),
+            app_key_seed: false,
         })
         .await
         .unwrap_err();

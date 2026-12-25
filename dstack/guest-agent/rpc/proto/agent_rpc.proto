@@ -331,24 +331,21 @@ message WorkerVersion {
 
 // The external guest agent service.
 //
-// CLOSED, like `DstackGuest`: exactly the v0.5.11 surface, served at
+// CLOSED, like `DstackGuest`: the v0.5.11 method set and wire shape, served at
 // `/prpc/v0` on the external listener, with `/prpc` kept as an alias onto the
-// same handler for pre-0.6 clients. New capability goes to `dstack.guest.v1`'s
-// `dstack.guest.v1`'s `Worker`, served at `/prpc/v1`.
+// same handler for pre-0.6 clients. `GetAttestationForAppKey` always fails; see
+// its doc comment. New capability goes to `dstack.guest.v1`'s `Worker`, served
+// at `/prpc/v1`.
 service Worker {
   // Get app info
   rpc Info(google.protobuf.Empty) returns (AppInfo) {}
   // Get the guest agent version
   rpc Version(google.protobuf.Empty) returns (WorkerVersion) {}
-  // Get attestation.
+  // Removed: always fails. It published every app's `vms` public key to anyone
+  // who could reach the CVM. An app attests its own key instead: derive it with
+  // `GetKey`, commit the public key into `report_data` and call `Attest`.
   //
-  // Legacy and frozen. Returns a `GetQuoteResponse`, so it answers on Intel TDX
-  // and fails everywhere else.
-  //
-  // The v1 surface has no counterpart, deliberately: this attests the key v0's
-  // KDF derives at path `vms`, which no v1 `GetKey(domain, algorithm)` can
-  // return. A v1 application attests its own key instead -- derive it at
-  // `/v1/GetKey`, commit the public key into `report_data`, call `/v1/Attest`.
+  // Kept for the same reason as `DstackGuest.EmitEvent`.
   rpc GetAttestationForAppKey(GetAttestationForAppKeyRequest) returns (GetQuoteResponse) {}
 }
 
@@ -396,6 +393,9 @@ message VerifyResponse {
   bool valid = 1;
 }
 
+// The request of the removed GetAttestationForAppKey RPC. Kept so an old
+// client's request still decodes and reaches the handler that explains the
+// removal.
 message GetAttestationForAppKeyRequest {
   string algorithm = 1;
 }

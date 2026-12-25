@@ -208,6 +208,80 @@ from the policy can reject a peer certificate from an older one. Certificates
 without the extension come from a local CA or a KMS predating it, so a verifier
 enforcing epochs must reject them as well.
 
+## Key formats
+
+Each root epoch has a key format, independent of its number. Bootstrap and
+rotation always create key format v2; v1 epochs only arrive by handover from a
+KMS that holds them.
+
+In v1 every app key is derived from the root CA and root k256 private keys, and
+every guest-derived key from the app k256 key. All three public keys are
+published: the root CA in certificates, the root k256 key in `GetMeta` and the
+app k256 key in every signature chain. Recovering one of those private keys
+from its public key, as a quantum computer could, yields every key below it.
+
+A v2 epoch stores only a 32-byte `root_seed`, and no key with a public key is
+the parent of another:
+
+```text
+root_seed
+├── root CA (P-256)        leaf
+├── root k256              leaf, signs the deprecated chain
+└── app(app_id, app_epoch)
+    ├── disk(instance_id)
+    ├── env, sealed env v1 X25519
+    ├── sealed env v2      X-Wing
+    ├── app CA (P-256)     leaf
+    ├── app k256           leaf, signs the deprecated chain
+    └── app_key_seed       sent to the guest; every guest-derived key comes from it
+```
+
+Each step is HKDF-SHA256 with salt `dstack-kms-v2` and
+`info = LP(label) || LP(field)...`, where `LP(x)` is `x` prefixed by its 4-byte
+big-endian length. `app` binds `app_id` and the 4-byte big-endian app epoch, for
+every app epoch including zero. A P-256 or secp256k1 scalar is 48 bytes of
+output reduced modulo the group order. The guest uses `app_key_seed` where its
+v1 counterpart used the app k256 key, so the v0 and v1 guest key derivations are
+otherwise unchanged.
+
+The format changes no public interface. Chain hashes, the generated-keys
+attestation and signature formats stay as they are. A guest only receives a v2
+epoch if it sets `GetAppKeyRequest.app_key_seed`; older guests are refused.
+Roll out in this order: upgrade every KMS, approve guest images that set it,
+then register and activate the v2 epoch. A KMS predating v2 fails to load a v2
+epoch, which has no root key files, and fails to import one by handover, so
+rolling a KMS back past v2 is not supported.
+
+### Telling the format of a root
+
+A v2 root looks like a v1 root from outside, on purpose: the generated-keys
+attestation names the keys, not the format. A relying party gets the format from
+the KMS release that generated the root:
+
+1. Take the root CA public key from the app's verified attestation: it is the
+   `id` in the `key-provider` event, as DER SubjectPublicKeyInfo.
+2. Find the attestation produced when that root was generated. DstackKms
+   registers the same bytes as `caPubkey`, along with the root k256 key and the
+   attestation's `evidenceUrl`.
+3. Verify the attestation, and that its report data
+   [binds both root public keys](./kms-emergency-key-rotation-protocol.md).
+4. Match its measurements to a KMS release. A release that supports v2 only ever
+   generates v2 roots, so its root is v2; an older release's root is v1.
+
+Use the measurements in the generation attestation, not those of the KMS serving
+the root now: a KMS that supports v2 also serves v1 roots it received by
+handover. The format of a root without a generation attestation cannot be proved.
+
+The guest agent also logs at startup whether app keys derive from `app_key_seed`
+(v2) or the app k256 key (v1, or a key provider other than the KMS). An app or its
+operator can read that log, but it proves nothing to a relying party.
+
+Moving to v2 protects new keys only. Keys issued under a v1 epoch, LUKS volume
+keys (rewrapping changes only the keyslot) and secrets in environment
+ciphertext recorded before the move stay exposed to a v1 root key compromise
+and must be rotated by the app. Key providers other than the KMS keep the v1
+layout.
+
 ## Measurement
 
 A guest with KMS keys measures the app epoch it booted with in an `app-epoch`

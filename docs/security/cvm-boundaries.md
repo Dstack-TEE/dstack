@@ -250,7 +250,7 @@ it.
 |--------|-------------|------------|
 | Info | Get application information | AppInfo |
 | Version | Get guest agent version | WorkerVersion |
-| GetAttestationForAppKey | Attest the key the agent derives for the app | GetQuoteResponse |
+| GetAttestationForAppKey | Removed; always fails | - |
 
 **v1 `Worker` (`/prpc/v1`):**
 
@@ -272,12 +272,11 @@ what it costs and in what it says:
   it is measured into the compose hash. The file's *contents* are never quoted
   back. Container names and statuses were already public through the dashboard
   below.
-- `GetAttestationForAppKey` (frozen) generates a fresh platform attestation per
-  call, and is the only method here that does so unconditionally. It has no
-  v1 counterpart on purpose: a v1 application attests its own key through the
-  internal socket (`/v1/GetKey`, then `/v1/Attest`) and serves the result
-  itself, so the public listener never gained a second attestation-on-demand
-  entry point.
+- `GetAttestationForAppKey` (frozen) was removed and always fails: it published
+  every app's `vms` public key and generated a fresh platform attestation per
+  call. An
+  application attests its own key through the internal socket (`/v1/GetKey`,
+  then `/v1/Attest`) and serves the result itself.
 - Both `Info` methods serve identity from a cache decoded once at startup; if
   that decode failed, retries are throttled to one attempt per interval. The
   frozen `Info` still quotes to serve `tcb_info`, which on this listener only

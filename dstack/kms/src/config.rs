@@ -70,6 +70,7 @@ const RPC_CERT: &str = "rpc.crt";
 const RPC_KEY: &str = "rpc.key";
 const RPC_DOMAIN: &str = "rpc-domain";
 const K256_KEY: &str = "root-k256.key";
+const ROOT_SEED: &str = "root-seed";
 const ROOT_ATTESTATION: &str = "root-attestation";
 const ROOT_EPOCH: &str = "root-epoch";
 const EPOCHS_DIR: &str = "epochs";
@@ -252,6 +253,7 @@ impl KmsConfig {
             ca_cert: dir.join(ROOT_CA_CERT),
             ca_key: dir.join(ROOT_CA_KEY),
             k256_key: dir.join(K256_KEY),
+            seed: dir.join(ROOT_SEED),
             attestation: dir.join(ROOT_ATTESTATION),
         }
     }
@@ -294,6 +296,7 @@ pub(crate) struct RootKeyPaths {
     pub ca_cert: PathBuf,
     pub ca_key: PathBuf,
     pub k256_key: PathBuf,
+    pub seed: PathBuf,
     pub attestation: PathBuf,
 }
 

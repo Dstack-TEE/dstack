@@ -70,8 +70,9 @@ Inside the CVM, in the `kms-data` volume at `/var/lib/kms/`. The root keyring un
 | File | Purpose |
 |------|---------|
 | `epochs/<n>/root-ca.crt` | Root Certificate Authority of epoch `n` (self-signed) |
-| `epochs/<n>/root-ca.key` | Root CA signing key of epoch `n` (P256 ECDSA) |
-| `epochs/<n>/root-k256.key` | Ethereum signing key of epoch `n` (secp256k1) |
+| `epochs/<n>/root-seed` | Seed every key of epoch `n` is derived from ([key format v2](../app-key-epochs.md#key-formats)) |
+| `epochs/<n>/root-ca.key` | Root CA signing key of a key format v1 epoch `n` (P256 ECDSA) |
+| `epochs/<n>/root-k256.key` | Ethereum signing key of a key format v1 epoch `n` (secp256k1) |
 | `epochs/<n>/root-attestation` | Attestation produced when the epoch `n` keys were generated; absent if there is none |
 | `root-epoch` | Newest root epoch held |
 

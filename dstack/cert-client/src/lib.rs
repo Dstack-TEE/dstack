@@ -293,6 +293,7 @@ impl CertRequestClient {
                 root_epoch,
                 app_epoch,
                 launch_ticket: launch_ticket.clone(),
+                app_key_seed: true,
             })
             .await?;
         if root_epoch.is_some_and(|epoch| epoch != response.root_epoch) {
