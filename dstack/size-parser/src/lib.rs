@@ -5,7 +5,7 @@
 //! A utility crate for parsing and handling memory sizes with serde support.
 //!
 //! This crate provides functionality to parse memory size strings with various
-//! suffixes (K, M, G, T) and hexadecimal values, with optional serde serialization
+//! suffixes (K, M, G, T, P) and hexadecimal values, with optional serde serialization
 //! and deserialization support.
 //!
 //! # Examples
@@ -51,6 +51,15 @@ pub enum MemorySizeError {
     #[error("Overflow in memory size calculation")]
     Overflow,
 }
+
+/// The units sizes are written in, largest first.
+const UNITS: &[(&str, u64)] = &[
+    ("P", 1024u64.pow(5)),
+    ("T", 1024u64.pow(4)),
+    ("G", 1024u64.pow(3)),
+    ("M", 1024u64.pow(2)),
+    ("K", 1024),
+];
 
 /// A memory size value that can be parsed from strings with various formats
 /// and optionally serialized/deserialized with serde.
@@ -167,15 +176,11 @@ impl MemorySize {
     }
 
     /// Format the memory size in a human-readable way
+    ///
+    /// This is for display: a size that is not a whole number of its largest
+    /// unit is rounded to a tenth of it ("1.5K"), and [`MemorySize::parse`]
+    /// does not accept that.
     pub fn format_human(&self) -> String {
-        const UNITS: &[(&str, u64)] = &[
-            ("P", 1024u64.pow(5)),
-            ("T", 1024u64.pow(4)),
-            ("G", 1024u64.pow(3)),
-            ("M", 1024u64.pow(2)),
-            ("K", 1024),
-        ];
-
         for &(unit, size) in UNITS {
             if self.bytes >= size {
                 let value = self.bytes / size;
@@ -190,6 +195,18 @@ impl MemorySize {
         }
 
         format!("{}", self.bytes)
+    }
+
+    /// Format the memory size for [`MemorySize::parse`] to read back as the same
+    /// size: in the largest unit that divides it, or else in bytes.
+    #[cfg(feature = "serde")]
+    fn format_exact(&self) -> String {
+        for &(unit, size) in UNITS {
+            if self.bytes >= size && self.bytes.is_multiple_of(size) {
+                return format!("{}{unit}", self.bytes / size);
+            }
+        }
+        self.bytes.to_string()
     }
 }
 
@@ -227,7 +244,7 @@ impl Serialize for MemorySize {
     {
         if serializer.is_human_readable() {
             // Serialize as human-readable string for JSON, YAML, etc.
-            serializer.serialize_str(&self.format_human())
+            serializer.serialize_str(&self.format_exact())
         } else {
             // Serialize as raw bytes for binary formats
             serializer.serialize_u64(self.bytes)
@@ -325,7 +342,8 @@ pub mod human_size {
     use serde::{de::Error, Deserializer, Serializer};
     use std::convert::{TryFrom, TryInto};
 
-    /// Serialize a numeric memory size as a human-readable string
+    /// Serialize a numeric memory size as a human-readable string that
+    /// [`deserialize`] reads back as the same number
     pub fn serialize<S, T>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -338,7 +356,7 @@ pub mod human_size {
         let memory_size = MemorySize::from_bytes(bytes);
 
         if serializer.is_human_readable() {
-            serializer.serialize_str(&memory_size.format_human())
+            serializer.serialize_str(&memory_size.format_exact())
         } else {
             serializer.serialize_u64(bytes)
         }
@@ -648,6 +666,43 @@ mod tests {
         let result: Result<Config, _> = serde_json::from_str(json_input);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("conversion error"));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serialized_sizes_read_back_as_the_same_size() {
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Serialize, Deserialize)]
+        struct Config {
+            #[serde(with = "crate::human_size")]
+            size: u64,
+        }
+
+        const MIB: u64 = 1024 * 1024;
+        for (bytes, text) in [
+            // Whole numbers of their largest unit, and sizes below 1K.
+            (0, "0"),
+            (512, "512"),
+            (64 * 1024, "64K"),
+            (2048 * MIB, "2G"),
+            (1024u64.pow(5), "1P"),
+            // `format_human` rounds these.
+            (1536, "1536"),
+            (1025, "1025"),
+            (1536 * MIB, "1536M"),
+            (u64::MAX, "18446744073709551615"),
+        ] {
+            let json = serde_json::to_string(&Config { size: bytes }).unwrap();
+            assert_eq!(json, format!(r#"{{"size":"{text}"}}"#));
+            let config: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.size, bytes);
+
+            let json = serde_json::to_string(&MemorySize::from_bytes(bytes)).unwrap();
+            assert_eq!(json, format!(r#""{text}""#));
+            let size: MemorySize = serde_json::from_str(&json).unwrap();
+            assert_eq!(size.bytes(), bytes);
+        }
     }
 
     #[cfg(feature = "serde")]
