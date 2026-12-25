@@ -70,12 +70,19 @@ max_net_queues = 16
 use_mrconfigid = true
 
 # QEMU flags
-# Order in which this host's QEMU adds and measures the firmware pages; verifiers
-# need it to recompute MRTD. The name says the opposite of what the value means
-# and is kept for compatibility: true is the two-pass order of QEMU 8.x, false
-# the single-pass order of QEMU 9.0 and later. Unset follows the QEMU version.
+# The next two options describe this host's QEMU to KMS and verifiers; they do
+# not change QEMU. Unset, both follow the QEMU version. With a value that is not
+# true of this QEMU, every TDX VM of the host is refused. If you have set them,
+# check them again when you upgrade QEMU.
+#
+# Order in which QEMU adds and measures the firmware pages, for MRTD. The name
+# says the opposite of what the value means and is kept for compatibility: true
+# is the two-pass order of Canonical's TDX builds of QEMU 8.2 and 9.0, false the
+# single-pass order of QEMU 9.1 and later.
 #qemu_single_pass_add_pages = false
-#qemu_pic = true
+# Whether QEMU's ACPI tables report a PIC, which TDX turns off in any case: true
+# for Canonical's TDX builds of QEMU 8.2 and 9.0, false for QEMU 9.1 and later.
+#qemu_pic = false
 # Explicit QEMU version override. When unset, the version is read from the
 # binary at qemu_path before every VM start, and a VM whose version can be
 # neither read nor configured refuses to start.

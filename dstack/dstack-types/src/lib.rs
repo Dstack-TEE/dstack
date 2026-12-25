@@ -1557,9 +1557,9 @@ pub struct VmConfig {
     // https://github.com/intel-staging/qemu-tdx/issues/1
     /// Order in which QEMU adds and measures the firmware pages, which MRTD
     /// depends on. The name says the opposite of what the value means and is kept
-    /// for compatibility: `true` is the two-pass order of QEMU 8.x, `false` the
-    /// single-pass order of QEMU 9.0 and later. Unset follows `qemu_version`, and
-    /// is the single-pass order if that is unset too.
+    /// for compatibility: `true` is the two-pass order of Canonical's TDX builds of
+    /// QEMU 8.2 and 9.0, `false` the single-pass order of QEMU 9.1 and later. Unset
+    /// follows `qemu_version`, and is the single-pass order if that is unset too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qemu_single_pass_add_pages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
