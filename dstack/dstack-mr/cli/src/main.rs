@@ -10,6 +10,9 @@ use fs_err as fs;
 use size_parser::parse_memory_size;
 use std::path::PathBuf;
 
+#[cfg(test)]
+mod label_tests;
+
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
@@ -247,10 +250,13 @@ fn rtmr0_labels(_variant: OvmfVariant) -> &'static [(&'static str, &'static str)
         ("separator", "fixed: sha384(0x00000000)"),
         (
             "acpi_loader",
-            "varies-with: cpu_count, pic, smm, hpet, hotplug_off, pci_hole64, root_verity, host_share_mode, num_gpus, num_nvswitches, hugepages, numa_nodes, extra_root_devices, qemu_version",
+            "varies-with: cpu_count, hotplug_off, num_gpus, num_nvswitches, num_nics, num_verity_volumes, hugepages, numa_nodes, extra_root_devices, qemu_version",
         ),
         ("acpi_rsdp", "same as acpi_loader"),
-        ("acpi_tables", "same as acpi_loader"),
+        (
+            "acpi_tables",
+            "same as acpi_loader, plus: memory_size, pic, pci_hole64_size",
+        ),
         (
             "boot_order",
             "fixed: sha384(0x0000) — raw 2 bytes in legacy OVMF",
