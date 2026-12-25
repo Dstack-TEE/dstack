@@ -352,6 +352,13 @@ async fn verify_cert_os_image_hash(
         .is_ok()
 }
 
+fn remove_file_if_exists(path: &str) -> Result<()> {
+    match fs_err::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
 #[rocket::main]
 async fn main() -> Result<()> {
     {
@@ -365,6 +372,13 @@ async fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    // The result of an earlier run must not pass for the result of this one.
+    if let Some(file_path) = &cli.verify {
+        remove_file_if_exists(&format!("{file_path}.verification.json"))?;
+    }
+    if let Some(file_path) = &cli.verify_cert {
+        remove_file_if_exists(&format!("{file_path}.ratls-verification.json"))?;
+    }
 
     let config_path = Path::new(&cli.config);
     let config_figment = config_figment(config_path);

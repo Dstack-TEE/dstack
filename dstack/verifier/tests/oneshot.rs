@@ -13,6 +13,7 @@ use serde_json::Value;
 
 /// The option of a mode and its result file, for an input file `input`.
 const CERTIFICATE: (&str, &str) = ("--verify-cert", "input.ratls-verification.json");
+const REQUEST: (&str, &str) = ("--verify", "input.verification.json");
 
 /// Runs the verifier in a directory with these files, and returns its output
 /// and what the result file holds afterwards.
@@ -61,6 +62,23 @@ fn a_failed_certificate_check_replaces_an_earlier_result() {
         );
         let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(printed, written);
+        assert_eq!(output.status.code(), Some(1));
+    }
+}
+
+#[test]
+fn a_run_that_checks_nothing_leaves_no_earlier_result() {
+    let bad_config = ("dstack-verifier.toml", "port = 0");
+    for (mode, files) in [
+        (REQUEST, &[("input", "{")][..]),
+        (REQUEST, &[("input", r#"{"attestation":"ff"}"#)]),
+        (REQUEST, &[]),
+        (REQUEST, &[("input", "{}"), bad_config]),
+        (CERTIFICATE, &[]),
+        (CERTIFICATE, &[("input", ""), bad_config]),
+    ] {
+        let (output, written) = run(mode, files);
+        assert_eq!(written, None, "{mode:?} {files:?}");
         assert_eq!(output.status.code(), Some(1));
     }
 }
