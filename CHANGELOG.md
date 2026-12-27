@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-27
+
 ### Upgrade notes
 
 - **Migrate existing `sev-snp` and `tdx-seal` CVMs before upgrading the VMM.**
@@ -32,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guest. A CVM still in its first boot during the upgrade gets another seed on
   its next start and cannot unlock its disk.
 - **A CVM does not start if its stored app ID differs from its manifest.**
+- **Upgrade the VMM before or together with the local key provider.** A new
+  guest and a new provider exchange the sealing key with X-Wing, which a VMM
+  from 0.6.8 or earlier cannot relay. The new provider also has a new
+  `MRENCLAVE`, which changes the sealing key of existing CVMs that use it, so
+  migrate their state first.
+- **The KMS, gateway and verifier images have new digests.** Register the new
+  compose hashes of the CVMs that run them before upgrading.
 
 ### Security
 
@@ -42,6 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer stores them (GHSA-r4xv-86gh-2vwg). A microcode, TDX module or SNP
   firmware update that raises the TCB now changes the key; migrate state off
   these CVMs before such an update.
+- **The guest checks the gateway app ID during the TLS handshake**, before it
+  sends the `RegisterCvm` request. A host could redirect it to another app
+  under the same KMS, which then received the request and its agent token
+  (GHSA-568f-mpq9-27v7).
+- **The local key provider delivers the sealing key with X-Wing**
+  (X25519 + ML-KEM-768), so traffic recorded today does not reveal it to a
+  future quantum computer. Older guests and providers still interoperate with
+  the previous format.
+- The guest kernel is 6.18.68, and the guest OS, KMS, gateway and verifier
+  images carry current Debian security updates, including the `shadow` fix for
+  CVE-2026-150246.
 
 ### Added
 
@@ -51,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measured `gpu-attestation` event has `version: 4` and `cc_mode: "ppcie"`, and
   the boot evidence uses the new format
   `nvidia-nvattest-boottime-ppcie-json-v1`. CC launches are unchanged.
+- `sev-snp-qvl` verifies reports offline with caller-supplied collateral
+  (`QuoteVerifier::verify_with_collateral`) and builds for WebAssembly.
+- `FLAVORS="dev-debug"` builds a development guest image with a KASAN and
+  lockdep kernel; see `docs/building-guest-os.md`.
 
 ### Changed
 
@@ -70,6 +94,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The instance ID is stable with `key_provider: none`.** The VMM stores the
   seed on the first launch and the guest keeps it, instead of picking a new one
   on every boot.
+- **The KMS sends far fewer requests to the auth API.** `GetMeta` is served from
+  a snapshot refreshed every 8 minutes, and `GetAppEnvEncryptPubKey` is cached
+  for 10 minutes.
+- **The KMS and the gateway verify a client's RA-TLS quote only for RPCs that
+  use it.** Other RPCs no longer reject a certificate with an invalid quote.
+- The KMS answers 422 for an invalid quote, 403 for a policy denial, and 503
+  when quote collateral or the auth API is unavailable. Background guest tasks
+  back off on 422 and 403.
+- Containers in the guest get a default `nofile` limit of 1048576 instead of
+  2^30.
+
+### Fixed
+
+- GPU containers start in guests with 8 GiB of memory or less.
+- SSH login works in development images; `docs/usage.md` shows how to authorize
+  a key.
+
+### Removed
+
+- **The Yocto guest OS backend.** mkosi is the only one. A checkout that ran
+  `make os-deps` keeps the old submodule directories as untracked files; remove
+  them before building an image.
 
 ## [0.6.8] - 2026-12-10
 
