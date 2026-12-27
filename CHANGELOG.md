@@ -80,6 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`dstack-util remove-orphans` is removed.** The guest ran it on boot to keep
   services dropped by an update from starting, which the change above covers.
   `compose up --remove-orphans` still removes their containers.
+- **Stopping the app keeps its containers stopped with the `nerdctl-compose`
+  runner.** containerd used to restart `always` containers, and `on-failure`
+  ones that exited non-zero, within about 10 seconds of the stop.
 
 ## [0.6.8] - 2026-12-10
 

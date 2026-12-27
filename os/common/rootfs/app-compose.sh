@@ -112,6 +112,16 @@ compose_start() {
     esac
 }
 
+# After an explicit stop, containerd's restart monitor still restarts `always`
+# containers, and `on-failure` ones that exited non-zero. It skips containers
+# without a restart status, and `nerdctl start` sets the status again.
+release_from_restart_monitor() {
+    ctr --namespace "$NERDCTL_NAMESPACE" containers list --quiet \
+        'labels."com.docker.compose.project"' |
+        xargs -r -I{} ctr --namespace "$NERDCTL_NAMESPACE" \
+            containers label {} containerd.io/restart.status= >/dev/null
+}
+
 compose_stop() {
     [ -f "$COMPOSE_FILE" ] || return 0
     case "$runner" in
@@ -119,6 +129,8 @@ compose_stop() {
         docker compose -f "$COMPOSE_FILE" stop
         ;;
     nerdctl-compose)
+        release_from_restart_monitor ||
+            echo "warning: containerd may restart containers after the stop" >&2
         nerdctl --namespace "$NERDCTL_NAMESPACE" --snapshotter "$snapshotter" \
             compose -f "$COMPOSE_FILE" stop
         ;;
