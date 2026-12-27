@@ -28,7 +28,7 @@ struct Cli {
 enum Command {
     /// Sample GPU telemetry
     Info,
-    /// Print the confidential-computing state of every GPU
+    /// Print the PPCIe mode and the confidential-computing state of every GPU
     State {
         /// Fail unless NVML reports exactly this many GPUs
         #[arg(long)]

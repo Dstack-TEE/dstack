@@ -594,18 +594,21 @@ dispatches on `(vendor, format)`.
 |---|---|---|---|
 | `AttestGpu` | `nvidia` | `nvidia-nvattest-collect-evidence-json-v1` | is this device genuine right now |
 | `Attest` | `nvidia` | `nvidia-nvattest-boottime-json-v1` | what the boot looked like |
+| `Attest` | `nvidia` | `nvidia-nvattest-boottime-ppcie-json-v1` | what a PPCIe boot looked like |
 
-The two `format` values are deliberately distinct. They answer different
-questions and a verifier for one does not appraise the other, so sharing a tag
+The on-demand and boot-time `format` values are deliberately distinct. They
+answer different questions and a verifier for one does not appraise the other, so sharing a tag
 would leave a consumer no way to tell a live measurement from a boot record.
 
 `boottime_gpu_evidence` is populated only when the request sets
 `include_boottime_gpu_evidence` and boot-time output exists. Absence is the
 empty list; there is no sentinel value.
 
-Its `evidence` is the exact bytes of the nvattest output as the agent read them
-from disk. That exactness is the contract, not an implementation detail: the
-only thing tying this evidence to the boot is `sha256` over precisely those
+Its `evidence` is the exact bytes of the boot record as the agent read them from
+disk: the nvattest output, or for `nvidia-nvattest-boottime-ppcie-json-v1` a JSON
+object whose `gpu_output` and `nvswitch_output` are the hex-encoded outputs of
+the GPU and NVSwitch runs. That exactness is the contract, not an
+implementation detail: the only thing tying this evidence to the boot is `sha256` over precisely those
 bytes, compared against the `evidence_sha256` field of the measured
 `gpu-attestation` event after replaying the runtime event log. Parsing and
 re-serializing the JSON before hashing changes the digest and breaks the
