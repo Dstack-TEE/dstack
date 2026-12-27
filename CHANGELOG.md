@@ -43,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   firmware update that raises the TCB now changes the key; migrate state off
   these CVMs before such an update.
 
+### Added
+
+- **HGX H200 Protected PCIe boots under the default GPU policy.** The guest
+  attests the 8 GPUs and 4 NVSwitches and accepts CC off only if the signed
+  claims show PPCIe mode, locked NVSwitches and one complete fabric. The
+  measured `gpu-attestation` event has `version: 4` and `cc_mode: "ppcie"`, and
+  the boot evidence uses the new format
+  `nvidia-nvattest-boottime-ppcie-json-v1`. CC launches are unchanged.
+
 ### Changed
 
 - guest: with storage encryption on, `requirements.ephemeral_data_disk`

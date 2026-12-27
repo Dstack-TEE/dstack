@@ -397,6 +397,10 @@ pub const DEFAULT_GPU_POLICY: &str = "{}";
 /// Path containing the complete output of the NVIDIA GPU attestation command.
 pub const GPU_ATTESTATION_OUTPUT: &str = "/run/nvidia-gpu-attestation/attestation.out";
 
+/// Path of the PPCIe boot record, which wraps the GPU and NVSwitch outputs of
+/// that command. Only present after a PPCIe launch.
+pub const PPCIE_ATTESTATION_OUTPUT: &str = "/run/nvidia-gpu-attestation/ppcie-attestation.out";
+
 /// Computes the SHA-256 digest of the JCS-canonicalized raw
 /// `requirements.gpu_policy` JSON value. An absent policy is equivalent to
 /// the default empty object.

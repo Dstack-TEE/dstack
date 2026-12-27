@@ -245,13 +245,15 @@ message AttestResponse {
   //
   // Same bundle shape `AttestGpu` returns, so a consumer writes one parser for
   // both. `format` is what separates them: this carries
-  // `nvidia-nvattest-boottime-json-v1`, the record written at boot, while
+  // `nvidia-nvattest-boottime-json-v1`, the record written at boot (or
+  // `nvidia-nvattest-boottime-ppcie-json-v1` after a PPCIe launch), while
   // `AttestGpu` carries `nvidia-nvattest-collect-evidence-json-v1`, collected
   // on demand against a caller's nonce. Do not appraise one with the other's
   // verifier.
   //
-  // `evidence` is the exact UTF-8 bytes of the nvattest output as read from
-  // disk, byte for byte. That exactness is load-bearing: the only thing tying
+  // `evidence` is the exact UTF-8 bytes of the boot record as read from
+  // disk, byte for byte: the nvattest output, or for PPCIe a JSON object whose
+  // `gpu_output` and `nvswitch_output` are the two hex-encoded outputs. That exactness is load-bearing: the only thing tying
   // this evidence to the boot is sha256 over precisely these bytes, compared
   // against the `evidence_sha256` field of the measured `gpu-attestation`
   // event after replaying the runtime event log. Re-encoding or reformatting
@@ -297,6 +299,7 @@ message GpuEvidenceBundle {
   // Vendor-specific evidence format and version. Known values:
   //   `nvidia-nvattest-collect-evidence-json-v1`  fresh, from `AttestGpu`
   //   `nvidia-nvattest-boottime-json-v1`          the record written at boot
+  //   `nvidia-nvattest-boottime-ppcie-json-v1`    the same for a PPCIe launch
   string format = 2;
   // Opaque vendor-native evidence bytes. Do not assume UTF-8 or JSON.
   bytes evidence = 3;

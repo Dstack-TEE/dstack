@@ -25,6 +25,7 @@ use dstack_types::{
         HOST_SHARED_DIR_NAME, INSTANCE_INFO, SEALED_ENV, SYS_CONFIG, USER_CONFIG,
     },
     GpuPolicy, InstanceInfo, KeyProvider, KeyProviderInfo, GPU_ATTESTATION_OUTPUT,
+    PPCIE_ATTESTATION_OUTPUT,
 };
 use fs_err as fs;
 use luks::{
@@ -1942,7 +1943,8 @@ mod gpu {
         let (nonce_hex, output) = run("gpu").await?;
         // Persist before judging the exit status: a failed appraisal is exactly
         // when the evidence is worth having on disk.
-        save_attestation_output(&output.stdout).context("failed to save GPU attestation output")?;
+        save_attestation_output(GPU_ATTESTATION_OUTPUT, &output.stdout)
+            .context("failed to save GPU attestation output")?;
         nvattest::check_status(&output)?;
         let gpus = validate_attestation_output(
             &output.stdout,
@@ -1965,7 +1967,7 @@ mod gpu {
             "gpu_output": hex::encode(&result.output),
             "nvswitch_output": hex::encode(&switches.stdout),
         }))?;
-        save_attestation_output(&result.output)
+        save_attestation_output(PPCIE_ATTESTATION_OUTPUT, &result.output)
             .context("failed to save PPCIe attestation output")?;
         nvattest::check_status(&switches)?;
         let switches =
@@ -2024,12 +2026,12 @@ mod gpu {
         Ok(())
     }
 
-    fn save_attestation_output(stdout: &[u8]) -> Result<()> {
-        let output_path = Path::new(GPU_ATTESTATION_OUTPUT);
+    fn save_attestation_output(path: &str, output: &[u8]) -> Result<()> {
+        let output_path = Path::new(path);
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        safe_write(output_path, stdout)?;
+        safe_write(output_path, output)?;
         fs::set_permissions(
             output_path,
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
