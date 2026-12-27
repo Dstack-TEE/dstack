@@ -230,7 +230,7 @@ First, create an application composition file that describes your application:
 
 - `--name`: Friendly name for your application
 - `--docker-compose`: Path to your Docker Compose file
-- `--prelaunch-script`: Optional script to run before starting containers. It runs after dockerd, so containers restored by a Docker restart policy may already be running; do not put security gates here (see [security best practices](./security/security-best-practices.md#security-semantics-must-not-depend-on-pre_launch_script-running-first))
+- `--prelaunch-script`: Optional script to run before starting containers. It runs after dockerd, so before guest OS 0.6.9 containers restored by a Docker restart policy may already be running; do not put security gates here (see [security best practices](./security/security-best-practices.md#security-semantics-must-not-depend-on-pre_launch_script-running-first))
 - `--init-script`: Optional Bash script to run before dockerd starts. Repeat it for up to 5 scripts, which run in order; several scripts set `manifest_version` to `"3"`, which guests before 0.6.0 reject. For a one-line script, Bash process substitution saves a file: `--init-script <(echo 'sysctl -w net.core.somaxconn=4096')`
 - `--kms`: Enable Key Management Service for secrets
 - `--gateway`: Enable dstack-gateway for external access

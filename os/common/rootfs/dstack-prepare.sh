@@ -366,6 +366,60 @@ if ((${#init_scripts[@]} > 0)); then
 	trap - EXIT
 fi
 
+# Both daemons restart containers by restart policy as soon as they start, from
+# the previous compose file and before pre_launch_script. The two functions
+# below leave the app's containers stopped until app-compose.service starts them,
+# which also puts them back under their restart policy.
+
+# dockerd skips containers that were never started.
+hold_docker_containers() {
+	local config
+	for config in /var/lib/docker/containers/*/config.v2.json; do
+		jq -e '.Config.Labels["com.docker.compose.project.working_dir"] == "/dstack"' \
+			"$config" >/dev/null 2>&1 || continue
+		if (umask 077 && jq -c '.HasBeenStartedBefore = false' "$config" >"$config.tmp"); then
+			mv "$config.tmp" "$config"
+		else
+			rm -f "$config.tmp"
+			log "Warning: failed to hold container ${config%/config.v2.json}"
+		fi
+	done
+}
+
+# containerd's restart monitor skips containers without a restart status. Setting
+# it to "stopped" instead would make the monitor kill the container if it looks
+# before nerdctl has updated the label of a container it just started.
+# The status is in containerd's database, so edit it through a
+# private containerd with the restart monitor off (it has another ID in 2.x).
+# No garbage collection either: the stargz snapshotter is not running yet.
+hold_nerdctl_containers() (
+	compgen -G '/var/lib/nerdctl/*/containers/dstack/*' >/dev/null || return 0
+	dir=$(mktemp -d /run/hold-containers.XXXXXX)
+	cat >"$dir/config.toml" <<-'EOT'
+		version = 2
+		disabled_plugins = ["io.containerd.internal.v1.restart", "io.containerd.monitor.container.v1.restart"]
+		[plugins."io.containerd.gc.v1.scheduler"]
+		  startup_delay = "0s"
+	EOT
+	containerd --config "$dir/config.toml" --state "$dir/state" \
+		--address "$dir/containerd.sock" --log-level warn &
+	pid=$!
+	trap 'kill "$pid" 2>/dev/null; wait "$pid"; rm -rf "$dir"' EXIT
+
+	ctr=(ctr --address "$dir/containerd.sock" --namespace dstack)
+	for _ in $(seq 100); do
+		"${ctr[@]}" version >/dev/null 2>&1 && break
+		sleep 0.1
+	done
+	ids=$("${ctr[@]}" containers list --quiet 'labels."com.docker.compose.project"') || return 1
+	for id in $ids; do
+		"${ctr[@]}" containers label "$id" containerd.io/restart.status= >/dev/null || return 1
+	done
+)
+
+hold_docker_containers
+hold_nerdctl_containers || log "Warning: failed to hold nerdctl containers"
+
 RUNNER=$(jq -r '.runner' app-compose.json)
 case "$RUNNER" in
 docker-compose|nerdctl-compose)

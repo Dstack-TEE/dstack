@@ -70,6 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The instance ID is stable with `key_provider: none`.** The VMM stores the
   seed on the first launch and the guest keeps it, instead of picking a new one
   on every boot.
+- **Only `app-compose.service` starts the app's compose containers on boot.**
+  dockerd and containerd used to restart them by restart policy first, so after
+  an update the previous release ran until its replacement was pulled, ahead of
+  `pre_launch_script` and, with docker-compose, `depends_on`. If the script or
+  `compose up` fails, the previous containers now stay stopped. Restart
+  policies apply as before once the app is up, and containers created outside
+  the app's compose file are not affected (#1887).
 
 ## [0.6.8] - 2026-12-10
 
