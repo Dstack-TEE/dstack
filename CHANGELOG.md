@@ -77,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `compose up` fails, the previous containers now stay stopped. Restart
   policies apply as before once the app is up, and containers created outside
   the app's compose file are not affected (#1887).
+- **`dstack-util remove-orphans` is removed.** The guest ran it on boot to keep
+  services dropped by an update from starting, which the change above covers.
+  `compose up --remove-orphans` still removes their containers.
 
 ## [0.6.8] - 2026-12-10
 

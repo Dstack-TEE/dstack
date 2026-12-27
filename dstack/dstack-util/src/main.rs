@@ -30,7 +30,6 @@ use tdx_attest as att;
 use utils::AppKeys;
 
 mod crypto;
-mod docker_compose;
 mod gateway_checker;
 mod host_api;
 mod host_shared;
@@ -78,8 +77,6 @@ enum Commands {
     GatewayChecker(GatewayCheckerArgs),
     /// Notify the host about the dstack app
     NotifyHost(HostNotifyArgs),
-    /// Remove orphaned containers
-    RemoveOrphans(RemoveOrphansArgs),
     /// Perform vTPM attestation (for GCP TEE instances)
     VtpmAttest(VtpmAttestArgs),
     /// Generate a TPM quote
@@ -373,26 +370,6 @@ struct HostNotifyArgs {
     /// event payload
     #[arg(short = 'd', long)]
     payload: String,
-}
-
-#[derive(Parser)]
-/// Remove orphaned containers
-struct RemoveOrphansArgs {
-    /// path to the docker-compose.yaml file
-    #[arg(short = 'f', long)]
-    compose: String,
-
-    /// show what would be removed without actually removing
-    #[arg(short = 'n', long)]
-    dry_run: bool,
-
-    /// Offline mode: operate without Docker daemon by directly reading Docker data directory
-    #[arg(long)]
-    no_dockerd: bool,
-
-    /// Docker data root directory for offline mode (default: /var/lib/docker)
-    #[arg(short = 'd', long, default_value = "/var/lib/docker")]
-    docker_root: String,
 }
 
 #[derive(Parser)]
@@ -1801,17 +1778,6 @@ async fn main() -> Result<()> {
         }
         Commands::NotifyHost(args) => {
             cmd_notify_host(args).await?;
-        }
-        Commands::RemoveOrphans(args) => {
-            if args.no_dockerd {
-                docker_compose::remove_orphans_direct(
-                    args.compose,
-                    args.docker_root,
-                    args.dry_run,
-                )?;
-            } else {
-                docker_compose::remove_orphans(args.compose, args.dry_run).await?;
-            }
         }
         Commands::VtpmAttest(args) => {
             cmd_vtpm_attest(args)?;
