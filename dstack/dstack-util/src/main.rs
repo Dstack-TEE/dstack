@@ -1727,19 +1727,11 @@ async fn cmd_tpm_verify(args: TpmVerifyArgs) -> Result<()> {
             println!();
             println!("=== Verification Result ===");
             println!(
-                "  AK Certificate Chain (webpki + CRL): {}",
-                if verification_result.status.ak_verified {
-                    "✓ VERIFIED"
-                } else {
-                    "✗ FAILED"
-                }
-            );
-            println!(
                 "  Quote Signature: {}",
                 if verification_result.status.signature_verified {
                     "✓ VERIFIED"
                 } else {
-                    "✗ FAILED"
+                    "✗ NOT VERIFIED"
                 }
             );
             println!(
@@ -1747,10 +1739,10 @@ async fn cmd_tpm_verify(args: TpmVerifyArgs) -> Result<()> {
                 if verification_result.status.pcr_verified {
                     "✓ VERIFIED"
                 } else {
-                    "✗ FAILED"
+                    "✗ NOT VERIFIED"
                 }
             );
-            println!("  Error: {}", verification_result.error);
+            println!("  Error: {:#}", verification_result.error);
             println!();
             anyhow::bail!("Verification failed")
         }
