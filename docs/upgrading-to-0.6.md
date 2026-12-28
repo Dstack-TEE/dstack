@@ -254,6 +254,11 @@ image hash, and a 0.5.x certificate may carry none.
       custom webhook must implement the
       [authorization protocol](../dstack/kms/README.md#authorization-protocol)
       and report `rootCaPubkey` in `GET /`.
+
+      If `auth-eth` runs in the KMS CVM, as in `compose-dev.yaml` and the KMS CVM
+      tutorial, skip this and leave the running CVM as it is. Its `auth-eth` works
+      with the upgraded contract while root epoch 0 is current, and the new KMS
+      CVM brings its own.
    3. Register the existing root public keys as epoch 0, as in step 1 of
       [Rotating KMS Root Keys](./deployment.md#rotating-kms-root-keys); the other
       steps there are only for a rotation. The keys and their attestation are the
@@ -274,7 +279,8 @@ image hash, and a 0.5.x certificate may carry none.
       the root CA and with an attestation in it, it shows that an attested KMS
       holds the CA key, but not where the keys were generated.
    4. Check that `GET /` of the auth backend returns `rootCaPubkey`. `auth-eth`
-      reads finalized blocks by default, so this can take a while.
+      reads finalized blocks by default, so this can take a while. If it runs in
+      the KMS CVM, check instead that the `cast call` above now answers `1`.
 
    From then on, the contract takes measurements per root epoch: use
    `addKmsAggregatedMrAtEpochs(0, 0, ...)` and `addOsImageHashAtEpochs(0, 0, ...)`.
@@ -308,7 +314,10 @@ it in step 3:
   outside a volume are lost when the container is recreated. Before you deploy
   such a release, check that the compose file sets `keyring_dir` on the volume:
   `/kms/keyring` for one at `/kms`. For one at `/etc/kms`, set
-  `keyring_dir = "/etc/kms/keyring"` and `cert_dir = "/etc/kms/certs"`.
+  `keyring_dir = "/etc/kms/keyring"` and `cert_dir = "/etc/kms/certs"`. The KMS
+  CVM tutorial up to 0.6.5 mounts its volume at `/etc/kms/certs`, which does not cover
+  `/etc/kms/keyring`: there, set `keyring_dir = "/etc/kms/certs/keyring"` and the
+  same `cert_dir`. `[listeners.default.tls]` must name the files in `cert_dir`.
 - `core.admin_token_hash` is ignored, and with the admin listener on, the KMS
   then says that no credential is configured. The setting is now
   `listeners.admin.auth_token_hash` (since 0.6.4).
