@@ -191,7 +191,9 @@ configs:
       [core]
       cert_dir = "/var/lib/kms/certs"
       keyring_dir = "/var/lib/kms/keyring"
-      pccs_url = "https://pccs.phala.network/sgx/certification/v4"
+
+      [core.attestation.urls]
+      pccs = "https://pccs.phala.network"
 
       [core.image]
       cache_dir = "/etc/kms/images"
