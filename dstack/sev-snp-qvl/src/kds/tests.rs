@@ -160,6 +160,23 @@ fn a_short_report_without_a_cert_chain_is_rejected_rather_than_parsed() {
     }
 }
 
+#[tokio::test]
+async fn a_masked_chip_id_without_a_cert_chain_is_named_before_anything_is_fetched() {
+    let (url, server) = mock_kds(vec![]).await;
+    // The listener is closed: a request would fail as unavailable collateral.
+    server.await.unwrap();
+    let client = AmdKdsClient::with_base_url(url).unwrap();
+    // A version 3 report from a Milan CPU, all zero otherwise.
+    let mut report = [0; 1184];
+    (report[0], report[0x188], report[0x189]) = (3, 0x19, 0x01);
+    let err = QuoteVerifier::new_prod()
+        .fetch_and_verify(&client, &report, &[], &[0; 64])
+        .await
+        .unwrap_err();
+    assert!(!collateral_unavailable(&err), "{err:#}");
+    assert!(err.to_string().contains("masks CHIP_ID"), "{err:#}");
+}
+
 #[test]
 fn amd_kds_vcek_url_binds_chip_id_and_reported_tcb() {
     let chip_id = [0xab; 64];
