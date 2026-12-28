@@ -522,7 +522,8 @@ pub struct CvmConfig {
     /// Who may call the guest agent's external API (port 8090). Handed to the
     /// guest in sys-config, so it is a host decision and not part of the
     /// measurement; the measured `public_*` switches in app-compose still
-    /// decide whether confidential data may be exposed at all.
+    /// decide whether logs, sysinfo and the app-compose document are served
+    /// at all.
     #[serde(default)]
     pub guest_agent_api: dstack_types::GuestAgentApiConfig,
 

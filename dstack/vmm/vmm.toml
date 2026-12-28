@@ -307,9 +307,10 @@ sbr_timeout_ms = 10000
 
 # Access control for the guest agent's external listener (port 8090). Every
 # route needs a scope, granted by a signed Ed25519 JWT or by the anonymous list
-# below. This is an exposure choice, not a confidentiality one -- what may leave
-# the TEE is still decided by the measured public_logs / public_sysinfo /
-# public_tcbinfo switches in app-compose. See docs/guest-api-auth.md.
+# below. This is an exposure choice, not a confidentiality one -- whether logs,
+# sysinfo and the app-compose document are served at all is still decided by the
+# measured public_logs / public_sysinfo / public_tcbinfo switches in
+# app-compose. See docs/guest-api-auth.md for what those do not cover.
 #
 # The list is whole, not additive, and there is no built-in anonymous default:
 # comment the whole block out to refuse anonymous callers entirely. The set
