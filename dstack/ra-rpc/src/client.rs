@@ -44,6 +44,9 @@ pub struct RaClientConfig {
     /// Besides the `tls_ca_cert` chain, require at the handshake a server
     /// certificate carrying one of these app ids.
     tls_server_app_ids: Option<Vec<Vec<u8>>>,
+    /// Verify the attestation in the server certificate, if it carries one,
+    /// before `cert_validator` sees it. Without a `cert_validator` this does
+    /// nothing: the server's attestation is neither verified nor required.
     #[builder(default = true)]
     verify_server_attestation: bool,
     #[builder(default = false)]
@@ -68,6 +71,11 @@ pub struct PinnedIssuer {
 
 impl RaClientConfig {
     pub fn into_client(self) -> Result<RaClient> {
+        let identity = match (&self.tls_client_cert, &self.tls_client_key) {
+            (Some(cert), Some(key)) => Some((cert.as_str(), key.as_str())),
+            (None, None) => None,
+            _ => bail!("RA-TLS client identity requires both certificate and key"),
+        };
         let mut builder = Client::builder()
             .tls_sni(true)
             .danger_accept_invalid_hostnames(self.tls_no_check_hostname)
@@ -99,20 +107,14 @@ impl RaClientConfig {
                 .tls_ca_cert
                 .as_deref()
                 .context("server app ids require a CA certificate")?;
-            builder = builder.use_preconfigured_tls(tls::config_with_app_ids(
-                ca_cert,
-                self.tls_client_cert.as_deref(),
-                self.tls_client_key.as_deref(),
-                app_ids,
-            )?);
+            builder = builder
+                .use_preconfigured_tls(tls::config_with_app_ids(ca_cert, identity, app_ids)?);
         } else if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
             builder = builder.use_preconfigured_tls(tls::config_without_ca_verification(
-                self.tls_client_cert.as_deref(),
-                self.tls_client_key.as_deref(),
+                identity,
                 self.tls_pinned_issuer,
             )?);
-        } else if let (Some(cert_pem), Some(key_pem)) = (self.tls_client_cert, self.tls_client_key)
-        {
+        } else if let Some((cert_pem, key_pem)) = identity {
             let identity_pem = format!("{cert_pem}\n{key_pem}");
             let identity =
                 Identity::from_pem(identity_pem.as_bytes()).context("Failed to parse identity")?;
