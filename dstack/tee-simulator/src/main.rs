@@ -217,8 +217,8 @@ fn publish_trust_anchors(runtime_dir: &Path, config: &TeeSimulatorConfig) -> Res
 
     let root_ca = RootCaPaths {
         tdx: Some(tdx),
-        gcp_tpm: Some(tpm.clone()),
-        aws_nitro_tpm: Some(tpm),
+        gcp_tpm: Some(tpm),
+        aws_nitro_tpm: Some(nsm.clone()),
         aws_nitro_enclave: Some(nsm),
         sev_snp_milan: Some(sev_snp.clone()),
         sev_snp_genoa: Some(sev_snp.clone()),
