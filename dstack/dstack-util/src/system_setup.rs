@@ -3318,6 +3318,8 @@ impl<'a> Stage0<'a> {
     }
 
     async fn luks_setup(&self, keys: &AppKeys, name: &str, discard: bool) -> Result<()> {
+        luks::clear_luks_header_area(&self.args.device)
+            .context("failed to clear the LUKS header area")?;
         let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         let root_hd = &self.args.device;
         info!("Formatting encrypted disk");
@@ -3381,7 +3383,7 @@ impl<'a> Stage0<'a> {
 
         let hdr = Path::new(&in_mem_hdr);
         let header = load_luks_header(root_hd, hdr)?;
-        if header.initializing && !formatted {
+        if header.needs_format(formatted)? {
             return Ok(false);
         }
         if let Some(current) = kms_root_epoch(keys) {
