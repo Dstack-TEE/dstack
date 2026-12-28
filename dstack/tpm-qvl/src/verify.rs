@@ -27,7 +27,9 @@ pub struct VerifiedReport {
     pub platform: Platform,
     pub pcr_values: Vec<PcrValue>,
     /// Event-log entries of the quoted PCRs, all replayed against `pcr_values`.
-    /// Entries of unquoted PCRs are not attested and are dropped.
+    /// Entries of unquoted PCRs are not attested and are dropped. A quoted PCR
+    /// without entries is accepted unreplayed: a caller that needs its events must
+    /// require them, as the verifier's GCP image check does.
     pub event_log: Vec<TpmEvent>,
 }
 

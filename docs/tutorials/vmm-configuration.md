@@ -332,8 +332,9 @@ declares them. For each device the wrapper appends to `pcie.0`:
   QEMU gives it the next free slot;
 - keep it single-function;
 - list it, in command-line order, in `vm_config.extra_root_devices` inside
-  `.host-shared/.sys-config.json`: `"root_port"` for a `pcie-root-port`,
-  `"endpoint"` for anything else.
+  `.host-shared/.sys-config.json`: `"root_port"` for a `pcie-root-port` with a
+  device behind it, `"endpoint"` for anything else, an empty root port included.
+  Root ports need `qemu_hotplug_off = true`, the default.
 
 For example, a wrapper that adds four `ivshmem-plain` regions and a
 `virtio-blk-pci` cache disk declares
