@@ -304,6 +304,17 @@ mod tests {
         )
     }
 
+    /// Like `verifier(1)`, and trusts key 9 for the external issuer `ops`.
+    fn ops_verifier() -> Verifier {
+        Verifier::new(
+            SigningKey::from_bytes(&signing_key(1)).verifying_key(),
+            vec![IssuerKeys {
+                name: "ops".into(),
+                keys: vec![SigningKey::from_bytes(&signing_key(9)).verifying_key()],
+            }],
+        )
+    }
+
     #[test]
     fn round_trips_scopes() {
         let token = mint(
@@ -332,6 +343,12 @@ mod tests {
         );
         let other = "ffeeddccbbaa99887766554433221100ffeeddcc";
         assert!(verifier(1).verify(&token, other, 1100).is_err());
+
+        // Two applications may trust one external issuer: only `aud` tells
+        // them apart.
+        let token = mint(9, "ops", APP_ID, 1000, 1300, "guest:info");
+        assert!(ops_verifier().verify(&token, APP_ID, 1100).is_ok());
+        assert!(ops_verifier().verify(&token, other, 1100).is_err());
     }
 
     #[test]
@@ -348,6 +365,35 @@ mod tests {
             ),
         ] {
             assert!(verifier(1).verify(&token, APP_ID, 1100).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_every_header_but_its_own() {
+        let token = mint(
+            1,
+            &internal_issuer(APP_ID),
+            APP_ID,
+            1000,
+            1300,
+            "guest:info",
+        );
+        let payload = token.split('.').nth(1).unwrap();
+        // Signed by the trusted key over the header given, so that nothing but
+        // the header is left to refuse.
+        let verify = |header: &str| {
+            let signing_input = format!("{}.{payload}", URL_SAFE_NO_PAD.encode(header));
+            let signature = SigningKey::from_bytes(&signing_key(1)).sign(signing_input.as_bytes());
+            let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+            verifier(1).verify(&format!("{signing_input}.{signature}"), APP_ID, 1100)
+        };
+        assert!(verify(r#"{"alg":"EdDSA","typ":"JWT"}"#).is_ok());
+        for header in [
+            r#"{"alg":"none","typ":"JWT"}"#,
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            r#"{"alg":"EdDSA","typ":"JWT","jku":"https://example.com/keys"}"#,
+        ] {
+            assert!(verify(header).is_err(), "{header}");
         }
     }
 
@@ -399,13 +445,7 @@ mod tests {
 
     #[test]
     fn accepts_an_external_issuer_by_name() {
-        let verifier = Verifier::new(
-            SigningKey::from_bytes(&signing_key(1)).verifying_key(),
-            vec![IssuerKeys {
-                name: "ops".into(),
-                keys: vec![SigningKey::from_bytes(&signing_key(9)).verifying_key()],
-            }],
-        );
+        let verifier = ops_verifier();
         let token = mint(9, "ops", APP_ID, 1000, 1300, "guest:containers");
         assert!(verifier
             .verify(&token, APP_ID, 1100)
