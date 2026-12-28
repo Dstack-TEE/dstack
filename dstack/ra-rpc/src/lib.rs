@@ -293,14 +293,18 @@ pub const CODE_NOT_FOUND: u16 = 404;
 pub const CODE_FORBIDDEN: u16 = 403;
 /// Status code reported when the request body exceeds the configured limit.
 pub const CODE_PAYLOAD_TOO_LARGE: u16 = 413;
-/// Status code reported for a quote that failed content or signature checks.
+/// Status code reported for a quote failure marked as a
+/// [`QuoteVerdict`](ra_tls::attestation::QuoteVerdict), such as a report data
+/// mismatch or runtime events that do not replay to the quoted register.
 /// Retrying will not help; guests match this rather than parsing error text.
 pub const CODE_UNPROCESSABLE: u16 = 422;
-/// Status code reported for a transient failure (PCCS, chain RPC, network).
+/// Status code reported for a failure that may be transient (PCCS, chain RPC,
+/// network), and for every quote failure not marked as a verdict, a bad
+/// signature included.
 pub const CODE_UNAVAILABLE: u16 = 503;
 
-/// Map a quote verification failure to 422 for quote content verdicts and
-/// 503 for collateral/transport failures.
+/// Map a quote verification failure to 422 if it is marked as a verdict, and to
+/// 503 otherwise.
 pub fn classify_quote_error(err: anyhow::Error) -> anyhow::Error {
     if ra_tls::attestation::quote_is_verdict(&err) {
         err.context("invalid quote").with_code(CODE_UNPROCESSABLE)
