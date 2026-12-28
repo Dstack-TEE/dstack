@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
     net::Ipv4Addr,
     ops::Deref,
     sync::{Arc, Mutex, MutexGuard},
@@ -1312,6 +1313,37 @@ fn start_zt_domain_watch_task(proxy: Proxy) {
     info!("ZT-Domain watch task started");
 }
 
+/// Delay before the second bootnode fetch. It doubles with each further one.
+const BOOTNODE_RETRY_MIN: Duration = Duration::from_secs(10);
+/// Longest delay between two bootnode fetches.
+const BOOTNODE_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Fetch the peer list from the bootnode until this node has a peer.
+///
+/// Only the peer set counts. The status of another node also arrives with that
+/// node's own sync requests, and says nothing about whether this node syncs to it.
+///
+/// There is no last attempt, because the bootnode can come up at any time.
+async fn retry_until_peered<F: Future<Output = Result<()>>>(
+    kv_store: &KvStore,
+    mut fetch: impl FnMut() -> F,
+) {
+    let mut delay = BOOTNODE_RETRY_MIN;
+    loop {
+        let n_peers = kv_store.peer_ids().len();
+        if n_peers > 0 {
+            info!("bootnode peer discovery finished, {n_peers} peers found");
+            return;
+        }
+        debug!("retrying bootnode peer discovery...");
+        if let Err(err) = fetch().await {
+            warn!("bootnode discovery retry failed: {err:?}");
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(BOOTNODE_RETRY_MAX);
+    }
+}
+
 /// Periodically retry bootnode peer discovery if no peers are available
 fn start_bootnode_discovery_task(proxy: Proxy) {
     if !proxy.config.sync.enabled || proxy.config.sync.bootnode.is_empty() {
@@ -1327,31 +1359,12 @@ fn start_bootnode_discovery_task(proxy: Proxy) {
     };
 
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            // Check if we already have peers
-            let n_peers = kv_store
-                .load_all_node_statuses()
-                .keys()
-                .filter(|&id| *id != node_id)
-                .count();
-            if n_peers > 0 {
-                info!("bootnode peer discovery finished, {n_peers} peers found");
-                break;
-            }
-            // Try to fetch peers from bootnode
-            debug!("retrying bootnode peer discovery...");
-            if let Err(err) =
-                fetch_peers_from_bootnode(&bootnode, &kv_store, node_id, &https_config).await
-            {
-                warn!("bootnode discovery retry failed: {err:?}");
-            } else {
-                info!("bootnode peer discovery succeeded");
-            }
-        }
+        retry_until_peered(&kv_store, || {
+            fetch_peers_from_bootnode(&bootnode, &kv_store, node_id, &https_config)
+        })
+        .await;
     });
-    info!("Bootnode discovery task started (will retry every 10s if no peers)");
+    info!("bootnode discovery task started (will retry while there are no peers)");
 }
 
 async fn start_wavekv_sync_task(proxy: Proxy, wavekv_sync: Arc<WaveKvSyncService>) {

@@ -2721,6 +2721,31 @@ async fn peers_prune_nodes_removed_on_another_gateway() {
     assert!(peers.iter().any(|peer| peer.id == 11));
 }
 
+/// Another node's status arrives with its own sync requests, before this node
+/// has any peer. Discovery has to go on until it does, without hurrying a
+/// bootnode that stays down.
+#[tokio::test(start_paused = true)]
+async fn bootnode_discovery_goes_on_until_there_is_a_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv = KvStore::new(1, vec![], dir.path(), None).unwrap();
+    kv.set_node_status(2, NodeStatus::Up).unwrap();
+
+    let start = tokio::time::Instant::now();
+    let mut attempts = vec![];
+    retry_until_peered(&kv, || {
+        attempts.push(start.elapsed().as_secs());
+        let result = match attempts.len() {
+            7 => kv.register_peer_url(2, "https://gw2.example.com:9202"),
+            _ => Err(anyhow::anyhow!("the bootnode is down")),
+        };
+        async { result }
+    })
+    .await;
+
+    assert_eq!(attempts, [0, 10, 30, 70, 130, 190, 250]);
+    assert!(kv.peer_ids().contains(&2));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_node_reports_peer_membership_despite_a_racing_watcher() {
     let state = create_test_state().await;
