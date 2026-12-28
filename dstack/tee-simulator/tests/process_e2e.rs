@@ -8,6 +8,10 @@ use std::{
 };
 
 use mock_attestation::server::MockCollateralState;
+use nix::{
+    sys::signal::{kill, Signal},
+    unistd::Pid,
+};
 
 /// The simulator derives a development PKI before it mounts anything, so the
 /// budget has to cover process spawn plus four key generations, not just the
@@ -16,13 +20,37 @@ use mock_attestation::server::MockCollateralState;
 /// returns as soon as the mountpoint appears, and a dead child is reported
 /// immediately rather than waited out.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// A stopped simulator has only its mount to remove.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 struct ChildGuard(Child);
+impl ChildGuard {
+    /// Signal the simulator and wait for it to exit. One that does not is
+    /// killed, which leaves its mount behind, and reported as an error.
+    fn stop(&mut self, signal: Signal) -> anyhow::Result<std::process::ExitStatus> {
+        if self.0.try_wait()?.is_none() {
+            kill(Pid::from_raw(self.0.id() as i32), signal)?;
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        self.0.kill()?;
+        self.0.wait()?;
+        anyhow::bail!("simulator did not exit within {STOP_TIMEOUT:?} of {signal}")
+    }
+}
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let stopped = self.stop(Signal::SIGTERM);
+        // A second panic would abort the test and hide the first.
+        if !std::thread::panicking() {
+            stopped.unwrap();
+        }
     }
 }
 
@@ -130,4 +158,22 @@ async fn separate_simulator_process_imports_config_seed_for_tsm_platforms() {
     .verify(&report, &[cert_chain], &rd)
     .unwrap();
     drop(child);
+}
+
+#[tokio::test]
+async fn a_stopped_simulator_leaves_no_mount_behind() {
+    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+        let (dir, mut child) = start("dstack-tdx", [0x72; 32]).await;
+        let mountpoint = dir.path().join("tsm");
+        let is_mounted = || {
+            fs_err::read_to_string("/proc/self/mounts")
+                .unwrap()
+                .contains(&format!(" {} ", mountpoint.display()))
+        };
+        assert!(is_mounted());
+        let _in_use = fs_err::File::open(mountpoint.join("com.intel.dcap/provider")).unwrap();
+        let status = child.stop(signal).unwrap();
+        assert!(!is_mounted(), "{signal} left the mount behind: {status}");
+        assert!(status.success(), "{signal}: {status}");
+    }
 }

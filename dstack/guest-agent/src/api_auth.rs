@@ -9,10 +9,10 @@
 //! it -- by being anonymous. Nothing is granted without one or the other.
 //!
 //! This is deliberately not a trust boundary. The measured `public_*` switches
-//! in app-compose still decide whether confidential data (logs, sysinfo, TCB
-//! info) may leave the TEE at all; a scope can only narrow that, never widen
-//! it. What scopes decide is who may *ask* -- which the host configures, and
-//! which therefore cannot be part of the measurement.
+//! in app-compose still decide whether logs, sysinfo and the app-compose
+//! document are served at all; a scope can only narrow that, never widen it.
+//! What scopes decide is who may *ask* -- which the host configures, and which
+//! therefore cannot be part of the measurement.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

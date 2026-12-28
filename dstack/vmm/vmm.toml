@@ -70,8 +70,19 @@ max_net_queues = 16
 use_mrconfigid = true
 
 # QEMU flags
+# The next two options describe this host's QEMU to KMS and verifiers; they do
+# not change QEMU. Unset, both follow the QEMU version. With a value that is not
+# true of this QEMU, every TDX VM of the host is refused. If you have set them,
+# check them again when you upgrade QEMU.
+#
+# Order in which QEMU adds and measures the firmware pages, for MRTD. The name
+# says the opposite of what the value means and is kept for compatibility: true
+# is the two-pass order of Canonical's TDX builds of QEMU 8.2 and 9.0, false the
+# single-pass order of QEMU 9.1 and later.
 #qemu_single_pass_add_pages = false
-#qemu_pic = true
+# Whether QEMU's ACPI tables report a PIC, which TDX turns off in any case: true
+# for Canonical's TDX builds of QEMU 8.2 and 9.0, false for QEMU 9.1 and later.
+#qemu_pic = false
 # Explicit QEMU version override. When unset, the version is read from the
 # binary at qemu_path before every VM start, and a VM whose version can be
 # neither read nor configured refuses to start.
@@ -137,7 +148,7 @@ disk_prealloc = "off"
 # QGS (Quote Generation Service) vsock port for kernel-level TSM support.
 # When set, QEMU will pass this port to tdx-guest for configfs-tsm quote generation.
 # The guest kernel will use this vsock port to communicate with the host QGS.
-# Default is None (disabled), common value is 4050.
+# Defaults to 4050; leaving it out does not turn it off.
 qgs_port = 4050
 
 # SMBIOS product information for cloud environment detection.
@@ -233,8 +244,8 @@ libvirt_uri = "qemu:///system"
 # only asked for "some filter". Left unset it follows [cvm.network_filter] in
 # this same file, which is the whole answer when netd and the VMM share one
 # vmm.toml. Set it explicitly when netd runs with a config that has no [cvm]
-# section, so the daemon holding the privilege never infers policy from a file
-# that does not state it.
+# section: with neither, mode is "none" and netd builds unfiltered TAPs for any
+# caller that asks.
 #[netd.network_filter]
 #mode = "libvirt"
 #filter = "clean-traffic"
@@ -307,9 +318,10 @@ sbr_timeout_ms = 10000
 
 # Access control for the guest agent's external listener (port 8090). Every
 # route needs a scope, granted by a signed Ed25519 JWT or by the anonymous list
-# below. This is an exposure choice, not a confidentiality one -- what may leave
-# the TEE is still decided by the measured public_logs / public_sysinfo /
-# public_tcbinfo switches in app-compose. See docs/guest-api-auth.md.
+# below. This is an exposure choice, not a confidentiality one -- whether logs,
+# sysinfo and the app-compose document are served at all is still decided by the
+# measured public_logs / public_sysinfo / public_tcbinfo switches in
+# app-compose. See docs/guest-api-auth.md for what those do not cover.
 #
 # The list is whole, not additive, and there is no built-in anonymous default:
 # comment the whole block out to refuse anonymous callers entirely. The set

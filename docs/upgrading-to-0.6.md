@@ -232,6 +232,9 @@ Configuration changes:
 - Key release on AMD SEV-SNP, AWS NitroTPM, and AWS Nitro Enclaves stays off
   until you set `sev_snp_key_release`, `aws_nitro_tpm_key_release`, or
   `nitro_enclave_key_release`.
+- `core.pccs_url` and the `PCCS_URL` environment variable are ignored. Set your
+  PCCS as `pccs` in `[core.attestation.urls]`; without it, the KMS asks Phala's,
+  `https://pccs.phala.network`.
 - `core.onboard.public_key_handover` now defaults to `false`, which removes
   `KMS.GetKmsKey` from the public port. While a 0.5.x KMS still onboards from
   this cluster, it can only use that public entry, so set the option to `true`
@@ -269,6 +272,10 @@ during the rollout and finish it promptly. Configuration changes:
   guest agent no longer starts.
 - A certificate configured in `[core.proxy]` is ignored. Install it with
   `Admin.ImportCert` instead (see [dstack-gateway.md](./dstack-gateway.md)).
+- `core.pccs_url` and `PCCS_URL` are ignored, as in the KMS. The standard compose
+  file passed the VMM's `cvm.pccs_url` as `PCCS_URL`, so a Gateway that used it
+  needs the setting too. Set `pccs` in `[core.attestation.urls]`; for the Gateway
+  image, in a file mounted at `/etc/gateway/gateway.toml`.
 
 ### VMM hosts
 

@@ -34,7 +34,7 @@ use dstack_guest_agent_rpc::v1::{
     GetKeyResponse, GpuEvidenceBundle, HealthRequest, HealthResponse, InfoRequest, InfoResponse,
     IssueCertRequest, IssueCertResponse, VersionRequest, VersionResponse,
 };
-use dstack_types::GPU_ATTESTATION_OUTPUT;
+use dstack_types::{GPU_ATTESTATION_OUTPUT, PPCIE_ATTESTATION_OUTPUT};
 use fs_err as fs;
 use ra_rpc::{CallContext, RpcCall};
 use tracing::warn;
@@ -58,6 +58,10 @@ const GPU_FORMAT_ON_DEMAND: &str = "nvidia-nvattest-collect-evidence-json-v1";
 /// look like" -- and a verifier for one does not appraise the other. Sharing a
 /// tag would leave a consumer no way to tell them apart.
 const GPU_FORMAT_BOOTTIME: &str = "nvidia-nvattest-boottime-json-v1";
+
+/// Format tag for the boot record of a PPCIe launch, a JSON object wrapping the
+/// GPU and NVSwitch nvattest outputs.
+const GPU_FORMAT_BOOTTIME_PPCIE: &str = "nvidia-nvattest-boottime-ppcie-json-v1";
 
 /// Read the GPU attestation output saved during boot.
 ///
@@ -85,15 +89,23 @@ fn read_gpu_attestation(path: &Path) -> Option<Vec<u8>> {
 /// Opt-in, so a caller that does not care about GPUs neither pays the disk read
 /// nor carries the payload. Returns the same bundle shape `AttestGpu` uses, so
 /// a consumer needs one parser rather than two; absence is the empty list.
-fn boottime_gpu_evidence(include: bool, path: &Path) -> Vec<GpuEvidenceBundle> {
+///
+/// A PPCIe launch also leaves the plain GPU output on disk, but only the PPCIe
+/// record matches the measured event, so it takes precedence.
+fn boottime_gpu_evidence(include: bool, path: &Path, ppcie_path: &Path) -> Vec<GpuEvidenceBundle> {
     if !include {
         return Vec::new();
     }
+    let (path, format) = if ppcie_path.exists() {
+        (ppcie_path, GPU_FORMAT_BOOTTIME_PPCIE)
+    } else {
+        (path, GPU_FORMAT_BOOTTIME)
+    };
     read_gpu_attestation(path)
         .map(|evidence| {
             vec![GpuEvidenceBundle {
                 vendor: GPU_VENDOR.to_string(),
-                format: GPU_FORMAT_BOOTTIME.to_string(),
+                format: format.to_string(),
                 evidence,
             }]
         })
@@ -228,6 +240,7 @@ impl DstackGuestRpc for V1RpcHandler {
             boottime_gpu_evidence: boottime_gpu_evidence(
                 request.include_boottime_gpu_evidence,
                 Path::new(GPU_ATTESTATION_OUTPUT),
+                Path::new(PPCIE_ATTESTATION_OUTPUT),
             ),
         })
     }
@@ -616,7 +629,9 @@ mod tests {
         output.write_all(evidence.as_bytes()).unwrap();
         output.flush().unwrap();
 
-        let bundles = boottime_gpu_evidence(true, output.path());
+        let dir = tempfile::tempdir().unwrap();
+        let ppcie_path = dir.path().join("ppcie");
+        let bundles = boottime_gpu_evidence(true, output.path(), &ppcie_path);
         assert_eq!(bundles.len(), 1);
         assert_eq!(bundles[0].vendor, "nvidia");
         // The tag that separates the boot record from on-demand collection.
@@ -626,14 +641,22 @@ mod tests {
         // bytes, so anything that reformats the JSON breaks verification.
         assert_eq!(bundles[0].evidence, evidence.as_bytes());
 
-        assert!(boottime_gpu_evidence(false, output.path()).is_empty());
+        assert!(boottime_gpu_evidence(false, output.path(), &ppcie_path).is_empty());
+
+        let ppcie_evidence = br#"{"gpu_output":"","nvswitch_output":""}"#;
+        std::fs::write(&ppcie_path, ppcie_evidence).unwrap();
+        let bundles = boottime_gpu_evidence(true, output.path(), &ppcie_path);
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].format, "nvidia-nvattest-boottime-ppcie-json-v1");
+        assert_eq!(bundles[0].evidence, ppcie_evidence);
     }
 
     /// No GPU output is the empty list, not a bundle carrying nothing.
     #[tokio::test]
     async fn attest_returns_no_bundle_when_there_is_no_gpu_output() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(boottime_gpu_evidence(true, &dir.path().join("missing")).is_empty());
+        let missing = dir.path().join("missing");
+        assert!(boottime_gpu_evidence(true, &missing, &missing).is_empty());
     }
 
     #[test]

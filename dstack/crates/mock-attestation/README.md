@@ -60,7 +60,8 @@ seed from `.tee-simulator.json`; it never writes credentials or roots back into
 `/dstack/.host-shared`. CI retains the generated public roots and mounts them
 into verifier/KMS/gateway. The independently running host collateral service
 reconstructs the same hierarchy from the seed. Configure it under
-`[attestation.urls]`: TDX uses `pccs`, and SEV-SNP uses `amd_kds`.
+`[attestation.urls]` in `dstack-verifier.toml` and `[core.attestation.urls]` in
+`kms.toml` and `gateway.toml`: TDX uses `pccs`, and SEV-SNP uses `amd_kds`.
 
 The guest needs those roots too, to verify the KMS and the gateway it talks to.
 They do not travel from the host: `dstack-tee-simulator` derives them from the
@@ -73,8 +74,9 @@ directory never exists and vendor production roots are the only outcome.
 
 Every service configured with a mock root through its own TOML — KMS, gateway,
 `dstack-verifier` — must also explicitly set
-`attestation.insecure_allow_external_trust_anchors = true`. Merely mounting and
-configuring a mock root is rejected at startup while this flag remains false.
+`attestation.insecure_allow_external_trust_anchors = true`, for the KMS and the
+gateway with `core.` in front. Merely mounting and configuring a mock root is
+rejected at startup while this flag remains false.
 The flag exists to make an operator acknowledge a hand-written non-production
 root, so it has no counterpart in the guest handoff above, where one program
 writes the roots and the next reads them out of a directory it authenticates.

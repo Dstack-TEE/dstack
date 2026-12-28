@@ -202,6 +202,13 @@ pub async fn serve(config: NetdConfig) -> Result<()> {
         None => bind_listener(&config)?,
     };
     info!(address = ?listener.local_addr()?, "netd listening");
+    let policy = config.filter_policy();
+    info!(
+        required = policy.requires_binding(),
+        filter = %policy.filter,
+        parameters = ?policy.parameters,
+        "bridge filter policy"
+    );
     // Access is authorized by the Unix socket's owner, group, and mode. Any
     // process that can connect is trusted with every netd method.
     // Rocket's defaults only: a root daemon should not pick up a `Rocket.toml`

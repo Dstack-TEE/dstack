@@ -17,8 +17,11 @@ pub fn load_config_figment(config_file: Option<&str>) -> Figment {
 /// Settings that moved to `[listeners.*]`. The defaults (`kms.toml`) have none
 /// of them, so one present was set by the operator and would otherwise be
 /// silently ignored.
-const MOVED_SETTINGS: [(&str, &str); 6] = [
-    ("rpc", "listeners.guest"),
+const MOVED_SETTINGS: [(&str, &str); 7] = [
+    // The admin listener serves the same certificate. `mutual` had no effect in
+    // [rpc.tls], but would keep clients off the public listener.
+    ("rpc.tls", "listeners.default.tls (without mutual)"),
+    ("rpc", "listeners.guest (except tls)"),
     ("core.admin", "listeners.admin"),
     ("core.onboard.address", "listeners.onboard.address"),
     ("core.onboard.port", "listeners.onboard.port"),
@@ -345,6 +348,10 @@ mod tests {
         reject_moved_settings(&load_config_figment(None)).expect("kms.toml uses the new names");
         for (toml, old) in [
             ("[rpc]\nport = 9100\n", "rpc -> listeners.guest"),
+            (
+                "[rpc]\nport = 9100\n[rpc.tls]\nkey = \"k\"\n",
+                "rpc.tls -> listeners.default.tls (without mutual), rpc -> listeners.guest (except tls)",
+            ),
             (
                 "[core.admin]\nport = 9101\n",
                 "core.admin -> listeners.admin",

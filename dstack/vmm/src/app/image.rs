@@ -82,7 +82,8 @@ impl ImageInfo {
 }
 
 impl ImageInfo {
-    pub fn load(filename: impl AsRef<Path>) -> Result<Self> {
+    /// Without the version fallback of [`Image::load`].
+    fn load(filename: impl AsRef<Path>) -> Result<Self> {
         let file = fs::File::open(filename.as_ref()).context("failed to open image info")?;
         let info: ImageInfo =
             serde_json::from_reader(file).context("failed to parse image info")?;

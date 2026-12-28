@@ -297,9 +297,9 @@ async fn read_health_file(path: &str) -> Verdict {
             )
         }
         Err(err) => {
-            // The path is measured into the compose hash, so echoing it tells
-            // an anonymous caller nothing it could not read there -- but it is
-            // still app-authored text on its way to a log line.
+            // The path is in app-compose, which callers can read unless
+            // `public_tcbinfo` is false, so echoing it gives little away -- but
+            // it is still app-authored text on its way to a log line.
             return Verdict::unhealthy(
                 HEALTH_FILE_NAME,
                 format!("cannot read {}: {err}", sanitize(path)),

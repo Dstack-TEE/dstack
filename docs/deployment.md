@@ -366,14 +366,16 @@ Clusters refresh independently. If one cluster is unavailable, its last
 working WireGuard configuration remains active while other clusters continue
 to register and update normally.
 
-`gateway_urls` and `gateway_clusters` are mutually exclusive in the VMM
-configuration. The VMM refuses to start if both are non-empty. For compatibility
-with sys-config files produced elsewhere, the guest prefers `gateway_clusters`
-and logs a warning when both forms are present.
+`dstack-vmm check-config` rejects a file with both `gateway_urls` and
+`gateway_clusters`. Set `gateway_urls = []`: a file that leaves it out gets a
+built-in default. The VMM itself starts with both, and guests from 0.6.0 on then
+use `gateway_clusters` and log a warning. Older guests only read `gateway_urls`,
+so keep it while the host runs any.
 
 ```toml
 [cvm]
 kms_urls = ["https://kms.example.com:9201"]
+gateway_urls = []
 
 [[cvm.gateway_clusters]]
 name = "primary"
@@ -514,7 +516,7 @@ Additional KMS instances can onboard from an existing KMS to share the same root
 
 **Configure the source KMS for key handover:**
 
-Every KMS needs this, or `core.onboard.public_key_handover = true`: without a handover path it refuses to start, before onboarding or bootstrap, naming the missing setting. In a public config such as an app compose, set `auth_token_hash` (the token's SHA-256) instead of `auth_token`, with a high-entropy random token (`openssl rand -hex 32`), since the hash can be brute-forced offline.
+Every KMS needs this, or `core.onboard.public_key_handover = true`: without a handover path it refuses to start, before onboarding or bootstrap, naming the missing setting. The switch alone is not enough: the admin listener is on by default, so also set `[listeners.admin] enabled = false` or give the listener a credential. In a public config such as an app compose, set `auth_token_hash` (the token's SHA-256) instead of `auth_token`, with a high-entropy random token (`openssl rand -hex 32`), since the hash can be brute-forced offline.
 
 `Admin.GetKmsKey` only works on an admin listener with TLS (`[listeners.default.tls]`, or `[listeners.admin.tls]` to override it): without TLS the listener speaks plain HTTP, so the new KMS can present no RA-TLS certificate and the call fails with `No attestation provided`. The admin listener binds to `127.0.0.1` by default; bind it to an address the new KMS can reach and restrict access to the KMS nodes at the network layer.
 

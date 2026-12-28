@@ -170,8 +170,9 @@ pub(crate) fn handle_sync(
     };
 
     let env = decode_envelope(body)?;
-    ensure_plausible_sender(state, env.sender_id)?;
-    refuse_removed_sender(state, env.sender_id)?;
+    let sender_id = env.sender_id;
+    ensure_plausible_sender(state, sender_id)?;
+    refuse_removed_sender(state, sender_id)?;
 
     let Some(result) = wavekv_sync.handle_envelope(store, env) else {
         return Err(Status::NotFound);
@@ -180,6 +181,10 @@ pub(crate) fn handle_sync(
         tracing::error!("{store} sync failed: {e:#}");
         Status::InternalServerError
     })?;
+    // After the merge, because a new node's first envelope brings its address.
+    if let Err(err) = state.kv_store().learn_peer(sender_id) {
+        warn!("failed to add node {sender_id} to the sync peer set: {err:#}");
+    }
 
     let encoded = response.encode().map_err(|e| {
         warn!("failed to encode sync envelope: {e:#}");
@@ -264,7 +269,7 @@ pub(crate) fn handle_push(state: &Proxy, store: &str, body: &[u8]) -> Result<Sta
 mod tests {
     use super::*;
     use crate::config::{load_config_figment, Config, MutualConfig, TlsConfig};
-    use crate::kv::{HttpsClient, NodeData};
+    use crate::kv::{HttpsClient, InstanceRecord, KvStore, NodeData};
     use crate::main_service::{Proxy, ProxyOptions};
     use rocket::local::asynchronous::Client;
     use tempfile::TempDir;
@@ -787,6 +792,129 @@ mod tests {
             body(&SyncEnvelope::new(PEER, peer_uuid())),
         );
         assert_eq!(readmitted, Status::Ok, "re-admission opens the door again");
+    }
+
+    /// The second node of a cluster: it has this gateway as its peer and its own
+    /// records in its store, as after its start. Nobody told this gateway about it.
+    fn joining_node(dir: &std::path::Path) -> KvStore {
+        let node = KvStore::new(PEER, vec![ME], dir, None).expect("second node");
+        node.sync_node(
+            PEER,
+            &NodeData {
+                uuid: peer_uuid(),
+                url: "https://peer.test:8011".to_string(),
+                wg_public_key: String::new(),
+                wg_endpoint: String::new(),
+                wg_ip: String::new(),
+            },
+        )
+        .expect("node info");
+        node.register_peer_url(PEER, "https://peer.test:8011")
+            .expect("node address");
+        node
+    }
+
+    /// One sync round that `node` starts.
+    fn round_from(node: &KvStore, proxy: &Proxy) {
+        let request = node.persistent().read().prepare_sync(ME, peer_uuid());
+        let (status, bytes) = post_sync(proxy, "persistent", body(&request));
+        assert_eq!(status, Status::Ok);
+        let reply = SyncEnvelope::decode(&gunzip(&bytes).expect("gunzip")).expect("decode");
+        node.persistent()
+            .write()
+            .apply_envelope(reply)
+            .expect("apply the reply");
+    }
+
+    /// The first node of a cluster has no bootnode and learns the second from its
+    /// sync requests. A CVM removed there while the second node is down has to stay
+    /// removed when that node returns with its old copy of the record.
+    #[tokio::test]
+    async fn a_cvm_removed_while_a_learned_node_is_down_stays_removed() {
+        let (proxy, _tmp) = serving_gateway(true).await;
+        let kv = proxy.kv_store();
+        let dir = TempDir::new().expect("temp dir");
+        let second = joining_node(dir.path());
+
+        kv.sync_instance(
+            "cvm",
+            &InstanceRecord {
+                app_id: "app".to_string(),
+                ip: "10.0.0.20".parse().unwrap(),
+                public_key: "key".to_string(),
+                reg_time: 1,
+                port_policy: None,
+                port_policy_hash: String::new(),
+                health_check: None,
+                agent_token: None,
+            },
+        )
+        .expect("register the CVM");
+        round_from(&second, &proxy);
+        round_from(&second, &proxy);
+        let has_cvm = |kv: &KvStore| kv.load_all_instances().decoded.contains_key("cvm");
+        assert!(has_cvm(&second));
+
+        // The second node is down: no rounds. wavekv keeps a tombstone for one
+        // more call after it became collectable, hence two.
+        kv.sync_delete_instance("cvm").expect("remove the CVM");
+        kv.collect_tombstone_garbage().expect("collect");
+        kv.collect_tombstone_garbage().expect("collect");
+
+        // It returns. The full exchange is what wavekv does when digests differ.
+        round_from(&second, &proxy);
+        second.persistent().write().reset_peer_coverage(ME);
+        round_from(&second, &proxy);
+        round_from(&second, &proxy);
+        assert!(!has_cvm(kv), "the removed CVM is back on the first node");
+        assert!(!has_cvm(&second), "the second node missed the removal");
+
+        // Acknowledged now, so the tombstone does not stay forever.
+        kv.collect_tombstone_garbage().expect("collect");
+        kv.collect_tombstone_garbage().expect("collect");
+        assert!(kv
+            .persistent()
+            .read()
+            .get_including_tombstones(&crate::kv::keys::inst("cvm"))
+            .is_none());
+    }
+
+    /// `RemoveNode` can run while a request of that node is past the check at the
+    /// door. The node must not be a peer afterwards, whichever comes first.
+    #[tokio::test]
+    async fn a_node_removed_during_its_own_request_is_not_learned_again() {
+        let (proxy, _tmp) = serving_gateway(true).await;
+        let kv = proxy.kv_store();
+        let request = body(&SyncEnvelope::new(PEER, peer_uuid()));
+
+        let mut accepted = 0;
+        for round in 0..200 {
+            kv.clear_peer_removed(PEER).expect("clear");
+            kv.register_peer_url(PEER, "https://peer.test:8011")
+                .expect("register");
+            kv.remove_peer(PEER).expect("forget the peer");
+
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let sync = scope.spawn(|| {
+                    start.wait();
+                    post_sync(&proxy, "persistent", request.clone()).0
+                });
+                start.wait();
+                // Spread the removal over the time a request takes.
+                std::thread::sleep(std::time::Duration::from_micros(round * 5));
+                proxy.remove_node(PEER).expect("remove");
+                accepted += usize::from(sync.join().expect("sync") == Status::Ok);
+            });
+
+            assert!(
+                !kv.peer_ids().contains(&PEER),
+                "round {round}: back as a peer"
+            );
+            let ephemeral = kv.ephemeral().read().get_peers();
+            assert!(!ephemeral.contains(&PEER), "round {round}: {ephemeral:?}");
+        }
+        assert!(accepted > 0, "every request was refused at the door");
     }
 
     /// A node with synchronization disabled reports that the service is unavailable.

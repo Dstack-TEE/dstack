@@ -147,9 +147,8 @@ impl CoseSign1 {
             ciborium::Value::Map(m) => {
                 let mut map = BTreeMap::new();
                 for (k, v) in m {
-                    if let ciborium::Value::Integer(i) = k {
-                        let key: i128 = (*i).into();
-                        map.insert(key as i64, v.clone());
+                    if let Some(Ok(key)) = k.as_integer().map(i64::try_from) {
+                        map.insert(key, v.clone());
                     }
                 }
                 map
@@ -186,8 +185,7 @@ impl CoseSign1 {
 
         match alg {
             ciborium::Value::Integer(i) => {
-                let val: i128 = (*i).into();
-                Ok(val as i64)
+                i64::try_from(*i).context("algorithm is outside the range of i64")
             }
             _ => bail!("Algorithm is not an integer"),
         }
@@ -209,7 +207,7 @@ impl CoseSign1 {
             match item {
                 ciborium::Value::Integer(i) => {
                     let val: i128 = (*i).into();
-                    if val as i64 != 1 {
+                    if val != 1 {
                         bail!("Unsupported critical header parameter: {val}");
                     }
                 }

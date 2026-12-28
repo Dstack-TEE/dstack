@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{net::IpAddr, path::Path, sync::Arc};
+use std::{net::IpAddr, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -23,8 +23,9 @@ use tracing::{error, info};
 #[command(name = "dstack-verifier")]
 #[command(about = "HTTP server providing CVM verification services")]
 struct Cli {
-    #[arg(short, long, default_value = "dstack-verifier.toml")]
-    config: String,
+    /// Path to the configuration file [default: dstack-verifier.toml, if it exists]
+    #[arg(short, long)]
+    config: Option<String>,
 
     /// Oneshot mode: verify a single report JSON file and exit
     #[arg(long, value_name = "FILE")]
@@ -79,10 +80,17 @@ impl Config {
     }
 }
 
-fn config_figment(config_path: &Path) -> Figment {
+fn config_figment(config_file: Option<&str>) -> Figment {
+    let file = match config_file {
+        // The operator named this file, so it has to be there. `Toml::file`
+        // takes a file it does not find for an empty one, and looks for a
+        // relative path in the parent directories too.
+        Some(path) => Toml::file_exact(path),
+        None => Toml::file("dstack-verifier.toml"),
+    };
     Figment::new()
         .merge(Toml::string(include_str!("../dstack-verifier.toml")))
-        .merge(Toml::file(config_path))
+        .merge(file)
         .merge(Env::prefixed("DSTACK_VERIFIER_").split("__"))
 }
 
@@ -203,6 +211,42 @@ fn verify_certificate_profile(cert_der: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn verify_certificate(
+    cert: Vec<u8>,
+    config: &Config,
+    attestation_verifier: &Arc<AttestationVerifier>,
+) -> Result<serde_json::Value> {
+    let cert_der = if cert.starts_with(b"-----BEGIN") {
+        let (_, pem) =
+            x509_parser::pem::parse_x509_pem(&cert).context("failed to parse PEM certificate")?;
+        pem.contents
+    } else {
+        cert
+    };
+    verify_certificate_profile(&cert_der)?;
+
+    let verified = ra_tls::attestation::verify_der(&cert_der, attestation_verifier.as_ref())
+        .await
+        .context("failed to verify RA-TLS certificate")?;
+
+    let app_info = verified
+        .decode_app_info(false)
+        .and_then(|info| Ok((info, verified.attestation.decode_app_epoch()?)));
+    // Bind the reported os_image_hash to the attested boot measurement. For
+    // every platform except TDX legacy this is a self-contained check (no image
+    // download); relying parties should only trust `os_image_hash` when
+    // `os_image_hash_verified` is true.
+    let os_image_hash_verified =
+        verify_cert_os_image_hash(&verified.attestation, config, attestation_verifier).await;
+    Ok(cert_oneshot_result(
+        verified.attestation.quote.variant(),
+        &verified.attestation.report_data,
+        &verified.public_key_der,
+        app_info,
+        os_image_hash_verified,
+    ))
+}
+
 async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()> {
     use std::fs;
 
@@ -213,37 +257,18 @@ async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()
 
     let cert = fs::read(file_path)
         .map_err(|e| anyhow::anyhow!("failed to read certificate {}: {}", file_path, e))?;
-
-    let cert_der = if cert.starts_with(b"-----BEGIN") {
-        let (_, pem) =
-            x509_parser::pem::parse_x509_pem(&cert).context("failed to parse PEM certificate")?;
-        pem.contents
-    } else {
-        cert
-    };
-    verify_certificate_profile(&cert_der)?;
-
     let attestation_verifier = Arc::new(AttestationVerifier::load(&config.attestation)?);
-    let verified = ra_tls::attestation::verify_der(&cert_der, attestation_verifier.as_ref())
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to verify RA-TLS certificate: {:#}", e))?;
+    let output = match verify_certificate(cert, config, &attestation_verifier).await {
+        Ok(output) => output,
+        Err(err) if sev_snp_qvl::collateral_unavailable(&err) => return Err(err),
+        Err(err) => serde_json::json!({
+            "is_valid": false,
+            "reason": format!("{err:#}"),
+            "details": {},
+        }),
+    };
 
-    let app_info = verified
-        .decode_app_info(false)
-        .and_then(|info| Ok((info, verified.attestation.decode_app_epoch()?)));
-    // Bind the reported os_image_hash to the attested boot measurement. For
-    // every platform except TDX legacy this is a self-contained check (no image
-    // download); relying parties should only trust `os_image_hash` when
-    // `os_image_hash_verified` is true.
-    let os_image_hash_verified =
-        verify_cert_os_image_hash(&verified.attestation, config, &attestation_verifier).await;
-    let output = cert_oneshot_result(
-        verified.attestation.quote.variant(),
-        &verified.attestation.report_data,
-        &verified.public_key_der,
-        app_info,
-        os_image_hash_verified,
-    );
+    println!("{}", serde_json::to_string_pretty(&output)?);
 
     let output_path = format!("{file_path}.ratls-verification.json");
     fs::write(&output_path, serde_json::to_string_pretty(&output)?).map_err(|e| {
@@ -254,7 +279,6 @@ async fn run_cert_oneshot(file_path: &str, config: &Config) -> anyhow::Result<()
         )
     })?;
     info!("stored certificate verification result at {}", output_path);
-    println!("{}", serde_json::to_string_pretty(&output)?);
 
     if output["is_valid"] != serde_json::json!(true) {
         anyhow::bail!("{}", output["reason"].as_str().unwrap_or("invalid"));
@@ -341,6 +365,13 @@ async fn verify_cert_os_image_hash(
         .is_ok()
 }
 
+fn remove_file_if_exists(path: &str) -> Result<()> {
+    if fs_err::exists(path)? {
+        fs_err::remove_file(path)?;
+    }
+    Ok(())
+}
+
 #[rocket::main]
 async fn main() -> Result<()> {
     {
@@ -354,9 +385,15 @@ async fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    // The result of an earlier run must not pass for the result of this one.
+    if let Some(file_path) = &cli.verify {
+        remove_file_if_exists(&format!("{file_path}.verification.json"))?;
+    }
+    if let Some(file_path) = &cli.verify_cert {
+        remove_file_if_exists(&format!("{file_path}.ratls-verification.json"))?;
+    }
 
-    let config_path = Path::new(&cli.config);
-    let config_figment = config_figment(config_path);
+    let config_figment = config_figment(cli.config.as_deref());
     let config = load_config(&config_figment)?;
     // Check for oneshot modes
     if let Some(file_path) = cli.verify {
@@ -491,8 +528,9 @@ image_download_timeout_secs = 7
     fn config_file_precedence_validation_and_unknown_field_matrix() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("verifier.toml");
+        let load = || load_config(&config_figment(path.to_str()));
         std::fs::write(&path, valid_config("")).unwrap();
-        let loaded = load_config(&config_figment(&path)).unwrap();
+        let loaded = load().unwrap();
         assert_eq!(loaded.address, "127.0.0.1");
         assert_eq!(loaded.port, 18080);
         assert_eq!(loaded.image_download_timeout_secs, 7);
@@ -530,12 +568,38 @@ image_download_timeout_secs = 7
             ),
         ] {
             std::fs::write(&path, body).unwrap();
-            let error = load_config(&config_figment(&path)).expect_err(name);
+            let error = load().expect_err(name);
             assert!(format!("{error:#}").contains(expected), "{name}: {error:#}");
         }
 
         std::fs::write(&path, valid_config("")).unwrap();
-        assert_eq!(load_config(&config_figment(&path)).unwrap().port, 18080);
+        assert_eq!(load().unwrap().port, 18080);
+    }
+
+    #[test]
+    fn a_named_config_file_has_to_exist_where_it_is_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("dstack-verifier.toml");
+        // Tests run in the crate directory; the second path exists relative to
+        // its parent only.
+        for path in [missing.to_str().unwrap(), "verifier/dstack-verifier.toml"] {
+            let config = load_config(&config_figment(Some(path)));
+            let error = format!("{:#}", config.expect_err("ran on another config"));
+            assert!(error.contains("No such file"), "{error}");
+            assert!(error.contains("dstack-verifier.toml"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_named_config_file_may_be_a_pipe() {
+        use std::{io::Write, os::fd::AsRawFd};
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(valid_config("").as_bytes()).unwrap();
+        drop(writer);
+        let path = format!("/dev/fd/{}", reader.as_raw_fd());
+        let config = load_config(&config_figment(Some(&path))).unwrap();
+        assert_eq!(config.port, 18080);
     }
 }
 

@@ -51,7 +51,7 @@ authenticate to the KMS. Normally that means a sidecar container; see
 | `/run/log/dstack` | runtime RTMR3 events for the quote | `ro` |
 | `/sys/firmware/acpi/tables/data/CCEL` → `/ccel.bin` | boot event log | `ro` |
 | `/etc/tdx-attest.conf` | vsock QGS port | `ro` |
-| `/dev/tdx_guest` | TDX report / quote ioctl | device |
+| `/dev/tdx_guest` | TDX report ioctl | device |
 | `/dev/vsock` | host vsock transport for the QGS quote service | device |
 | `/sys/kernel/config/tsm/report` | alternative quote path on newer kernels | `rw` |
 | network | KMS egress | — |

@@ -235,8 +235,8 @@ First, create an application composition file that describes your application:
 - `--kms`: Enable Key Management Service for secrets
 - `--gateway`: Enable dstack-gateway for external access
 - `--local-key-provider`: Use local key provider
-- `--public-logs`: Make logs publicly accessible
-- `--public-sysinfo`: Make system info publicly accessible
+- `--public-logs`: Let the guest agent serve container logs on port 8090, to callers with the `guest:logs` [scope](./guest-api-auth.md#scopes)
+- `--public-sysinfo`: Let the guest agent serve system and GPU metrics on port 8090, to callers with the `guest:metrics` [scope](./guest-api-auth.md#scopes)
 - `--env-file`: File with environment variables to encrypt
 - `--env-spec`: Allow an environment variable, as `NAME`, or also constrain its value, as `NAME: SPEC`, e.g. `--env-spec 'PORT: int(1..=65535)'`; repeat for more variables. See [environment value specs](./security/cvm-boundaries.md#environment-value-specs). Variables of `--env-file` that no `--env-spec` names are allowed without a spec
 - `--no-instance-id`: Disable unique instance identification
@@ -441,7 +441,7 @@ EOF
   --port tcp:8443:443 \
   --gpu "0" --gpu "1" \
   --env-file ./production.env \
-  --kms-url http://kms-server:9000
+  --kms-url https://kms-server:9000
 ```
 
 ##### High-Performance ML Workload with All GPUs

@@ -17,7 +17,7 @@ Open the dstack-vmm webpage [http://localhost:9080](http://localhost:9080) (chan
 After the container is deployed, it should take some time to start the CVM and the containers. Time would vary depending on your workload.
 
 - **[Logs]**: Click this button to view the CVM logs and monitor container startup progress
-- **[Dashboard]**: Once the container is running, click this button to view container information and logs. (Note: This button is only visible when dstack-gateway is enabled. If disabled, you'll need to add a port mapping to port 8090 and allow the dashboard scopes in `[cvm.guest_agent_api]`; see [Guest Agent API access control](./guest-api-auth.md))
+- **[Board]**: Once the container is running, click this link to view container information and logs, as far as `[cvm.guest_agent_api]` grants the dashboard scopes to anonymous callers; see [Guest Agent API access control](./guest-api-auth.md). (Note: The link needs dstack-gateway. Without it, a click only shows an alert, and you'll need to add a port mapping to port 8090)
 
 <div align="center">
 <img src="./assets/guest-agent.png" alt="Guest Agent Dashboard" height="300">
@@ -104,13 +104,14 @@ For advanced compatibility with unmodified binaries that expect native Linux TEE
 
 ## Container Logs
 
-Container logs can be obtained from the CVM's `dashboard` page or by curl:
+If the app sets `public_logs` in `app-compose.json`, the guest agent serves container logs on port 8090 to callers with the `guest:logs` [scope](./guest-api-auth.md#scopes). A browser sends no token, so the log links on the CVM's `dashboard` page need that scope in the host's `anonymous_scopes`. With curl you can send a token:
 
 ```bash
-curl 'http://<appid>.<the domain you set for dstack-gateway>:9090/logs/<container name>?since=0&until=0&follow=true&text=true&timestamps=true&bare=true'
+curl -H 'Authorization: Bearer <token>' \
+  'https://<appid>-8090.<the domain you set for dstack-gateway>/logs/<container name>?since=0&until=0&follow=true&text=true&timestamps=true&bare=true'
 ```
 
-Replace `<appid>` and `<container name>` with actual values. Available parameters:
+Replace `<token>`, `<appid>` and `<container name>` with actual values. The answer is 401 without the scope and 404 without `public_logs`. Available parameters:
 
 | Parameter | Description |
 |-----------|-------------|

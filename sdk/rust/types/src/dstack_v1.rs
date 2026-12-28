@@ -299,6 +299,10 @@ pub const FORMAT_ON_DEMAND: &str = "nvidia-nvattest-collect-evidence-json-v1";
 /// The evidence record nvattest wrote at boot.
 pub const FORMAT_BOOTTIME: &str = "nvidia-nvattest-boottime-json-v1";
 
+/// The boot record of a PPCIe launch: a JSON object whose `gpu_output` and
+/// `nvswitch_output` are hex-encoded nvattest outputs.
+pub const FORMAT_BOOTTIME_PPCIE: &str = "nvidia-nvattest-boottime-ppcie-json-v1";
+
 /// One vendor's evidence.
 ///
 /// Shared by `attest_gpu` and `attest`'s boot-time evidence so a consumer
@@ -342,7 +346,7 @@ pub struct InfoResponse {
     #[serde(with = "hex::serde")]
     pub compose_hash: Vec<u8>,
     /// The app-compose document, exactly as deployed. Empty on the external
-    /// surface unless the app set `public_tcbinfo`.
+    /// surface when the app set `public_tcbinfo` to false.
     #[serde(default)]
     pub app_compose: String,
     /// App instance ID

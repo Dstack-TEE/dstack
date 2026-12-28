@@ -30,7 +30,10 @@ use serde_human_bytes as hex_bytes;
 use sha2::Digest as _;
 use tpm_qvl::verify::VerifiedReport as TpmVerifiedReport;
 
-/// A quote that failed content or signature checks. Retrying will not help.
+/// Marks a quote failure that a retry cannot fix, such as a report data mismatch
+/// (for SEV-SNP the library finds it, see [`map_snp_error`]) or runtime events
+/// that do not replay to the quoted register. A failure without this mark counts
+/// as retryable, a bad signature included: for TDX, `verify_tdx_quote` says why.
 ///
 /// `Display` and `source` delegate to the inner error, so wrapping a failure
 /// leaves its rendered message unchanged and avoids duplicating `"invalid quote"`
@@ -58,7 +61,7 @@ impl std::error::Error for QuoteVerdict {
     }
 }
 
-/// Mark a quote verification error as a content/signature verdict.
+/// Mark a quote verification error as a [`QuoteVerdict`].
 /// Existing verdicts are left unchanged.
 fn verdict(err: anyhow::Error) -> anyhow::Error {
     if quote_is_verdict(&err) {
@@ -81,8 +84,8 @@ fn validate_tdx_event_preimages(event_log: &[TdxEvent]) -> Result<()> {
     cc_eventlog::tdx::validate_v2_preimages(event_log).map_err(verdict)
 }
 
-/// Whether `err` is a quote content/signature verdict rather than a collateral
-/// or transport failure. Unknown errors are treated as retryable.
+/// Whether `err` is marked as a [`QuoteVerdict`]. Unmarked errors are treated as
+/// retryable.
 pub fn quote_is_verdict(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.downcast_ref::<QuoteVerdict>().is_some())
@@ -2869,6 +2872,67 @@ mod tests {
     }
 
     #[test]
+    fn validate_tcb_refuses_debug_seam_signer_and_service_td() {
+        /// The report types have no `Default`.
+        fn zeroed<T: Decode>() -> T {
+            T::decode(&mut &[0u8; 1024][..]).unwrap()
+        }
+
+        let quote = include_bytes!("../tests/tdx_quote.bin");
+        let collateral: dcap_qvl::QuoteCollateralV3 =
+            serde_json::from_slice(include_bytes!("../tests/tdx_quote_collateral.json")).unwrap();
+        let verified = dcap_qvl::verify::verify(quote, &collateral, 1_750_414_563).unwrap();
+        let refusal = |report| {
+            let report = TdxVerifiedReport {
+                report,
+                ..verified.clone()
+            };
+            validate_tcb(&report).err().map(|err| err.to_string())
+        };
+        let as_td15 = |base, mr_service_td| TDReport15 {
+            base,
+            mr_service_td,
+            ..zeroed()
+        };
+        let as_td15_ex = |base| dcap_qvl::quote::TDReport15Ex { base, ..zeroed() };
+
+        let clean = *verified.report.as_td10().unwrap();
+        let mut debug = clean;
+        debug.td_attributes[0] |= 0x01;
+        let mut seam_signer = clean;
+        seam_signer.mr_signer_seam[47] = 1;
+        for (td10, expected) in [
+            (clean, None),
+            (debug, Some("Debug mode is not allowed")),
+            (seam_signer, Some("Invalid mr signer seam")),
+        ] {
+            let td15 = as_td15(td10, [0; 48]);
+            for report in [
+                Report::TD10(td10),
+                Report::TD15(td15),
+                Report::TD15Ex(as_td15_ex(td15)),
+            ] {
+                assert_eq!(refusal(report).as_deref(), expected);
+            }
+        }
+
+        let mut service_td = [0; 48];
+        service_td[47] = 1;
+        let td15 = as_td15(clean, service_td);
+        for report in [Report::TD15(td15), Report::TD15Ex(as_td15_ex(td15))] {
+            assert_eq!(refusal(report).as_deref(), Some("Invalid mr service td"));
+        }
+
+        let mut enclave: EnclaveReport = zeroed();
+        assert_eq!(refusal(Report::SgxEnclave(enclave)), None);
+        enclave.attributes[0] |= 0x02;
+        assert_eq!(
+            refusal(Report::SgxEnclave(enclave)).as_deref(),
+            Some("Debug mode is not allowed")
+        );
+    }
+
+    #[test]
     fn app_info_defaults_missing_init_script_hashes() {
         let app_info: AppInfo = serde_json::from_value(serde_json::json!({
             "app_id": "",
@@ -3477,6 +3541,52 @@ mod tests {
             find_event_payloads(&events, "init-script-hash"),
             vec![vec![0x11; 32], vec![0x22; 32]]
         );
+    }
+
+    #[test]
+    fn app_info_reads_the_first_identity_events_before_system_ready() {
+        let names = ["app-id", "compose-hash", "instance-id", "key-provider"];
+        // The payloads of these events, which both copies of the decoder must read alike.
+        let identity = |runtime_events: Vec<RuntimeEvent>| {
+            let attestation = Attestation {
+                quote: AttestationQuote::DstackTdx(TdxQuote {
+                    quote: include_bytes!("../tests/tdx_quote.bin").to_vec(),
+                    event_log: Vec::new(),
+                }),
+                runtime_events,
+                ..dummy_tdx_attestation([0; 64])
+            };
+            let [v1, legacy] = [
+                attestation.clone().into_v1().decode_app_info(false),
+                attestation.decode_app_info(false),
+            ]
+            .map(|info| {
+                let info = info.unwrap();
+                [
+                    info.app_id,
+                    info.compose_hash,
+                    info.instance_id,
+                    info.key_provider_info,
+                ]
+            });
+            assert_eq!(v1, legacy);
+            legacy
+        };
+        let events = |run: &str| {
+            names.map(|name| v1_event(name.into(), format!("{name} {run}").into_bytes()))
+        };
+        let payloads = |run| events(run).map(|event| event.payload);
+        let missing = names.map(|_| Vec::<u8>::new());
+        let ready = [v1_event("system-ready".into(), Vec::new())];
+
+        let twice = [events("1"), events("2")].concat();
+        assert_eq!(identity(twice), payloads("1"));
+        // Events after system-ready are the application's own.
+        let later = [&events("1")[..], &ready, &events("2")].concat();
+        assert_eq!(identity(later), payloads("1"));
+        let only_later = [&ready[..], &events("2")].concat();
+        assert_eq!(identity(only_later), missing);
+        assert_eq!(identity(Vec::new()), missing);
     }
 
     #[test]

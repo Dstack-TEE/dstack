@@ -509,7 +509,8 @@ After replaying the log to the quote's RTMR3, decode the JSON payload of
 the boot-time GPU evidence bytes. Fetch those bytes by calling `/v1/Attest`
 with `include_boottime_gpu_evidence: true`: `AttestResponse.boottime_gpu_evidence`
 is a list of `GpuEvidenceBundle` (`{vendor, format, evidence}`); pick the one
-whose `format` is `nvidia-nvattest-boottime-json-v1`, hex-decode its `evidence`
+whose `format` is `nvidia-nvattest-boottime-json-v1`
+(`nvidia-nvattest-boottime-ppcie-json-v1` after a PPCIe launch), hex-decode its `evidence`
 field, and hash exactly those bytes — `SHA-256(hex_decode(bundle.evidence))`.
 Hash the decoded bytes as returned, not the JSON string and not a re-serialized
 form: the comparison is byte-exact, including any whitespace or trailing

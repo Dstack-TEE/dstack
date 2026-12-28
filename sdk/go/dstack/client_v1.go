@@ -75,6 +75,7 @@ type GpuEvidenceBundle struct {
 	// Vendor-specific evidence format and version. Known values:
 	//   `nvidia-nvattest-collect-evidence-json-v1`  fresh, from AttestGpu
 	//   `nvidia-nvattest-boottime-json-v1`          the record written at boot
+	//   `nvidia-nvattest-boottime-ppcie-json-v1`    the same for a PPCIe launch
 	Format string
 	// Opaque vendor-native evidence bytes, hex-encoded on the wire. Do not
 	// assume UTF-8 or JSON.

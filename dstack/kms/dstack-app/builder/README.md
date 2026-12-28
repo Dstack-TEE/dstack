@@ -78,8 +78,9 @@ docker buildx imagetools inspect ghcr.io/dstack-tee/dstack-kms:0.6.0 --format '{
 
 `deploy-to-vmm.sh` pins `KMS_IMAGE` by digest, and that digest feeds the compose
 hash registered on chain. Its default is still a 0.5.x Docker Hub digest matching
-`OS_IMAGE=dstack-0.5.16`; to deploy 0.6.0 or later, set `KMS_IMAGE` to the GHCR
-digest verified above.
+`OS_IMAGE=dstack-0.5.16`; to deploy 0.6.5 or later, set `KMS_IMAGE` to the GHCR
+digest verified above. For an older image, use `dstack-app` from its release: the
+compose files here have settings that it does not read.
 
 ## Image metadata
 

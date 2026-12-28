@@ -397,6 +397,10 @@ pub const DEFAULT_GPU_POLICY: &str = "{}";
 /// Path containing the complete output of the NVIDIA GPU attestation command.
 pub const GPU_ATTESTATION_OUTPUT: &str = "/run/nvidia-gpu-attestation/attestation.out";
 
+/// Path of the PPCIe boot record, which wraps the GPU and NVSwitch outputs of
+/// that command. Only present after a PPCIe launch.
+pub const PPCIE_ATTESTATION_OUTPUT: &str = "/run/nvidia-gpu-attestation/ppcie-attestation.out";
+
 /// Computes the SHA-256 digest of the JCS-canonicalized raw
 /// `requirements.gpu_policy` JSON value. An absent policy is equivalent to
 /// the default empty object.
@@ -453,8 +457,16 @@ impl GpuPolicy {
     }
 }
 
-/// Confidential-computing state of one GPU, as `dstack-gpu state` reports it to
+/// Host-reported GPU state, as `dstack-gpu state` reports it to
 /// `dstack-util setup`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GpuState {
+    /// Whether the system runs in multi-GPU Protected PCIe mode.
+    pub ppcie: bool,
+    pub devices: Vec<GpuDeviceState>,
+}
+
+/// Confidential-computing state of one GPU.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct GpuDeviceState {
     pub cc_enabled: bool,
@@ -586,9 +598,9 @@ impl Requirements {
 ///   treat as a line break. That is the log-forging that stripping `\n` was
 ///   meant to prevent.
 /// - The bidirectional formatting characters (`U+202A`..`U+202E`,
-///   `U+2066`..`U+2069`, `U+200E`, `U+200F`) and `U+FEFF`. `U+202E` reverses
-///   the rendering of everything after it, so an attacker controls how the
-///   rest of the line reads in a terminal without controlling its bytes.
+///   `U+2066`..`U+2069`, `U+200E`, `U+200F`, `U+061C`) and `U+FEFF`. `U+202E`
+///   reverses the rendering of everything after it, so an attacker controls how
+///   the rest of the line reads in a terminal without controlling its bytes.
 ///
 /// Truncation is by bytes, and it says so when it happens: a bound that
 /// silently cuts a reason is worse than a short one, because the reader cannot
@@ -619,6 +631,7 @@ fn is_unsafe_to_log(ch: char) -> bool {
             ch,
             '\u{2028}'
                 | '\u{2029}'
+                | '\u{061C}'
                 | '\u{200E}'
                 | '\u{200F}'
                 | '\u{202A}'..='\u{202E}'
@@ -1310,9 +1323,9 @@ pub struct SysConfig {
     /// nothing anonymous and no external issuers.
     ///
     /// Host-supplied, and deliberately not measured: it decides who may *ask*
-    /// the agent, never whether data may leave the TEE. Confidentiality stays
-    /// with the measured `public_logs`/`public_sysinfo`/`public_tcbinfo`
-    /// switches in app-compose, which a token here cannot widen.
+    /// the agent. Whether logs, sysinfo and the app-compose document are served
+    /// at all stays with the measured `public_logs`/`public_sysinfo`/
+    /// `public_tcbinfo` switches in app-compose, which a token here cannot widen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent_api: Option<GuestAgentApiConfig>,
     /// Launch ticket the guest presents to the KMS, which checks its hash
@@ -1541,8 +1554,9 @@ pub struct NumaNodeConfig {
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RootBusDevice {
-    /// Any single-function device other than a PCIe root port.
+    /// Any other single-function device, an empty PCIe root port included.
     Endpoint,
+    /// A PCIe root port with a device behind it.
     RootPort,
 }
 
@@ -1555,6 +1569,11 @@ pub struct VmConfig {
     #[serde(default)]
     pub memory_size: u64,
     // https://github.com/intel-staging/qemu-tdx/issues/1
+    /// Order in which QEMU adds and measures the firmware pages, which MRTD
+    /// depends on. The name says the opposite of what the value means and is kept
+    /// for compatibility: `true` is the two-pass order of Canonical's TDX builds of
+    /// QEMU 8.2 and 9.0, `false` the single-pass order of QEMU 9.1 and later. Unset
+    /// follows `qemu_version`, and is the single-pass order if that is unset too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qemu_single_pass_add_pages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1605,8 +1624,9 @@ pub struct VmConfig {
     pub hotplug_off: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// If true, shared files are provided via a second virtual disk (hd2)
-    /// If false (default), shared files are provided via 9p virtfs
+    /// How the host shares files with the guest: `9p` (virtfs), or `vhd` or
+    /// `vvfat` (a second virtual disk). Empty in configs that predate the
+    /// field, when it was always `9p`.
     #[serde(default)]
     pub host_share_mode: String,
     /// OVMF measurement layout declared by the OS image. When present, verifiers
@@ -2930,7 +2950,9 @@ mod log_sanitize_tests {
     /// what a reader sees without controlling the bytes.
     #[test]
     fn strips_bidi_overrides() {
-        for bidi in ['\u{202E}', '\u{202A}', '\u{2066}', '\u{200F}', '\u{FEFF}'] {
+        for bidi in [
+            '\u{202E}', '\u{202A}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{FEFF}',
+        ] {
             let out = sanitize_for_log(&format!("web{bidi}txet"), 512);
             assert!(!out.contains(bidi), "{bidi:?} survived: {out:?}");
         }

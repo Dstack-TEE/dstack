@@ -619,6 +619,10 @@ impl Marshal for TpmtPublicUnique {
 
 impl TpmtPublic {
     /// Create an RSA storage key template (SRK)
+    ///
+    /// Without noDA, each power loss after a use of the key counts as a failed
+    /// authorization, and a few of them lock the TPM. The key has an empty auth
+    /// value, so there is nothing for that protection to guard.
     pub fn rsa_storage_key() -> Self {
         Self {
             type_alg: TpmAlgId::Rsa,
@@ -628,6 +632,7 @@ impl TpmtPublic {
                 .with_fixed_parent()
                 .with_sensitive_data_origin()
                 .with_user_with_auth()
+                .with_no_da()
                 .with_restricted()
                 .with_decrypt(),
             auth_policy: Tpm2bDigest::empty(),
@@ -907,5 +912,16 @@ impl Marshal for TpmlDigestValues {
         for d in &self.digests {
             d.marshal(buf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_key_is_exempt_from_lockout() {
+        let attributes = TpmtPublic::rsa_storage_key().object_attributes.0;
+        assert_eq!(attributes, 0x0003_0472);
     }
 }

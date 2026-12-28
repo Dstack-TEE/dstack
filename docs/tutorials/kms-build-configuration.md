@@ -190,8 +190,10 @@ port = 9100
 cert_dir = "/var/lib/kms/certs"
 keyring_dir = "/var/lib/kms/keyring"
 subject_postfix = ".dstack"
+
 # Intel PCCS URL for TDX quote verification
-pccs_url = "https://pccs.phala.network/sgx/certification/v4"
+[core.attestation.urls]
+pccs = "https://pccs.phala.network"
 
 # Authentication API Configuration
 # Uses webhook to query Ethereum contract via auth-eth service
@@ -233,7 +235,7 @@ EOF
 | `[listeners.onboard]` | `address`, `port` | Plain-HTTP onboarding page (9100, before the KMS has keys) |
 | `[core]` | `cert_dir` | Directory for certificates |
 | `[core]` | `keyring_dir` | Directory for the root keys of every epoch (must be persistent) |
-| `[core]` | `pccs_url` | PCCS endpoint for quote verification |
+| `[core.attestation.urls]` | `pccs` | PCCS endpoint for quote verification |
 | `[core.auth_api]` | `url` | auth-eth webhook service URL |
 | `[core.onboard]` | `enabled` | Enable bootstrap/onboard mode |
 
@@ -438,7 +440,9 @@ port = 9100
 cert_dir = "/var/lib/kms/certs"
 keyring_dir = "/var/lib/kms/keyring"
 subject_postfix = ".dstack"
-pccs_url = "https://pccs.phala.network/sgx/certification/v4"
+
+[core.attestation.urls]
+pccs = "https://pccs.phala.network"
 
 # OS Image Verification
 # KMS downloads OS images to compute expected TDX measurements

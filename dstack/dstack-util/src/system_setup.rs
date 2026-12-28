@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Display,
     io::Write as _,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::Deref,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use dstack_attest::{default_verifier, emit_runtime_event, set_runtime_event_version};
 use dstack_kms_rpc as rpc;
 use dstack_types::{
@@ -25,11 +25,12 @@ use dstack_types::{
         HOST_SHARED_DIR_NAME, INSTANCE_INFO, SEALED_ENV, SYS_CONFIG, USER_CONFIG,
     },
     GpuPolicy, InstanceInfo, KeyProvider, KeyProviderInfo, GPU_ATTESTATION_OUTPUT,
+    PPCIE_ATTESTATION_OUTPUT,
 };
 use fs_err as fs;
 use luks::{
-    is_luks_header_area_blank, load_luks_header, sync_luks_epochs, write_luks_epochs,
-    LUKS_INITIALIZING_LABEL, PAYLOAD_OFFSET,
+    is_luks_header_area_blank, load_luks_header, luks_format_command, sync_luks_epochs,
+    write_luks_epochs,
 };
 use ra_rpc::{
     client::{RaClient, RaClientConfig},
@@ -165,9 +166,7 @@ struct DstackOptions {
     storage_discard: bool,
 }
 
-fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
-    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
-
+fn parse_dstack_cmdline(cmdline: &str) -> Result<DstackOptions> {
     let mut options = DstackOptions {
         storage_encrypted: true, // Default to encryption enabled
         storage_fs: FsType::Zfs, // Default to ZFS
@@ -187,7 +186,12 @@ fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
             options.storage_fs = value.parse().context("Failed to parse dstack.storage_fs")?;
         }
     }
+    Ok(options)
+}
 
+fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
+    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
+    let mut options = parse_dstack_cmdline(&cmdline)?;
     if let Some(fs) = &shared.app_compose.storage_fs {
         options.storage_fs = fs.parse().context("Failed to parse storage_fs")?;
     }
@@ -282,7 +286,7 @@ impl HostShared {
         let sys_config = deserialize_json_file(host_shared_dir.sys_config_file())?;
         let app_compose = deserialize_json_file(host_shared_dir.app_compose_file())?;
         let instance_info_file = host_shared_dir.instance_info_file();
-        let instance_info = if instance_info_file.exists() {
+        let instance_info = if fs::exists(&instance_info_file)? {
             deserialize_json_file(instance_info_file)?
         } else {
             InstanceInfo::default()
@@ -304,13 +308,22 @@ impl HostShared {
     }
 
     fn copy(host_shared_dir: &Path, host_shared_copy_dir: &Path) -> Result<HostShared> {
+        info!("Mounting host-shared");
+        mount_host_shared(host_shared_dir)?;
+        Self::copy_files(host_shared_dir, host_shared_copy_dir)?;
+        info!("Unmounting host-shared");
+        unmount_host_shared(host_shared_dir)?;
+        HostShared::load(host_shared_copy_dir)
+    }
+
+    fn copy_files(host_shared_dir: &Path, host_shared_copy_dir: &Path) -> Result<()> {
         const SZ_1KB: u64 = 1024;
         const SZ_1MB: u64 = 1024 * SZ_1KB;
 
         let copy = |src: &str, max_size: u64, ignore_missing: bool| -> Result<()> {
             let src_path = host_shared_dir.join(src);
             let dst_path = host_shared_copy_dir.join(src);
-            if !src_path.exists() {
+            if !fs::exists(&src_path)? {
                 if ignore_missing {
                     return Ok(());
                 }
@@ -337,9 +350,6 @@ impl HostShared {
             }
             Ok(())
         };
-        info!("Mounting host-shared");
-        mount_host_shared(host_shared_dir)?;
-
         cmd! {
             mkdir -p $host_shared_copy_dir;
             info "Copying host-shared files";
@@ -358,9 +368,7 @@ impl HostShared {
             copy(ENCRYPTED_ENV, SZ_1KB * 256, true)?;
         }
         copy(USER_CONFIG, SZ_1MB * 50, true)?;
-        info!("Unmounting host-shared");
-        unmount_host_shared(host_shared_dir)?;
-        HostShared::load(host_shared_copy_dir)
+        Ok(())
     }
 }
 
@@ -519,6 +527,16 @@ fn wireguard_endpoint_hosts(config: &str) -> Result<Vec<String>> {
                 .context("invalid WireGuard endpoint")
         })
         .collect()
+}
+
+/// The packet filters that take a WireGuard endpoint host as a source. A name
+/// goes to both, because `wg` may pick an address of either family for it.
+fn wireguard_endpoint_filters(host: &str) -> &'static [&'static str] {
+    match host.parse() {
+        Ok(IpAddr::V4(_)) => &["iptables"],
+        Ok(IpAddr::V6(_)) => &["ip6tables"],
+        Err(_) => &["iptables", "ip6tables"],
+    }
 }
 
 // The gateway's WireGuard fields are rendered into a wg-quick config, and
@@ -1085,14 +1103,26 @@ impl<'a> GatewayContext<'a> {
             cmd!(ignore iptables -w $xtables_wait -F DSTACK_WG 2>/dev/null)?;
             cmd!(ignore iptables -w $xtables_wait -X DSTACK_WG 2>/dev/null)?;
         }
-        cmd!(ignore iptables -w $xtables_wait -N $chain 2>/dev/null)?;
-        cmd!(iptables -w $xtables_wait -F $chain)?;
-        cmd!(ignore iptables -w $xtables_wait -D INPUT -p udp --dport $listen_port -j $chain 2>/dev/null)?;
-        cmd!(iptables -w $xtables_wait -I INPUT -p udp --dport $listen_port -j $chain)?;
-        for endpoint_host in endpoint_hosts {
-            cmd!(iptables -w $xtables_wait -A $chain -s $endpoint_host -j ACCEPT)?;
+        for iptables in ["iptables", "ip6tables"] {
+            cmd!(ignore $iptables -w $xtables_wait -N $chain 2>/dev/null)?;
+            cmd!($iptables -w $xtables_wait -F $chain)?;
+            cmd!(ignore $iptables -w $xtables_wait -D INPUT -p udp --dport $listen_port -j $chain 2>/dev/null)?;
+            cmd!($iptables -w $xtables_wait -I INPUT -p udp --dport $listen_port -j $chain)?;
         }
-        cmd!(iptables -w $xtables_wait -A $chain -j DROP)?;
+        for endpoint_host in endpoint_hosts {
+            // One filter is enough: a name can have addresses of one family only.
+            let mut admitted = false;
+            for iptables in wireguard_endpoint_filters(endpoint_host) {
+                admitted |=
+                    cmd!($iptables -w $xtables_wait -A $chain -s $endpoint_host -j ACCEPT).is_ok();
+            }
+            if !admitted {
+                bail!("failed to admit WireGuard endpoint host {endpoint_host}");
+            }
+        }
+        for iptables in ["iptables", "ip6tables"] {
+            cmd!($iptables -w $xtables_wait -A $chain -j DROP)?;
+        }
         info!(%interface, "starting WireGuard");
         cmd!(wg-quick up $interface)?;
         Ok(())
@@ -1379,11 +1409,11 @@ fn verify_health_check_requirement(app_compose: &AppCompose) -> Result<()> {
 
 /// NTS fixes the absolute time; only a TSC the host cannot move keeps it
 /// between syncs.
-fn verify_secure_clock(platform: TeeVariant) -> Result<()> {
+fn verify_secure_clock(platform: TeeVariant, sysfs: &Path) -> Result<()> {
     match platform {
         TeeVariant::DstackTdx | TeeVariant::DstackGcpTdx => {}
         TeeVariant::DstackAmdSevSnp => {
-            let secure_tsc = fs::read_to_string("/sys/devices/system/cpu/sev/secure_tsc")
+            let secure_tsc = fs::read_to_string(sysfs.join("devices/system/cpu/sev/secure_tsc"))
                 .context("failed to read amd sev-snp Secure TSC status")?;
             if secure_tsc.trim() != "1" {
                 bail!("secure_time requires amd sev-snp Secure TSC, which the host did not enable");
@@ -1393,9 +1423,10 @@ fn verify_secure_clock(platform: TeeVariant) -> Result<()> {
             bail!("secure_time is not supported on AWS")
         }
     }
-    let clocksource =
-        fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
-            .context("failed to read the current clocksource")?;
+    let clocksource = fs::read_to_string(
+        sysfs.join("devices/system/clocksource/clocksource0/current_clocksource"),
+    )
+    .context("failed to read the current clocksource")?;
     if clocksource.trim() != "tsc" {
         bail!(
             "secure_time requires the tsc clocksource, found {}",
@@ -1544,7 +1575,7 @@ async fn do_sys_setup(stage0: Stage0<'_>) -> Result<()> {
     verify_app_compose_policy(&stage0.shared).context("Failed to verify app-compose policy")?;
     if stage0.shared.app_compose.secure_time {
         let platform = detect_tee_variant().context("secure_time requires a TEE platform")?;
-        verify_secure_clock(platform)?;
+        verify_secure_clock(platform, Path::new("/sys"))?;
         info!("Waiting for the system time to be synchronized");
         cmd! {
             chronyc waitsync 30 0.1 0 5;
@@ -1571,11 +1602,16 @@ mod gpu {
 
     const DSTACK_GPU: &str = "/usr/bin/dstack-gpu";
     const EVENT_VERSION: u32 = 3;
+    const PPCIE_EVENT_VERSION: u32 = 4;
+    const PPCIE_GPUS: usize = 8;
+    const PPCIE_SWITCHES: usize = 4;
+    /// Signed `SWITCH_LOCK_STATUS` value of a locked NVSwitch.
+    const SWITCH_LOCKED: u64 = 1;
     const POLICY_ENTRYPOINT: &str = "data.policy.nv_match";
     /// Bound Rego evaluation so a runaway application policy cannot hang boot.
     const POLICY_TIMEOUT: Duration = Duration::from_secs(10);
 
-    use dstack_types::GpuDeviceState;
+    use dstack_types::{GpuDeviceState, GpuState};
     use lspci::sysfs::GpuInventory;
 
     #[derive(Debug, Serialize)]
@@ -1591,10 +1627,13 @@ mod gpu {
     }
 
     pub(super) struct GpuAttestationResult {
+        /// GPU claims only: the application Rego input.
         claims: Vec<Value>,
-        parsed_claims: Vec<NvidiaGpuClaim>,
+        /// Every appraised device: the GPUs, then any NVSwitches.
+        parsed_claims: Vec<NvidiaClaim>,
         output: Vec<u8>,
         devices: u32,
+        ppcie: bool,
     }
 
     impl GpuAttestationResult {
@@ -1613,15 +1652,22 @@ mod gpu {
                 NvidiaGpuDebugStatus::Disabled
             };
             let secboot = self.parsed_claims.iter().all(|claim| claim.secboot);
-            attestation_event(&self.output, self.devices, devtools, dbgstat, secboot)
+            attestation_event(
+                &self.output,
+                self.devices,
+                devtools,
+                dbgstat,
+                secboot,
+                self.ppcie,
+            )
         }
 
         pub(super) fn verify_claim_policy(
             &self,
-            devices: &[GpuDeviceState],
+            state: &GpuState,
             policy: &GpuPolicy,
         ) -> Result<()> {
-            verify_claim_policy(&self.parsed_claims, devices, policy)
+            verify_claim_policy(&self.parsed_claims, &state.devices, policy, state.ppcie)
         }
     }
 
@@ -1631,16 +1677,63 @@ mod gpu {
         claims: Vec<Value>,
     }
 
+    /// One appraised GPU or NVSwitch. Every field is derived by nvattest from
+    /// the device-signed report; the host-reported NVML/NSCQ state is not.
     #[derive(Debug, Deserialize)]
-    struct NvidiaGpuClaim {
+    struct NvidiaClaim {
         #[serde(rename = "x-nvidia-device-type")]
         device_type: String,
         eat_nonce: String,
-        #[serde(rename = "x-nvidia-gpu-attestation-report-nonce-match")]
+        #[serde(
+            rename = "x-nvidia-gpu-attestation-report-nonce-match",
+            alias = "x-nvidia-switch-attestation-report-nonce-match"
+        )]
         nonce_match: bool,
         measres: String,
         secboot: bool,
         dbgstat: NvidiaGpuDebugStatus,
+        #[serde(default)]
+        ueid: String,
+        /// GPU mode from the signed `FEATURE_FLAG`; absent on old firmware.
+        #[serde(rename = "x-nvidia-gpu-mode")]
+        mode: Option<String>,
+        #[serde(rename = "x-nvidia-switch-pdi")]
+        pdi: Option<String>,
+        /// The PDIs of the devices on the other side of the fabric.
+        #[serde(
+            default,
+            rename = "x-nvidia-gpu-switch-pdis",
+            alias = "x-nvidia-switch-gpu-pdis"
+        )]
+        peer_pdis: Vec<String>,
+        #[serde(rename = "x-dstack-switch-lock-status")]
+        lock_status: Option<u64>,
+    }
+
+    impl NvidiaClaim {
+        fn verify(&self, policy: &GpuPolicy, ppcie: bool) -> Result<()> {
+            ensure!(self.measres == "success", "unsuccessful measurements");
+            ensure!(
+                policy.allow_insecure_boot || self.secboot,
+                "secure boot is not asserted"
+            );
+            ensure!(
+                policy.allow_debug || self.dbgstat == NvidiaGpuDebugStatus::Disabled,
+                "debug mode is not disabled"
+            );
+            if self.device_type == "gpu" {
+                // CC modes are single- and multi-GPU passthrough. Firmware
+                // without the feature flag predates PPCIe and is CC-only.
+                let mode = self.mode.as_deref();
+                let expected = if ppcie {
+                    mode == Some("ppcie")
+                } else {
+                    matches!(mode, None | Some("spt" | "mpt"))
+                };
+                ensure!(expected, "unexpected signed GPU mode {mode:?}");
+            }
+            Ok(())
+        }
     }
 
     #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -1652,7 +1745,7 @@ mod gpu {
 
     struct ValidatedClaims {
         raw: Vec<Value>,
-        parsed: Vec<NvidiaGpuClaim>,
+        parsed: Vec<NvidiaClaim>,
     }
 
     /// Count passed-through display-class GPUs through sysfs so devices which
@@ -1693,8 +1786,8 @@ mod gpu {
         Ok(output.stdout)
     }
 
-    /// Read the CC and DevTools state of every expected GPU.
-    pub(super) async fn query_gpu_state(expected_devices: u32) -> Result<Vec<GpuDeviceState>> {
+    /// Read the PPCIe mode and the CC and DevTools state of every expected GPU.
+    pub(super) async fn query_gpu_state(expected_devices: u32) -> Result<GpuState> {
         let stdout = run_dstack_gpu("state", expected_devices).await?;
         serde_json::from_slice(&stdout).context("failed to parse dstack-gpu state output")
     }
@@ -1709,7 +1802,8 @@ mod gpu {
     fn validate_attestation_output(
         stdout: &[u8],
         nonce: &str,
-        expected_devices: u32,
+        device_type: &str,
+        expected_devices: usize,
     ) -> Result<ValidatedClaims> {
         let output: NvattestOutput =
             serde_json::from_slice(stdout).context("failed to parse nvattest JSON output")?;
@@ -1719,21 +1813,21 @@ mod gpu {
                 output.result_code
             );
         }
-        if output.claims.len() != expected_devices as usize {
+        if output.claims.len() != expected_devices {
             bail!(
-                "gpu attestation count mismatch: expected {expected_devices}, got {}",
+                "{device_type} attestation count mismatch: expected {expected_devices}, got {}",
                 output.claims.len()
             );
         }
         let mut parsed_claims = Vec::with_capacity(output.claims.len());
         for (index, claim) in output.claims.iter().enumerate() {
-            let claim: NvidiaGpuClaim = serde_json::from_value(claim.clone())
-                .with_context(|| format!("invalid GPU claim at index {index}"))?;
-            if claim.device_type != "gpu" {
-                bail!("gpu claim at index {index} has an invalid device type");
+            let claim: NvidiaClaim = serde_json::from_value(claim.clone())
+                .with_context(|| format!("invalid {device_type} claim at index {index}"))?;
+            if claim.device_type != device_type {
+                bail!("{device_type} claim at index {index} has an invalid device type");
             }
             if claim.eat_nonce != nonce || !claim.nonce_match {
-                bail!("gpu claim at index {index} has an invalid nonce");
+                bail!("{device_type} claim at index {index} has an invalid nonce");
             }
             parsed_claims.push(claim);
         }
@@ -1744,19 +1838,23 @@ mod gpu {
     }
 
     fn verify_claim_policy(
-        claims: &[NvidiaGpuClaim],
+        claims: &[NvidiaClaim],
         devices: &[GpuDeviceState],
         policy: &GpuPolicy,
+        ppcie: bool,
     ) -> Result<()> {
-        if devices.len() != claims.len() {
+        let gpus = claims
+            .iter()
+            .filter(|claim| claim.device_type == "gpu")
+            .count();
+        if devices.len() != gpus {
             bail!(
-                "gpu state count mismatch: expected {}, got {}",
-                claims.len(),
+                "gpu state count mismatch: expected {gpus}, got {}",
                 devices.len()
             );
         }
         for (index, device) in devices.iter().enumerate() {
-            if !device.cc_enabled {
+            if !ppcie && !device.cc_enabled {
                 bail!("gpu at index {index} does not enable confidential compute mode");
             }
             if device.devtools && !policy.allow_devtools {
@@ -1764,15 +1862,9 @@ mod gpu {
             }
         }
         for (index, claim) in claims.iter().enumerate() {
-            if claim.measres != "success" {
-                bail!("gpu claim at index {index} has unsuccessful measurements");
-            }
-            if !policy.allow_insecure_boot && !claim.secboot {
-                bail!("gpu claim at index {index} does not assert secure boot");
-            }
-            if !policy.allow_debug && claim.dbgstat != NvidiaGpuDebugStatus::Disabled {
-                bail!("gpu claim at index {index} does not disable debug mode");
-            }
+            claim.verify(policy, ppcie).with_context(|| {
+                format!("{} claim at index {index} rejected", claim.device_type)
+            })?;
         }
         Ok(())
     }
@@ -1783,18 +1875,76 @@ mod gpu {
         devtools: bool,
         dbgstat: NvidiaGpuDebugStatus,
         secboot: bool,
+        ppcie: bool,
     ) -> Result<Vec<u8>> {
         let event = GpuAttestationEvent {
-            version: EVENT_VERSION,
+            version: if ppcie {
+                PPCIE_EVENT_VERSION
+            } else {
+                EVENT_VERSION
+            },
             provider: "nvidia",
             devices,
-            cc_mode: "on",
+            cc_mode: if ppcie { "ppcie" } else { "on" },
             devtools,
             dbgstat,
             secboot,
             evidence_sha256: hex::encode(sha256(stdout)),
         };
         serde_json::to_vec(&event).context("failed to serialize GPU attestation event")
+    }
+
+    /// Check the PPCIe fabric from signed claims: every NVSwitch is locked,
+    /// and the GPUs and NVSwitches each report exactly the other set.
+    fn verify_fabric(gpus: &[NvidiaClaim], switches: &[NvidiaClaim]) -> Result<()> {
+        let mut switch_pdis = BTreeSet::new();
+        for switch in switches {
+            ensure!(
+                switch.lock_status == Some(SWITCH_LOCKED),
+                "NVSwitch is not locked (signed lock status {:?})",
+                switch.lock_status
+            );
+            let pdi = switch
+                .pdi
+                .as_deref()
+                .and_then(normalize_pdi)
+                .context("NVSwitch has no PDI")?;
+            ensure!(switch_pdis.insert(pdi), "duplicate NVSwitch PDI");
+        }
+        let gpu_pdis = switches
+            .first()
+            .map(|switch| topology_pdis(&switch.peer_pdis))
+            .unwrap_or_default();
+        ensure!(
+            gpu_pdis.len() == PPCIE_GPUS
+                && switches
+                    .iter()
+                    .all(|switch| topology_pdis(&switch.peer_pdis) == gpu_pdis),
+            "NVSwitches do not report the same full GPU set"
+        );
+        let mut ueids = BTreeSet::new();
+        for gpu in gpus {
+            ensure!(
+                !gpu.ueid.is_empty() && ueids.insert(&gpu.ueid),
+                "missing or duplicate GPU identity"
+            );
+            ensure!(
+                topology_pdis(&gpu.peer_pdis) == switch_pdis,
+                "GPU does not report the attested NVSwitch set"
+            );
+        }
+        Ok(())
+    }
+
+    /// An all-zero PDI marks an unpopulated topology slot.
+    fn normalize_pdi(pdi: &str) -> Option<String> {
+        pdi.bytes()
+            .any(|b| b != b'0')
+            .then(|| pdi.to_ascii_uppercase())
+    }
+
+    fn topology_pdis(pdis: &[String]) -> BTreeSet<String> {
+        pdis.iter().filter_map(|pdi| normalize_pdi(pdi)).collect()
     }
 
     /// Run local GPU attestation via nvattest with a fresh evidence nonce. If
@@ -1804,10 +1954,14 @@ mod gpu {
     /// evidence nonce remains mandatory and is checked below.
     pub(super) async fn attest_gpu(
         expected_devices: u32,
+        ppcie: bool,
         proxy_url: Option<&str>,
     ) -> Result<GpuAttestationResult> {
         if !nvattest::available() {
             bail!("nvattest is not available in this image");
+        }
+        if ppcie && expected_devices as usize != PPCIE_GPUS {
+            bail!("PPCIe requires {PPCIE_GPUS} GPUs, found {expected_devices}");
         }
         // Certificate/OCSP validation needs a sane clock even when
         // secure_time is off; give chrony up to 30s to sync before attesting.
@@ -1815,18 +1969,42 @@ mod gpu {
             warn!("system clock not synchronized: {err:?}");
         }
         let nonce: [u8; nvattest::NONCE_LEN] = rand::thread_rng().gen();
-        let (nonce, output) = nvattest::run(&nonce, proxy_url, nvattest::DEFAULT_TIMEOUT).await?;
+        let run = |device| nvattest::run(device, &nonce, proxy_url, nvattest::DEFAULT_TIMEOUT);
+        let (nonce_hex, output) = run("gpu").await?;
         // Persist before judging the exit status: a failed appraisal is exactly
         // when the evidence is worth having on disk.
-        save_attestation_output(&output.stdout).context("failed to save GPU attestation output")?;
+        save_attestation_output(GPU_ATTESTATION_OUTPUT, &output.stdout)
+            .context("failed to save GPU attestation output")?;
         nvattest::check_status(&output)?;
-        let claims = validate_attestation_output(&output.stdout, &nonce, expected_devices)?;
-        Ok(GpuAttestationResult {
-            claims: claims.raw,
-            parsed_claims: claims.parsed,
+        let gpus = validate_attestation_output(
+            &output.stdout,
+            &nonce_hex,
+            "gpu",
+            expected_devices as usize,
+        )?;
+        let mut result = GpuAttestationResult {
+            claims: gpus.raw,
+            parsed_claims: gpus.parsed,
             output: output.stdout,
             devices: expected_devices,
-        })
+            ppcie,
+        };
+        if !ppcie {
+            return Ok(result);
+        }
+        let (_, switches) = run("nvswitch").await?;
+        result.output = serde_json::to_vec(&serde_json::json!({
+            "gpu_output": hex::encode(&result.output),
+            "nvswitch_output": hex::encode(&switches.stdout),
+        }))?;
+        save_attestation_output(PPCIE_ATTESTATION_OUTPUT, &result.output)
+            .context("failed to save PPCIe attestation output")?;
+        nvattest::check_status(&switches)?;
+        let switches =
+            validate_attestation_output(&switches.stdout, &nonce_hex, "nvswitch", PPCIE_SWITCHES)?;
+        verify_fabric(&result.parsed_claims, &switches.parsed)?;
+        result.parsed_claims.extend(switches.parsed);
+        Ok(result)
     }
 
     pub(super) fn measure_gpu_policy(compose_path: &Path) -> Result<[u8; 32]> {
@@ -1878,12 +2056,12 @@ mod gpu {
         Ok(())
     }
 
-    fn save_attestation_output(stdout: &[u8]) -> Result<()> {
-        let output_path = Path::new(GPU_ATTESTATION_OUTPUT);
+    fn save_attestation_output(path: &str, output: &[u8]) -> Result<()> {
+        let output_path = Path::new(path);
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        safe_write(output_path, stdout)?;
+        safe_write(output_path, output)?;
         fs::set_permissions(
             output_path,
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
@@ -1982,27 +2160,32 @@ mod gpu {
         fn basic_policy_requires_cc_and_rejects_devtools_by_default() {
             let nonce = "44".repeat(32);
             let output = nvattest_output(&nonce, 1);
-            let claims = validate_attestation_output(&output, &nonce, 1).unwrap();
+            let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
             let production = [GpuDeviceState {
                 cc_enabled: true,
                 devtools: false,
             }];
-            verify_claim_policy(&claims.parsed, &production, &GpuPolicy::default()).unwrap();
-            assert!(verify_claim_policy(&claims.parsed, &[], &GpuPolicy::default()).is_err());
+            verify_claim_policy(&claims.parsed, &production, &GpuPolicy::default(), false).unwrap();
+            assert!(
+                verify_claim_policy(&claims.parsed, &[], &GpuPolicy::default(), false).is_err()
+            );
 
             let non_cc = [GpuDeviceState {
                 cc_enabled: false,
                 devtools: false,
             }];
-            let err =
-                verify_claim_policy(&claims.parsed, &non_cc, &GpuPolicy::default()).unwrap_err();
+            let err = verify_claim_policy(&claims.parsed, &non_cc, &GpuPolicy::default(), false)
+                .unwrap_err();
             assert!(err.to_string().contains("confidential compute mode"));
 
             let devtools = [GpuDeviceState {
                 cc_enabled: true,
                 devtools: true,
             }];
-            assert!(verify_claim_policy(&claims.parsed, &devtools, &GpuPolicy::default()).is_err());
+            assert!(
+                verify_claim_policy(&claims.parsed, &devtools, &GpuPolicy::default(), false)
+                    .is_err()
+            );
             verify_claim_policy(
                 &claims.parsed,
                 &devtools,
@@ -2010,48 +2193,170 @@ mod gpu {
                     allow_devtools: true,
                     ..Default::default()
                 },
+                false,
             )
             .unwrap();
+        }
+
+        #[test]
+        fn ppcie_requires_signed_mode_locked_switches_and_matching_topology() {
+            use serde_json::json;
+
+            let nonce = "55".repeat(32);
+            let switch_pdis = (1..=4).map(|id| format!("{id:016X}")).collect::<Vec<_>>();
+            let gpu_pdis = (1..=8).map(|id| format!("{id:016X}")).collect::<Vec<_>>();
+            let mut gpus: Value = serde_json::from_slice(&nvattest_output(&nonce, 8)).unwrap();
+            for (id, gpu) in gpus["claims"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                gpu["ueid"] = json!(id.to_string());
+                gpu["x-nvidia-gpu-mode"] = json!("ppcie");
+                gpu["x-nvidia-gpu-switch-pdis"] = json!(switch_pdis);
+            }
+            let switch_claims = switch_pdis
+                .iter()
+                .map(|pdi| {
+                    json!({
+                        "x-nvidia-device-type": "nvswitch",
+                        "eat_nonce": nonce,
+                        "x-nvidia-switch-attestation-report-nonce-match": true,
+                        "measres": "success",
+                        "secboot": true,
+                        "dbgstat": "disabled",
+                        "x-dstack-switch-lock-status": 1,
+                        "x-nvidia-switch-pdi": pdi,
+                        "x-nvidia-switch-gpu-pdis": gpu_pdis,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let switches = json!({"result_code": 0, "claims": switch_claims});
+            let cc_off = [GpuDeviceState {
+                cc_enabled: false,
+                devtools: false,
+            }; PPCIE_GPUS];
+            let appraise = |gpus: &Value, switches: &Value| -> Result<()> {
+                let gpus =
+                    validate_attestation_output(&serde_json::to_vec(gpus)?, &nonce, "gpu", 8)?;
+                let switches = validate_attestation_output(
+                    &serde_json::to_vec(switches)?,
+                    &nonce,
+                    "nvswitch",
+                    PPCIE_SWITCHES,
+                )?;
+                verify_fabric(&gpus.parsed, &switches.parsed)?;
+                let claims = gpus
+                    .parsed
+                    .into_iter()
+                    .chain(switches.parsed)
+                    .collect::<Vec<_>>();
+                verify_claim_policy(&claims, &cc_off, &GpuPolicy::default(), true)
+            };
+            appraise(&gpus, &switches).unwrap();
+
+            for (key, value) in [
+                ("x-dstack-switch-lock-status", json!(0)),
+                ("x-dstack-switch-lock-status", Value::Null),
+                ("eat_nonce", json!("stale")),
+                ("measres", json!("fail")),
+                ("x-nvidia-switch-pdi", json!(switch_pdis[1])),
+                ("x-nvidia-switch-gpu-pdis", json!(gpu_pdis[1..])),
+            ] {
+                let mut invalid = switches.clone();
+                invalid["claims"][0][key] = value;
+                assert!(
+                    appraise(&gpus, &invalid).is_err(),
+                    "accepted NVSwitch {key}"
+                );
+            }
+            for (key, value) in [
+                ("x-nvidia-gpu-mode", json!("spt")),
+                ("x-nvidia-gpu-mode", Value::Null),
+                ("ueid", json!("1")),
+                ("x-nvidia-gpu-switch-pdis", json!(switch_pdis[1..])),
+            ] {
+                let mut invalid = gpus.clone();
+                invalid["claims"][0][key] = value;
+                assert!(appraise(&invalid, &switches).is_err(), "accepted GPU {key}");
+            }
+            let mut missing_switch = switches.clone();
+            missing_switch["claims"].as_array_mut().unwrap().pop();
+            assert!(appraise(&gpus, &missing_switch).is_err());
+        }
+
+        #[test]
+        fn cc_launch_rejects_a_gpu_signing_another_mode() {
+            let nonce = "66".repeat(32);
+            let devices = [GpuDeviceState {
+                cc_enabled: true,
+                devtools: false,
+            }];
+            for (mode, accepted) in [
+                (Value::Null, true),
+                (serde_json::json!("spt"), true),
+                (serde_json::json!("mpt"), true),
+                (serde_json::json!("ppcie"), false),
+                (serde_json::json!("invalid"), false),
+            ] {
+                let mut output: Value =
+                    serde_json::from_slice(&nvattest_output(&nonce, 1)).unwrap();
+                output["claims"][0]["x-nvidia-gpu-mode"] = mode;
+                let output = serde_json::to_vec(&output).unwrap();
+                let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
+                let result =
+                    verify_claim_policy(&claims.parsed, &devices, &GpuPolicy::default(), false);
+                assert_eq!(result.is_ok(), accepted);
+            }
         }
 
         #[test]
         fn nvattest_output_requires_every_expected_gpu_and_fresh_nonce() {
             let nonce = "11".repeat(32);
             let valid = nvattest_output(&nonce, 2);
-            validate_attestation_output(&valid, &nonce, 2).unwrap();
-            assert!(validate_attestation_output(&valid, &nonce, 1).is_err());
+            validate_attestation_output(&valid, &nonce, "gpu", 2).unwrap();
+            assert!(validate_attestation_output(&valid, &nonce, "gpu", 1).is_err());
 
             let mut invalid: Value = serde_json::from_slice(&valid).unwrap();
             invalid["claims"][1]["eat_nonce"] = Value::String("stale".to_string());
-            assert!(
-                validate_attestation_output(&serde_json::to_vec(&invalid).unwrap(), &nonce, 2)
-                    .is_err()
-            );
+            assert!(validate_attestation_output(
+                &serde_json::to_vec(&invalid).unwrap(),
+                &nonce,
+                "gpu",
+                2
+            )
+            .is_err());
 
             // Basic claim settings are enforced after structural validation.
             let mut extra_claims: Value = serde_json::from_slice(&valid).unwrap();
             extra_claims["claims"][0]["dbgstat"] = Value::String("enabled".to_string());
-            validate_attestation_output(&serde_json::to_vec(&extra_claims).unwrap(), &nonce, 2)
-                .unwrap();
+            validate_attestation_output(
+                &serde_json::to_vec(&extra_claims).unwrap(),
+                &nonce,
+                "gpu",
+                2,
+            )
+            .unwrap();
         }
 
         #[test]
         fn basic_claim_policy_is_fail_closed_and_honors_opt_ins() {
             let nonce = "33".repeat(32);
             let output = nvattest_output(&nonce, 1);
-            let claims = validate_attestation_output(&output, &nonce, 1).unwrap();
+            let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
             let devices = [GpuDeviceState {
                 cc_enabled: true,
                 devtools: false,
             }];
-            verify_claim_policy(&claims.parsed, &devices, &GpuPolicy::default()).unwrap();
+            verify_claim_policy(&claims.parsed, &devices, &GpuPolicy::default(), false).unwrap();
 
             let with_policy = |name: &str, value: Value, policy: &GpuPolicy| {
                 let mut output: Value = serde_json::from_slice(&output).unwrap();
                 output["claims"][0][name] = value;
                 let output = serde_json::to_vec(&output).unwrap();
-                let claims = validate_attestation_output(&output, &nonce, 1).unwrap();
-                verify_claim_policy(&claims.parsed, &devices, policy)
+                let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
+                verify_claim_policy(&claims.parsed, &devices, policy, false)
             };
 
             assert!(with_policy("secboot", Value::Bool(false), &GpuPolicy::default()).is_err());
@@ -2086,7 +2391,8 @@ mod gpu {
             assert!(validate_attestation_output(
                 &serde_json::to_vec(&unknown_debug).unwrap(),
                 &nonce,
-                1,
+                "gpu",
+                1
             )
             .is_err());
 
@@ -2110,7 +2416,8 @@ mod gpu {
                 assert!(validate_attestation_output(
                     &serde_json::to_vec(&missing).unwrap(),
                     &nonce,
-                    1,
+                    "gpu",
+                    1
                 )
                 .is_err());
             }
@@ -2119,7 +2426,8 @@ mod gpu {
         #[test]
         fn real_h100_attestation_fixture_validates_and_drives_rego() {
             let nonce = "11".repeat(32);
-            let claims = validate_attestation_output(H100_ATTESTATION_OUTPUT, &nonce, 1).unwrap();
+            let claims =
+                validate_attestation_output(H100_ATTESTATION_OUTPUT, &nonce, "gpu", 1).unwrap();
             assert_eq!(claims.raw[0]["hwmodel"], "GH100 A01 GSP BROM");
             assert_eq!(claims.raw[0]["x-nvidia-gpu-claims-version"], "3.0");
             verify_claim_policy(
@@ -2129,6 +2437,7 @@ mod gpu {
                     devtools: false,
                 }],
                 &GpuPolicy::default(),
+                false,
             )
             .unwrap();
 
@@ -2150,7 +2459,15 @@ mod gpu {
             let nonce = "22".repeat(32);
             let output = nvattest_output(&nonce, 1);
             let event: Value = serde_json::from_slice(
-                &attestation_event(&output, 1, true, NvidiaGpuDebugStatus::Enabled, false).unwrap(),
+                &attestation_event(
+                    &output,
+                    1,
+                    true,
+                    NvidiaGpuDebugStatus::Enabled,
+                    false,
+                    false,
+                )
+                .unwrap(),
             )
             .unwrap();
             assert_eq!(event["version"], EVENT_VERSION);
@@ -2305,8 +2622,10 @@ impl Stage0<'_> {
         }
         self.vmm.notify_q("boot.progress", "attesting GPU").await;
         info!("verifying GPU TEE attestation");
+        let gpu_state = gpu::query_gpu_state(expected_devices).await?;
         let attestation = gpu::attest_gpu(
             expected_devices,
+            gpu_state.ppcie,
             self.shared
                 .sys_config
                 .nvidia_attestation_proxy_url
@@ -2314,7 +2633,6 @@ impl Stage0<'_> {
         )
         .await?;
 
-        let gpu_state = gpu::query_gpu_state(expected_devices).await?;
         attestation
             .verify_claim_policy(&gpu_state, &gpu_policy)
             .context("failed to apply basic GPU policy")?;
@@ -2322,7 +2640,7 @@ impl Stage0<'_> {
 
         info!("application GPU policy accepted the attestation claims and state");
         gpu::set_gpu_ready_state(expected_devices).await?;
-        let devtools = gpu_state.iter().any(|device| device.devtools);
+        let devtools = gpu_state.devices.iter().any(|device| device.devtools);
         let event = attestation.event(devtools)?;
         info!("GPU TEE attestation succeeded");
         Ok((gpu_policy_hash, Some(event)))
@@ -3022,28 +3340,12 @@ impl<'a> Stage0<'a> {
     }
 
     async fn luks_setup(&self, keys: &AppKeys, name: &str, discard: bool) -> Result<()> {
+        luks::clear_luks_header_area(&self.args.device)
+            .context("failed to clear the LUKS header area")?;
         let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         let root_hd = &self.args.device;
-        let sector_offset = PAYLOAD_OFFSET / 512;
         info!("Formatting encrypted disk");
-        let sector_offset = sector_offset.to_string();
-        let mut child = Command::new("cryptsetup")
-            .args([
-                "luksFormat",
-                "--type",
-                "luks2",
-                "--offset",
-                &sector_offset,
-                "--cipher",
-                "aes-xts-plain64",
-                "--pbkdf",
-                "pbkdf2",
-                "--label",
-                LUKS_INITIALIZING_LABEL,
-                "-d-",
-            ])
-            .arg(root_hd)
-            .arg(name)
+        let mut child = luks_format_command(root_hd)
             .stdin(Stdio::piped())
             .spawn()
             .context("Failed to start cryptsetup luksFormat")?;
@@ -3103,7 +3405,7 @@ impl<'a> Stage0<'a> {
 
         let hdr = Path::new(&in_mem_hdr);
         let header = load_luks_header(root_hd, hdr)?;
-        if header.initializing && !formatted {
+        if header.needs_format(formatted)? {
             return Ok(false);
         }
         if let Some(current) = kms_root_epoch(keys) {
@@ -4065,6 +4367,65 @@ fn test_launch_token_from_user_config_rejects_missing_or_invalid_token() {
         .contains("failed to parse user_config as JSON"));
 }
 
+/// `dstack.storage_encrypted` decides whether the data disk is written in the
+/// clear, so a value nobody meant must not be taken for either answer.
+#[test]
+fn storage_encryption_takes_exact_spellings_and_the_last_one_counts() {
+    let encrypted =
+        |cmdline: &str| parse_dstack_cmdline(cmdline).map(|options| options.storage_encrypted);
+    assert!(encrypted("console=ttyS0\n").unwrap());
+    for (off, on) in [("0", "1"), ("false", "true"), ("no", "yes"), ("off", "on")] {
+        let off = format!("dstack.storage_encrypted={off}");
+        let on = format!("dstack.storage_encrypted={on}");
+        assert!(!encrypted(&format!("{on} {off}\n")).unwrap(), "{off}");
+        assert!(encrypted(&format!("{off} {on}\n")).unwrap(), "{on}");
+    }
+    for value in ["", "2", "FALSE", "Off", "\"0\"", "0,1"] {
+        let cmdline = format!("dstack.storage_encrypted={value}");
+        assert!(encrypted(&cmdline).is_err(), "{cmdline}");
+    }
+}
+
+/// Each refused case differs from an accepted one in a single input.
+#[test]
+fn secure_time_needs_a_tsc_the_host_cannot_move() {
+    use TeeVariant::*;
+
+    let accepts = |platform, secure_tsc: Option<&str>, clocksource: Option<&str>| {
+        let sysfs = tempfile::tempdir().unwrap();
+        let system = sysfs.path().join("devices/system");
+        for (dir, file, content) in [
+            ("cpu/sev", "secure_tsc", secure_tsc),
+            (
+                "clocksource/clocksource0",
+                "current_clocksource",
+                clocksource,
+            ),
+        ] {
+            fs::create_dir_all(system.join(dir)).unwrap();
+            if let Some(content) = content {
+                fs::write(system.join(dir).join(file), content).unwrap();
+            }
+        }
+        verify_secure_clock(platform, sysfs.path()).is_ok()
+    };
+    let (one, tsc) = (Some("1\n"), Some("tsc\n"));
+    assert!(accepts(DstackTdx, None, tsc));
+    assert!(accepts(DstackGcpTdx, None, tsc));
+    assert!(accepts(DstackAmdSevSnp, one, tsc));
+
+    for clocksource in [Some("kvm-clock\n"), None] {
+        assert!(!accepts(DstackTdx, None, clocksource));
+        assert!(!accepts(DstackGcpTdx, None, clocksource));
+        assert!(!accepts(DstackAmdSevSnp, one, clocksource));
+    }
+    for secure_tsc in [Some("0\n"), None] {
+        assert!(!accepts(DstackAmdSevSnp, secure_tsc, tsc));
+    }
+    assert!(!accepts(DstackAwsNitroTpm, one, tsc));
+    assert!(!accepts(DstackNitroEnclave, one, tsc));
+}
+
 #[cfg(test)]
 mod kms_provider_inventory_tests {
     use super::{kms_rpc_url, validate_key_provider_inputs};
@@ -4142,7 +4503,7 @@ mod gateway_registration_refresh_tests {
     use super::{
         carry_cluster_preference, gateway_app_ids, gateway_rpc_url, order_by_stickiness,
         parse_wg_ip, parse_wg_public_key, record_accepting_url, validate_wg_endpoint,
-        wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts,
+        wireguard_endpoint_filters, wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts,
     };
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -4514,6 +4875,24 @@ Endpoint = [2001:db8::1]:51822
     }
 
     #[test]
+    fn wireguard_endpoints_are_admitted_in_every_family_they_can_have() {
+        let config = "Endpoint = 192.0.2.1:51821\nEndpoint = [2001:db8::1]:51822\nEndpoint = gateway.example.com:51823\n";
+        let filters: Vec<_> = wireguard_endpoint_hosts(config)
+            .unwrap()
+            .iter()
+            .map(|host| wireguard_endpoint_filters(host))
+            .collect();
+        assert_eq!(
+            filters,
+            [
+                &["iptables"][..],
+                &["ip6tables"],
+                &["iptables", "ip6tables"],
+            ]
+        );
+    }
+
+    #[test]
     fn wireguard_fields_reject_config_syntax() {
         for endpoint in [
             "gateway.example.com:51820",
@@ -4528,6 +4907,7 @@ Endpoint = [2001:db8::1]:51822
             "192.0.2.1:99999",
             "0.0.0.0/0:1",
             "192.0.2.1:51820\n[Interface]\nPostUp = id",
+            "gateway\nPostUp:51820",
             "[not-v6]:51820",
         ] {
             assert!(validate_wg_endpoint(endpoint).is_err(), "{endpoint:?}");
@@ -4756,6 +5136,28 @@ mod sealed_env_file_tests {
         std::os::unix::fs::symlink("missing-target", &sealed_path).unwrap();
         assert!(env_file_exists(&sealed_path).is_err());
         assert!(HostShared::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn instance_info_is_missing_only_if_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (share, copy) = (dir.path().join("share"), dir.path().join("copy"));
+        fs::create_dir(&share).unwrap();
+        fs::write(share.join(SYS_CONFIG), br#"{"vm_config":""}"#).unwrap();
+        fs::write(
+            share.join(APP_COMPOSE),
+            br#"{"manifest_version":"2","name":"test","runner":"docker-compose"}"#,
+        )
+        .unwrap();
+        HostShared::copy_files(&share, &copy).unwrap();
+        let first_boot = HostShared::load(copy.as_path()).unwrap();
+        assert!(first_boot.instance_info.instance_id_seed.is_empty());
+
+        // stat fails on a link to itself, with another error than "not found".
+        std::os::unix::fs::symlink(INSTANCE_INFO, share.join(INSTANCE_INFO)).unwrap();
+        assert!(HostShared::copy_files(&share, &copy).is_err());
+        std::os::unix::fs::symlink(INSTANCE_INFO, copy.join(INSTANCE_INFO)).unwrap();
+        assert!(HostShared::load(copy.as_path()).is_err());
     }
 
     #[test]

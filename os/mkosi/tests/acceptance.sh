@@ -210,6 +210,7 @@ fi
 grep -q '"firmware_sev":"files/ovmf-sev.fd"' "$D/scripts/make-release-artifacts.sh"
 grep -q 'measurement.snp.cbor' "$D/tests/check-output.sh"
 grep -q '0002-validate-ocsp-response-freshness.patch' "$D/components/nvattest/nvattest-build.sh"
+grep -q '0003-expose-signed-ppcie-claims.patch' "$D/components/nvattest/nvattest-build.sh"
 grep -q -- '--fuzz=0' "$D/components/nvattest/nvattest-build.sh"
 grep -q '0001-pin-fetchcontent-inputs.patch' "$D/components/nvattest/nvattest-build.sh"
 grep -q 'COMPONENT_PATH/patches/0001-pin-fetchcontent-inputs.patch' "$D/components/nvattest/nvattest.sh"
@@ -306,6 +307,7 @@ done
 # The image build and OVMF each implement the setup-header normalization; if
 # they drift, every CVM fails on RTMR[1] and nothing points at why.
 "$D/../tests/test-kernel-header-normalization.sh"
+"$D/../tests/test-data-disk-choice.sh"
 "$D/tests/test-dev-cache.sh"
 "$D/tests/test-component-framework.sh"
 "$D/tests/test-component-merge.sh"
