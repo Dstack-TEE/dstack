@@ -1778,9 +1778,10 @@ impl App {
             .app_compose()
             .context("Failed to get app compose")?;
         let image_dir = cfg.image.image_dir(&manifest.image)?;
-        let image = ImageInfo::load(image_dir.join("metadata.json"))?;
+        let image = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {:?}", manifest.image))?;
         let mr_config = work_dir
-            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, &image, app_epoch)
+            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, &image.info, app_epoch)
             .context("Failed to prepare mr_config")?;
         let sys_config_str = make_sys_config(
             cfg,
@@ -3384,6 +3385,27 @@ mod tests {
         };
         app.prepare_work_dir("vm-1", &request).unwrap();
         (dir, app, vm)
+    }
+
+    /// `create_vm` accepts an image whose metadata has no version by the one in
+    /// its folder name, so the launch must not refuse it.
+    #[test]
+    fn a_launch_takes_a_missing_image_version_from_the_folder_name() {
+        let (dir, app, mut vm) = loadable_vm(SupervisorClient::new("http://127.0.0.1:0"));
+        let images = dir.path().join("images");
+        fs::rename(images.join("dstack-test"), images.join("dstack-0.5.11")).unwrap();
+        fs::write(
+            images.join("dstack-0.5.11/metadata.json"),
+            r#"{"cmdline":"","kernel":"kernel","initrd":"initrd","rootfs":"rootfs","bios":"ovmf.fd"}"#,
+        )
+        .unwrap();
+        let image = Image::load(images.join("dstack-0.5.11")).unwrap();
+        image.info.ensure_accepts_new_seed().unwrap();
+        vm.manifest.image = "dstack-0.5.11".into();
+        let workdir = app.work_dir("vm-1").unwrap();
+        workdir.put_manifest(&vm.manifest).unwrap();
+        app.sync_dynamic_config("vm-1", None).unwrap();
+        assert_eq!(workdir.instance_info().unwrap().instance_id_seed.len(), 20);
     }
 
     /// Loading reads `started` off disk and only then queues a start behind
