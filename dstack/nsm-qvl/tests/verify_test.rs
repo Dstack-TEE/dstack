@@ -45,6 +45,39 @@ fn test_parse_cose_sign1() {
 }
 
 #[test]
+fn cose_integers_outside_i64_are_not_truncated() {
+    use ciborium::Value;
+
+    let integer = |n: i128| Value::Integer(n.try_into().unwrap());
+    let cose = |label: i64, value: Value| {
+        let mut protected = Vec::new();
+        ciborium::into_writer(&Value::Map(vec![(label.into(), value)]), &mut protected).unwrap();
+        CoseSign1 {
+            protected,
+            unprotected: Default::default(),
+            payload: Vec::new(),
+            signature: Vec::new(),
+        }
+    };
+    let algorithm = |n| cose(1, integer(n)).algorithm();
+    let critical = |n| cose(2, Value::Array(vec![integer(n)])).validate_critical_headers();
+    // Each second value has the low 64 bits of the first one.
+    assert_eq!(algorithm(-35).unwrap(), -35);
+    assert!(algorithm((1 << 64) - 35).is_err());
+    assert!(critical(1).is_ok());
+    assert!(critical(1 - (1 << 64)).is_err());
+
+    let bytes = || Value::Bytes(Vec::new());
+    let labels = [1 - (1 << 64), 4].map(|label| (integer(label), Value::Null));
+    let unprotected = Value::Map(labels.into());
+    let mut envelope = Vec::new();
+    let value = Value::Array(vec![bytes(), unprotected, bytes(), bytes()]);
+    ciborium::into_writer(&value, &mut envelope).unwrap();
+    let cose = CoseSign1::from_bytes(&envelope).unwrap();
+    assert_eq!(cose.unprotected, [(4, Value::Null)].into());
+}
+
+#[test]
 fn test_parse_attestation_document() {
     let cose_data = extract_cose_sign1(ATTESTATION_BIN);
     let cose = CoseSign1::from_bytes(&cose_data).expect("Failed to parse COSE Sign1");
