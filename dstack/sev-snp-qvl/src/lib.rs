@@ -437,13 +437,13 @@ pub struct ParsedAmdSnpReport {
     pub chip_id: [u8; 64],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CertEncoding {
     Pem,
     Der,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CertBytes {
     bytes: Vec<u8>,
     encoding: CertEncoding,

@@ -34,7 +34,23 @@ async fn mock_kds(
     (url, task)
 }
 
-/// The client only checks that an answer is a certificate, so any will do.
+/// The client checks that an answer is a certificate, and for a VCEK that the
+/// ASK signed it. AMD's ARK and ASK stand in for the ASK and the VCEK.
+async fn fetch_vcek(client: &AmdKdsClient) -> Result<CertBytes> {
+    let ask = CertBytes {
+        bytes: builtin::milan::ARK.to_vec(),
+        encoding: CertEncoding::Pem,
+    };
+    client
+        .fetch_vcek(
+            AmdSnpProduct::Milan,
+            &ask,
+            &[7; 64],
+            AmdSnpTcbVersion::default(),
+        )
+        .await
+}
+
 fn certificate() -> &'static [u8] {
     let ask = CertBytes {
         bytes: builtin::milan::ASK.to_vec(),
@@ -54,10 +70,7 @@ async fn concurrent_vcek_misses_share_one_request_and_cache() {
         let barrier = barrier.clone();
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
-            client
-                .fetch_vcek(AmdSnpProduct::Milan, &[7; 64], AmdSnpTcbVersion::default())
-                .await
-                .unwrap()
+            fetch_vcek(&client).await.unwrap()
         }));
     }
     for task in tasks {
@@ -65,14 +78,7 @@ async fn concurrent_vcek_misses_share_one_request_and_cache() {
     }
     server.await.unwrap();
     // The listener is now closed: another request could not succeed.
-    assert_eq!(
-        client
-            .fetch_vcek(AmdSnpProduct::Milan, &[7; 64], AmdSnpTcbVersion::default())
-            .await
-            .unwrap()
-            .bytes,
-        certificate()
-    );
+    assert_eq!(fetch_vcek(&client).await.unwrap().bytes, certificate());
 }
 
 #[tokio::test]
@@ -83,37 +89,32 @@ async fn rate_limit_is_typed_and_not_cached_as_invalid_or_success() {
     ])
     .await;
     let client = AmdKdsClient::with_base_url(url).unwrap();
-    let error = client
-        .fetch_vcek(AmdSnpProduct::Milan, &[7; 64], AmdSnpTcbVersion::default())
-        .await
-        .unwrap_err();
+    let error = fetch_vcek(&client).await.unwrap_err();
     assert!(collateral_unavailable(&error), "{error:#}");
     assert!(error.chain().any(|cause| cause
         .downcast_ref::<reqwest::Error>()
         .is_some_and(|error| error.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS))));
-    assert_eq!(
-        client
-            .fetch_vcek(AmdSnpProduct::Milan, &[7; 64], AmdSnpTcbVersion::default())
-            .await
-            .unwrap()
-            .bytes,
-        certificate()
-    );
+    assert_eq!(fetch_vcek(&client).await.unwrap().bytes, certificate());
     server.await.unwrap();
 }
 
 #[tokio::test]
 async fn an_unusable_vcek_is_unavailable_collateral_and_is_refetched() {
+    let of_another_ask = rcgen::generate_simple_self_signed(Vec::<String>::new())
+        .unwrap()
+        .cert;
     let (url, server) = mock_kds(vec![
         ("200 OK", b"<html>maintenance</html>"),
+        ("200 OK", of_another_ask.der().to_vec().leak()),
         ("200 OK", certificate()),
     ])
     .await;
     let client = AmdKdsClient::with_base_url(url).unwrap();
-    let fetch = || client.fetch_vcek(AmdSnpProduct::Milan, &[7; 64], AmdSnpTcbVersion::default());
-    let error = fetch().await.unwrap_err();
-    assert!(collateral_unavailable(&error), "{error:#}");
-    assert_eq!(fetch().await.unwrap().bytes, certificate());
+    for _ in 0..2 {
+        let error = fetch_vcek(&client).await.unwrap_err();
+        assert!(collateral_unavailable(&error), "{error:#}");
+    }
+    assert_eq!(fetch_vcek(&client).await.unwrap().bytes, certificate());
     server.await.unwrap();
 }
 
@@ -183,6 +184,43 @@ async fn an_unusable_crl_is_unavailable_collateral_and_is_refetched() {
             .unwrap_err();
         assert!(collateral_unavailable(&err), "{err:#}");
     }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_ask_is_fetched_after_the_ttl_and_only_then_a_new_vcek() {
+    const TTL: Duration = Duration::from_millis(10);
+    let [old, new] = [(); 2].map(|()| {
+        let key = || rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let params = || rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        let (ask_key, vcek_key) = (key(), key());
+        let ask = params().self_signed(&ask_key).unwrap();
+        let vcek = params().signed_by(&vcek_key, &ask, &ask_key).unwrap();
+        let chain: &[u8] = ask.pem().repeat(2).into_bytes().leak();
+        let vcek: &[u8] = vcek.der().to_vec().leak();
+        (("200 OK", chain), ("200 OK", vcek))
+    });
+    let (url, server) = mock_kds(vec![old.0, old.1, old.0, new.0, new.1]).await;
+    let client = AmdKdsClient::with_cache_ttl(&url, TTL).unwrap();
+    let report = AttestationReport::default();
+    let mut fetched = Vec::new();
+    for _ in 0..3 {
+        let collateral = client
+            .fetch_collateral_for_product(AmdSnpProduct::Milan, &report)
+            .await
+            .unwrap();
+        fetched.push(collateral);
+        tokio::time::sleep(2 * TTL).await;
+    }
+    assert!(fetched[1] == fetched[0], "AMD still serves the same ASK");
+    assert!(
+        fetched[2].ask != fetched[0].ask,
+        "the ASK is still the old one"
+    );
+    assert!(
+        fetched[2].vcek != fetched[0].vcek,
+        "the VCEK is still the old one"
+    );
     server.await.unwrap();
 }
 
