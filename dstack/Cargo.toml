@@ -30,7 +30,6 @@ members = [
     "dstack-attest",
     "dstack-gpu",
     "dstack-util",
-    "iohash",
     "guest-agent",
     "guest-agent/rpc",
     "guest-agent-simulator",
