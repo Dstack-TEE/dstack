@@ -33,13 +33,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Both the current tree and the released tags pin channel "1.92" in
-  # rust-toolchain.toml. Without this, rustup would treat that as a toolchain
-  # distinct from the "1.92.0" installed below and re-download it -- along with
-  # the three cross-compilation targets the pin asks for, none of which the SDK
+  # The current tree pins channel "1.95" and the released tags "1.92" in
+  # rust-toolchain.toml. Without this, rustup would treat those as toolchains
+  # distinct from the "1.95.0" installed below and download them -- along with
+  # the three cross-compilation targets the pins ask for, none of which the SDK
   # suites need. The compat job is about the wire surface, not about
   # reproducing each tag's toolchain provisioning.
-  RUSTUP_TOOLCHAIN: 1.92.0
+  RUSTUP_TOOLCHAIN: 1.95.0
 
 jobs:
   # The agent the released SDKs are tested against, built once.
@@ -66,7 +66,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: 1.92.0
+          toolchain: 1.95.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -117,7 +117,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: 1.92.0
+          toolchain: 1.95.0
 
       # Restore only. The `simulator` job above populated this key; a leg that
       # saved as well would race its twin for the same entry and gain nothing,

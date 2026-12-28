@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-FROM rust:1.92.0@sha256:48851a839d6a67370c9dbe0e709bedc138e3e404b161c5233aedcf2b717366e4 AS kms-builder
+FROM rust:1.95.0@sha256:f49565f188ee00bc2a18dd418183f2c5f23ef7d6e691890517ed341a598f67c3 AS kms-builder
 COPY --chmod=0755 --from=build-shared /pin-packages.sh /build/
 COPY --chmod=0644 ./shared/*-pinned-packages.txt /build/
 ARG DSTACK_REV

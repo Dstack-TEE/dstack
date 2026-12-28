@@ -290,7 +290,7 @@ grep -q '^ToolsTreeProfiles=misc$' "$D/mkosi.conf"
 grep -q '^Snapshot=20261216T000000Z$' "$D/mkosi.tools.conf"
 grep -q 'clean -f' "$D/build.sh"
 grep -q 'install-toolchains.sh' "$D/mkosi.build"
-grep -q '^RUST_TOOLCHAIN_VERSION=1.92.0$' "$D/versions.env"
+grep -q '^RUST_TOOLCHAIN_VERSION=1.95.0$' "$D/versions.env"
 # Go 1.26.10 carries the CVE-2026-111943 fix (crypto/x509 rejects chains with
 # the compromised eMudhra/emSign intermediate CA keys). It must also stay >=
 # the highest 'go' directive among the Go components (nvidia-container-toolkit

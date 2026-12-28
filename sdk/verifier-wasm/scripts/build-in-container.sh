@@ -7,12 +7,12 @@
 # linux/amd64 Rust image so host toolchain binaries cannot affect codegen.
 set -euo pipefail
 
-# Official rust:1.92.0-bookworm, linux/amd64 platform manifest.
-# https://hub.docker.com/layers/library/rust/1.92.0-bookworm
-IMAGE=${DSTACK_WASM_IMAGE:-docker.io/library/rust:1.92.0-bookworm@sha256:5c38a9e735664861e84ce6918e98ce7f05dbac210230d45381bcf870b2d58083}
+# Official rust:1.95.0-bookworm, linux/amd64 platform manifest.
+# https://hub.docker.com/layers/library/rust/1.95.0-bookworm
+IMAGE=${DSTACK_WASM_IMAGE:-docker.io/library/rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb}
 PLATFORM=linux/amd64
-EXPECTED_RELEASE=1.92.0
-EXPECTED_COMMIT_PREFIX=ded5c06cf
+EXPECTED_RELEASE=1.95.0
+EXPECTED_COMMIT_PREFIX=59807616e
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 
@@ -32,8 +32,8 @@ ensure_toolchain() {
   ver=$(rustc -vV | sed -n 's/^release: //p')
   commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
   if [ "$ver" != "$EXPECTED_RELEASE" ] || [ "${commit#"$EXPECTED_COMMIT_PREFIX"}" = "$commit" ]; then
-    rustup toolchain install 1.92.0 --profile minimal --no-self-update
-    rustup default 1.92.0
+    rustup toolchain install 1.95.0 --profile minimal --no-self-update
+    rustup default 1.95.0
   fi
   ver=$(rustc -vV | sed -n 's/^release: //p')
   commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
