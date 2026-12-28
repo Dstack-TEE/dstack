@@ -278,6 +278,19 @@ mod tests {
         (response, report_data)
     }
 
+    /// An old provider's answer to `keys`, and its SGX report data.
+    fn legacy_response(keys: &SealingKeyRequestKeys) -> (GetSealingKeyResponse, [u8; 64]) {
+        let encrypted_key = sodiumbox::seal(&SEALING_KEY, &keys.x25519_public);
+        let mut report_data = [0u8; 64];
+        report_data[..32].copy_from_slice(&sha256(&encrypted_key));
+        // An old VMM or provider sends neither `kem` nor `enc`.
+        let response = GetSealingKeyResponse {
+            encrypted_key,
+            ..Default::default()
+        };
+        (response, report_data)
+    }
+
     #[test]
     fn report_data_binds_both_public_keys() {
         let keys = SealingKeyRequestKeys::generate();
@@ -299,15 +312,18 @@ mod tests {
     #[test]
     fn opens_a_legacy_sealed_box_from_an_old_provider() {
         let keys = SealingKeyRequestKeys::generate();
-        let encrypted_key = sodiumbox::seal(&SEALING_KEY, &keys.x25519_public);
-        let mut report_data = [0u8; 64];
-        report_data[..32].copy_from_slice(&sha256(&encrypted_key));
-        // An old VMM or provider sends neither `kem` nor `enc`.
-        let response = GetSealingKeyResponse {
-            encrypted_key,
-            ..Default::default()
-        };
+        let (response, report_data) = legacy_response(&keys);
         assert_eq!(*keys.open(&response, &report_data).unwrap(), SEALING_KEY);
+    }
+
+    #[test]
+    fn refuses_a_legacy_sealed_box_whose_quote_commits_to_more() {
+        let keys = SealingKeyRequestKeys::generate();
+        for byte in [32, 63] {
+            let (response, mut report_data) = legacy_response(&keys);
+            report_data[byte] = 1;
+            assert!(keys.open(&response, &report_data).is_err(), "byte {byte}");
+        }
     }
 
     #[test]
