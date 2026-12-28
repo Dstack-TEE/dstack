@@ -15,10 +15,22 @@ use ra_tls::rcgen::KeyPair;
 use ra_tls::test_pki::{TestCa, TestCert};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
+
+const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull";
 
 /// Serve one TLS connection; the handle tells whether a request arrived.
 async fn serve(cert: Vec<u8>, key: Vec<u8>) -> (SocketAddr, JoinHandle<bool>) {
+    serve_response(cert, key, OK.into()).await
+}
+
+/// [`serve`], answering with `response`.
+async fn serve_response(
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    response: String,
+) -> (SocketAddr, JoinHandle<bool>) {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -41,13 +53,27 @@ async fn serve(cert: Vec<u8>, key: Vec<u8>) -> (SocketAddr, JoinHandle<bool>) {
         if !matches!(stream.read(&mut request).await, Ok(n) if n > 0) {
             return false;
         }
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull")
-            .await
-            .unwrap();
+        stream.write_all(response.as_bytes()).await.unwrap();
         true
     });
     (address, server)
+}
+
+/// Serve plain `http`; the receiver gets each request.
+async fn serve_http() -> (String, UnboundedReceiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let n = stream.read(&mut request).await.unwrap();
+            tx.send(String::from_utf8_lossy(&request[..n]).into_owned())
+                .unwrap();
+            stream.write_all(OK.as_bytes()).await.unwrap();
+        }
+    });
+    (uri, received)
 }
 
 /// A pinned issuer is checked at the handshake, so a server it did not sign,
@@ -109,6 +135,62 @@ fn a_pinned_issuer_requires_https() {
     assert!(client("https://kms").is_ok());
     assert!(client("HTTPS://kms").is_ok());
     assert!(client("http://kms").is_err());
+}
+
+/// Over `http` there is no server certificate to validate and no way to present
+/// the client's, so a client built with either sends nothing, bearer token included.
+#[tokio::test]
+async fn a_validator_or_client_certificate_sends_nothing_over_http() {
+    let (uri, mut received) = serve_http().await;
+    let client_cert = TestCert::localhost().self_signed().unwrap();
+    let config = || {
+        RaClientConfig::builder()
+            .remote_uri(uri.clone())
+            .tls_skip_ca_verification(true)
+            .bearer_token("secret".into())
+    };
+    for (config, sent) in [
+        (config().build(), true),
+        (config().cert_validator(Box::new(|_| Ok(()))).build(), false),
+        (
+            config()
+                .tls_client_cert(client_cert.cert_pem())
+                .tls_client_key(client_cert.key_pem())
+                .build(),
+            false,
+        ),
+    ] {
+        if let Ok(client) = config.into_client() {
+            let _ = client.request::<(), ()>("Probe", ()).await;
+        }
+        let request = received.try_recv().ok();
+        assert_eq!(request.is_some(), sent, "{request:?}");
+    }
+}
+
+/// Without a validator or a pin the client follows redirects, but not to
+/// `http`: a 307 would have it send the body again, now in clear.
+#[tokio::test]
+async fn a_client_certificate_follows_no_redirect_to_http() {
+    let (http, mut received) = serve_http().await;
+    let redirect = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {http}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let cert = TestCert::localhost().self_signed().unwrap();
+    let (address, server) = serve_response(cert.cert_der(), cert.key_der(), redirect).await;
+    let client = RaClientConfig::builder()
+        .remote_uri(format!("https://{address}"))
+        .tls_skip_ca_verification(true)
+        .tls_client_cert(cert.cert_pem())
+        .tls_client_key(cert.key_pem())
+        .build()
+        .into_client()
+        .unwrap();
+    let result = client.request::<String, ()>("Probe", "secret".into()).await;
+    assert!(server.await.unwrap());
+    let request = received.try_recv().ok();
+    assert!(request.is_none(), "{request:?}");
+    assert!(result.is_err());
 }
 
 /// The CA signs every app's certificates, so the server app id is checked at

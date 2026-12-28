@@ -441,7 +441,7 @@ EOF
   --port tcp:8443:443 \
   --gpu "0" --gpu "1" \
   --env-file ./production.env \
-  --kms-url http://kms-server:9000
+  --kms-url https://kms-server:9000
 ```
 
 ##### High-Performance ML Workload with All GPUs
