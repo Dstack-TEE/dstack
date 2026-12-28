@@ -167,7 +167,10 @@ and verifiers 0.5.9 or later. See
 1. Check the breaking changes above, and update the app-compose if needed.
 2. Whitelist the 0.6.0 `os_image_hash` from the
    [release notes](https://github.com/Dstack-TEE/dstack/releases/tag/mkosi-os-v0.6.0)
-   with `addOsImageHash` (see [onchain-governance.md](./onchain-governance.md)).
+   with `addOsImageHashAtEpochs(fromEpoch, toEpoch, hash)` on `DstackKms`
+   (see [onchain-governance.md](./onchain-governance.md#whitelist-os-image)).
+   Pass `0, 0` while the contract has only root epoch 0. A `DstackKms` older
+   than 0.6.4 has only `addOsImageHash(hash)`.
    If you changed the app-compose, whitelist its new compose hash too.
 3. Update the CVM to the 0.6.0 image and restart it.
 
@@ -181,9 +184,9 @@ you need to keep the hash.
 This section is for operators who run their own KMS, Gateway, and VMM.
 
 Register the new measurements before you deploy: the 0.6.0 `os_image_hash`,
-the new KMS CVM's `mrAggregated` (`addKmsAggregatedMr`), and the new compose
-hashes of the KMS and Gateway apps. The contracts need no redeploy. Component
-images moved from Docker Hub to `ghcr.io/dstack-tee`, for example
+the new KMS CVM's `mrAggregated` (`addKmsAggregatedMrAtEpochs`), and the new
+compose hashes of the KMS and Gateway apps. The contracts need no redeploy.
+Component images moved from Docker Hub to `ghcr.io/dstack-tee`, for example
 `ghcr.io/dstack-tee/dstack-kms:0.6.0`.
 
 The KMS and Gateway admin APIs now fail closed: with the admin API enabled but
