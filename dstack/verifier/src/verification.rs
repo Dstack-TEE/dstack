@@ -79,12 +79,13 @@ fn decode_key_provider_info(bytes: &[u8]) -> Option<dstack_types::KeyProviderInf
 
 // Bump whenever expected RTMR computation changes so stale entries get ignored.
 // v3: all supported OVMF measurements use the Pre202505 RTMR[0] layout.
+// v4: QEMU 9.0 releases take the `pic` and page order defaults of 8.x.
 //
 // Setup-header normalization did not need a bump: images that predate it are
 // measured exactly as before, and normalized images are new images whose
 // `os_image_hash` -- part of the `VmConfig` this key hashes -- has never been
 // cached.
-const MEASUREMENT_CACHE_VERSION: u32 = 3;
+const MEASUREMENT_CACHE_VERSION: u32 = 4;
 
 /// Upper bound on both a downloaded image archive and its extracted contents.
 /// Measurement images carry no rootfs; released ones are under 25 MB extracted.
