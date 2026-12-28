@@ -451,9 +451,10 @@ forge script script/Query.s.sol:CheckAppDevice --rpc-url $RPC_URL
 
 #### Safe Upgrades
 ```bash
-# Upgrade KMS to V2
-KMS_CONTRACT_ADDR=0x... \
-forge script script/Upgrade.s.sol:UpgradeKmsToV2 --broadcast --rpc-url $RPC_URL --ffi
+# Upgrade a DstackKms deployed from 0.6.0 to 0.6.3 to the current source
+forge clean
+KMS_CONTRACT_ADDR=0x... REFERENCE_CONTRACT=DstackKmsV060.sol:DstackKms \
+forge script script/Upgrade.s.sol:UpgradeKms --broadcast --rpc-url $RPC_URL --account <account> --ffi
 ```
 
 See `script/README.md` for complete documentation of all available scripts.

@@ -11,14 +11,27 @@ import "openzeppelin-foundry-upgrades/Upgrades.sol";
 import "../contracts/DstackKms.sol";
 import "../contracts/DstackApp.sol";
 
+// The new storage layout is checked against that of the release the proxy runs,
+// which only the operator knows. REFERENCE_CONTRACT names it: one of the
+// releases in contracts/test-utils/reference, such as
+// `DstackKmsV060.sol:DstackKms`, or a contract in REFERENCE_BUILD_INFO_DIR, the
+// build info of that release (see README.md).
+abstract contract ProductionUpgrade is Script {
+    function deployedRelease() internal view returns (Options memory opts) {
+        opts.referenceContract = vm.envString("REFERENCE_CONTRACT");
+        opts.referenceBuildInfoDir = vm.envOr("REFERENCE_BUILD_INFO_DIR", string(""));
+    }
+}
+
 // Production upgrade path: upgrade the live DstackKms proxy to the current
 // `contracts/DstackKms.sol` implementation. Use this for routine upgrades.
 // DstackKms deploys apps through `appImplementation`, so the upgrade also
 // points it at a current DstackApp implementation: APP_IMPLEMENTATION if set,
 // otherwise a newly deployed one.
-contract UpgradeKms is Script {
+contract UpgradeKms is ProductionUpgrade {
     function run() external {
         address kmsProxy = vm.envAddress("KMS_CONTRACT_ADDR");
+        Options memory opts = deployedRelease();
 
         console.log("=== Upgrading DstackKms (production) ===");
         console.log("Proxy address:", kmsProxy);
@@ -26,7 +39,9 @@ contract UpgradeKms is Script {
         vm.startBroadcast();
         address appImpl = vm.envOr("APP_IMPLEMENTATION", address(0));
         if (appImpl == address(0)) appImpl = address(new DstackApp());
-        Upgrades.upgradeProxy(kmsProxy, "DstackKms.sol", abi.encodeCall(DstackKms.setAppImplementation, (appImpl)));
+        Upgrades.upgradeProxy(
+            kmsProxy, "DstackKms.sol", abi.encodeCall(DstackKms.setAppImplementation, (appImpl)), opts
+        );
         vm.stopBroadcast();
 
         console.log("DstackApp implementation:", appImpl);
@@ -36,15 +51,16 @@ contract UpgradeKms is Script {
 
 // Production upgrade path: upgrade a live DstackApp proxy to the current
 // `contracts/DstackApp.sol` implementation.
-contract UpgradeApp is Script {
+contract UpgradeApp is ProductionUpgrade {
     function run() external {
         address appProxy = vm.envAddress("APP_CONTRACT_ADDR");
+        Options memory opts = deployedRelease();
 
         console.log("=== Upgrading DstackApp (production) ===");
         console.log("Proxy address:", appProxy);
 
         vm.startBroadcast();
-        Upgrades.upgradeProxy(appProxy, "DstackApp.sol", "");
+        Upgrades.upgradeProxy(appProxy, "DstackApp.sol", "", opts);
         vm.stopBroadcast();
 
         console.log("Success: DstackApp upgraded.");

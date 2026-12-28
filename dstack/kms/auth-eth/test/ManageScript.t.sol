@@ -10,6 +10,7 @@ import "forge-std/Test.sol";
 import "openzeppelin-foundry-upgrades/Upgrades.sol";
 import "../script/Manage.s.sol";
 import "../script/Query.s.sol";
+import "../script/Upgrade.s.sol";
 
 contract ManageScriptTest is Test {
     function deployApp(string memory release, address owner) internal returns (address) {
@@ -140,5 +141,43 @@ contract ManageScriptTest is Test {
         removeImageScript.setUp();
         removeImageScript.run();
         assertFalse(DstackApp(current).allowedOsImagesAtEpoch(0, imageHash));
+        checkUpgradeScripts(owner);
+    }
+
+    // The upgrade scripts upgrade released proxies, keep their state, and
+    // refuse a storage layout that differs from the deployed one. They name no
+    // signer, so forge takes the only key it knows, the owner's.
+    function checkUpgradeScripts(address owner) internal {
+        address appImpl = deployCode("DstackAppV060.sol:DstackApp");
+        address kms = Upgrades.deployUUPSProxy(
+            "DstackKmsV060.sol:DstackKms", abi.encodeWithSignature("initialize(address,address)", owner, appImpl)
+        );
+        address app = deployApp("DstackAppV060.sol:DstackApp", owner);
+        vm.prank(owner);
+        DstackKms(kms).setGatewayAppId("gateway");
+        vm.setEnv("KMS_CONTRACT_ADDR", vm.toString(kms));
+        vm.setEnv("APP_CONTRACT_ADDR", vm.toString(app));
+        address kmsImpl = Upgrades.getImplementationAddress(kms);
+
+        UpgradeKms upgradeKms = new UpgradeKms();
+        vm.setEnv("REFERENCE_CONTRACT", "DstackAppV060.sol:DstackApp");
+        try upgradeKms.run() {
+            assertTrue(false, "upgraded over an incompatible storage layout");
+        } catch Error(string memory reason) {
+            assertTrue(vm.contains(reason, "Replaced `allowedComposeHashes` with `gatewayAppId`"), reason);
+        }
+        vm.stopBroadcast();
+        assertEq(Upgrades.getImplementationAddress(kms), kmsImpl);
+
+        vm.setEnv("REFERENCE_CONTRACT", "DstackKmsV060.sol:DstackKms");
+        upgradeKms.run();
+        assertEq(DstackKms(kms).owner(), owner);
+        assertEq(DstackKms(kms).gatewayAppId(), "gateway");
+        assertEq(DstackKms(kms).rootEpochCount(), 0);
+
+        vm.setEnv("REFERENCE_CONTRACT", "DstackAppV060.sol:DstackApp");
+        new UpgradeApp().run();
+        assertEq(DstackApp(app).owner(), owner);
+        assertTrue(DstackApp(app).allowAnyOsImage());
     }
 }
