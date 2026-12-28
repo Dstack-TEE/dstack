@@ -743,6 +743,20 @@ trait GetPutCodec {
     ) -> impl Iterator<Item = (String, Result<T>)>;
 }
 
+/// See [`KvStore::is_peer_removed`].
+fn has_removal_marker(state: &NodeState, node_id: NodeId) -> bool {
+    match state.decode_strict::<PeerRemovalRecord>(&keys::peer_removed(node_id)) {
+        Ok(record) => record.is_some(),
+        Err(err) => {
+            warn!(
+                "the removal marker for node {node_id} is unreadable, \
+                 treating the node as removed: {err:#}"
+            );
+            true
+        }
+    }
+}
+
 impl GetPutCodec for NodeState {
     fn decode<T: for<'de> serde::Deserialize<'de>>(&self, key: &str) -> Option<T> {
         self.get(key)
@@ -1740,6 +1754,39 @@ impl KvStore {
         Ok(())
     }
 
+    /// Add the sender of a sync request to the peer set of both stores.
+    ///
+    /// wavekv merges an envelope without making its sender a peer. A node that
+    /// nobody told about the sender would then never sync to it, and would
+    /// collect tombstones the sender has not seen yet, so the deleted records
+    /// come back with the sender's next rounds.
+    ///
+    /// A sender without an address is not added, since it could not be reached,
+    /// nor is one an operator has removed. Both are read under the lock that
+    /// covers the addition: [`Self::mark_peer_removed`] comes before
+    /// [`Self::remove_peer`], so a removal at the same time either stops the
+    /// addition or drops the peer after it.
+    ///
+    /// Returns whether the persistent store did not have it as a peer.
+    pub fn learn_peer(&self, node_id: NodeId) -> Result<bool> {
+        let known = |node: &Node| node.read().get_peers().contains(&node_id);
+        if known(&self.persistent) && known(&self.ephemeral) {
+            return Ok(false);
+        }
+        let mut persistent = self.persistent.write();
+        let has_url = persistent
+            .decode::<String>(&keys::peer_addr(node_id))
+            .is_some();
+        if !has_url || has_removal_marker(&persistent, node_id) {
+            return Ok(false);
+        }
+        let added = persistent.add_peer(node_id)?;
+        // Still under the persistent lock, or a removal could run in between
+        // and leave the node a peer of this store only.
+        self.ephemeral.write().add_peer(node_id)?;
+        Ok(added)
+    }
+
     /// Drop a node from the sync peer set of both stores.
     ///
     /// Returns whether the persistent store still had it as a peer.
@@ -1784,20 +1831,7 @@ impl KvStore {
     /// clears it -- while admitting a removed node's full dump can resurrect
     /// every record whose delete the cluster has already collected.
     pub fn is_peer_removed(&self, node_id: NodeId) -> bool {
-        match self
-            .persistent
-            .read()
-            .decode_strict::<PeerRemovalRecord>(&keys::peer_removed(node_id))
-        {
-            Ok(record) => record.is_some(),
-            Err(err) => {
-                warn!(
-                    "the removal marker for node {node_id} is unreadable, \
-                     treating the node as removed: {err:#}"
-                );
-                true
-            }
-        }
+        has_removal_marker(&self.persistent.read(), node_id)
     }
 
     /// Watch for changes to replicated removal markers
@@ -4248,6 +4282,35 @@ mod peer_removal_tests {
             !kv.peer_ids().contains(&2),
             "the marker prunes without any tombstone to read"
         );
+    }
+
+    /// A sender becomes a peer of both stores once its address is known, and
+    /// not while it is marked as removed, even if its address is still there:
+    /// that is the state between the first and the last write of a removal.
+    #[test]
+    fn a_sender_is_learned_only_with_an_address_and_without_a_marker() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let kv = test_kv(dir.path());
+        let is_peer = || {
+            let ephemeral = kv.ephemeral.read().get_peers().contains(&2);
+            assert_eq!(kv.peer_ids().contains(&2), ephemeral, "the stores differ");
+            ephemeral
+        };
+
+        assert!(!kv.learn_peer(2).expect("no address"));
+        assert!(!is_peer());
+
+        kv.register_peer_url(2, "https://gw2.example.com:9202")
+            .expect("register");
+        kv.mark_peer_removed(2).expect("mark");
+        kv.remove_peer(2).expect("drop peer");
+        assert!(!kv.learn_peer(2).expect("marked"));
+        assert!(!is_peer());
+
+        kv.clear_peer_removed(2).expect("clear");
+        assert!(kv.learn_peer(2).expect("learn"));
+        assert!(is_peer());
+        assert!(!kv.learn_peer(2).expect("already a peer"));
     }
 
     /// Re-admission is one explicit call: clearing the marker, whose own
