@@ -1026,7 +1026,7 @@ impl App {
         }
         if info.state.status.is_running() {
             let pid = info.state.pid.context("running VM launcher has no PID")?;
-            if let Err(error) = signal_pidfd(pid, Signal::Term) {
+            if let Err(error) = signal_pidfd(pid, Signal::TERM) {
                 warn!(id, %pid, %error, "failed to signal VM launcher gracefully; forcing shutdown");
                 return self.supervisor.stop(id).await;
             }
@@ -2476,7 +2476,7 @@ mod tests {
     #[test]
     fn signal_pidfd_rejects_unrepresentable_pid() {
         for pid in [0, u32::MAX] {
-            let err = signal_pidfd(pid, Signal::Term).unwrap_err();
+            let err = signal_pidfd(pid, Signal::TERM).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
             assert_eq!(err.to_string(), format!("invalid pid {pid}"));
         }
@@ -2489,7 +2489,7 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        signal_pidfd(child.id(), Signal::Term).unwrap();
+        signal_pidfd(child.id(), Signal::TERM).unwrap();
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(libc::SIGTERM));
     }

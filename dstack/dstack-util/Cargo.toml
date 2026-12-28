@@ -14,7 +14,6 @@ nvattest.workspace = true
 aes-gcm.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-curve25519-dalek.workspace = true
 fs-err.workspace = true
 getrandom = { workspace = true, features = ["std"] }
 hex.workspace = true
