@@ -233,7 +233,10 @@ Requirements for **both** VMs:
 - `core.auth_api.type = "webhook"`
 
 `kms-dst` onboards through the public `KMS.GetKmsKey` without a `source_token`,
-so `kms-src` also needs `core.onboard.public_key_handover = true`.
+so `kms-src` also needs `core.onboard.public_key_handover = true`. The switch
+alone is not enough to start: the admin listener is on by default, so also set
+`[listeners.admin] enabled = false` or give the listener a credential. `kms-dst`
+needs one of these setups too.
 
 Point them at different auth services. If using host-local `dstack-auth` with QEMU user-mode networking:
 

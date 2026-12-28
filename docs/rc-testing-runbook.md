@@ -156,7 +156,8 @@ KMS first, then gateway, then the app. Each needs the previous one's identity.
    and needs an Ethereum RPC endpoint. The KMS refuses to start without a
    key handover path, dev auth included: give it `[listeners.admin]` with TLS
    (`key`, `certs`) and an `auth_token_hash`, or set
-   `core.onboard.public_key_handover = true`.
+   `core.onboard.public_key_handover = true` and turn that listener off with
+   `enabled = false`, since it is on by default.
 
 3. **Gateway as a CVM** with `--kms`. Internal ports are RPC 8000, admin 8001,
    WireGuard 51820/udp, proxy 443.
