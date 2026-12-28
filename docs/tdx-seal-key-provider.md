@@ -15,7 +15,8 @@ keep using `key_provider: kms`.
   `0x1000444`, but not on a Xeon 6767P with microcode `0x10003c2`. A guest on a
   platform without sealing stops at boot with `the TDX module or CPU does not
   support hardware sealing`.
-- A dstack OS image that ships this provider, and a VMM that recognizes it.
+- A dstack OS image that ships this provider, and a VMM that recognizes it. With
+  a VMM newer than 0.6.8, the guest OS must be newer than 0.6.8 too.
 - Encrypted storage, which is the default.
 
 No host configuration is needed. The guest kernel sets
@@ -68,9 +69,13 @@ gives no rollback protection: the host can restore an older copy of the disk.
 
 Keep `.instance_info`, the encrypted disk, and the launch configuration
 together. `.instance_info` holds the app id and the seed of the instance id,
-which RTMR3 covers, so the disk may not unlock without it. The guest stops
-before formatting a new disk if the host does not acknowledge storing a newly
-generated seed.
+which RTMR3 covers, so the disk may not unlock without it. The VMM generates and
+stores the seed before the first launch.
+
+VMM 0.6.8 or earlier can leave the seed to the guest. The guest then reports the
+one it generated, and stops before formatting the disk unless the VMM
+acknowledges the report. A newer VMM acknowledges it without storing the seed,
+so let a CVM finish its first boot before upgrading the VMM.
 
 When a measured input in the table changes, the CVM derives a different key and
 the disk does not unlock. The data stays intact: restoring the original
@@ -79,8 +84,10 @@ upgrades, compose changes, and VM resizing therefore need a migration path
 outside this provider, such as the KMS onboarding and replication flow.
 
 CVMs on guest OS 0.6.8 or earlier depend on SVNs stored in `.instance_info`,
-which newer VMMs do not keep. Before upgrading the VMM, move their state to a
-new CVM on a newer guest OS through the same flow.
+which newer VMMs do not keep. With a newer VMM, a new one stops before
+formatting its disk, and an existing one loses its SVNs at the next launch and
+stops at boot. Rolling the VMM back does not restore them. Before upgrading the
+VMM, move their state to a new CVM on a newer guest OS through the same flow.
 
 ## TCB updates
 
