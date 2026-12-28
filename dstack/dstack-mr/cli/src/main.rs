@@ -53,7 +53,8 @@ struct MachineConfig {
     #[arg(long, default_value = "false")]
     smm: Bool,
 
-    /// PCI hole64 size (accepts decimal or hex with 0x prefix)
+    /// PCI hole64 size (accepts decimal or hex with 0x prefix); 0 means unset,
+    /// as in vmm.toml: QEMU chooses the size
     #[arg(long, value_parser = parse_memory_size)]
     pci_hole64_size: Option<u64>,
 
@@ -113,6 +114,14 @@ struct MachineConfig {
     json: bool,
 }
 
+impl MachineConfig {
+    /// The size QEMU is told, if any. The VMM and the verifier treat 0 as
+    /// unset too.
+    fn explicit_pci_hole64_size(&self) -> Option<u64> {
+        self.pci_hole64_size.filter(|&size| size > 0)
+    }
+}
+
 fn parse_root_bus_device(value: &str) -> Result<dstack_types::RootBusDevice, String> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map_err(|_| format!("expected endpoint or root_port, got {value}"))
@@ -157,7 +166,7 @@ fn main() -> Result<()> {
                 .normalized_setup_header(image_info.kernel_header_normalized)
                 .maybe_pic(config.pic)
                 .smm(config.smm)
-                .maybe_pci_hole64_size(config.pci_hole64_size)
+                .maybe_pci_hole64_size(config.explicit_pci_hole64_size())
                 .hugepages(config.hugepages)
                 .numa_nodes(&numa_nodes)
                 .num_gpus(config.num_gpus)
@@ -489,4 +498,21 @@ fn run_diagnose(config: &DiagnoseConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_pci_hole64_size_is_unset() {
+        let size = |args: &[&str]| {
+            let args = [&["measure", "metadata.json"], args].concat();
+            MachineConfig::parse_from(args).explicit_pci_hole64_size()
+        };
+        assert_eq!(size(&[]), None);
+        assert_eq!(size(&["--pci-hole64-size", "1P"]), Some(1 << 50));
+        assert_eq!(size(&["--pci-hole64-size", "0"]), None);
+        assert_eq!(size(&["--pci-hole64-size", "0x0"]), None);
+    }
 }
