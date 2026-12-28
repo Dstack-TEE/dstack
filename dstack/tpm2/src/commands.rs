@@ -54,13 +54,7 @@ impl TpmContext {
 
     /// Check if an NV index exists
     pub fn nv_exists(&mut self, index: u32) -> Result<bool> {
-        let mut cmd = TpmCommand::new(TpmCc::NvReadPublic);
-        cmd.add_handle(index);
-
-        let response = self.device.execute(&cmd.finalize())?;
-
-        // If successful, the NV index exists
-        Ok(response.is_success())
+        Ok(self.nv_read_public_if_exists(index)?.is_some())
     }
 
     /// Read NV public area to get size
@@ -71,25 +65,40 @@ impl TpmContext {
 
     /// Read NV public area and its TPM name.
     pub fn nv_read_public_with_name(&mut self, index: u32) -> Result<(TpmsNvPublic, Vec<u8>)> {
+        self.nv_read_public_if_exists(index)?
+            .with_context(|| format!("NV index 0x{index:08x} is not defined"))
+    }
+
+    /// Read NV public area and its TPM name, or `None` if the index is not
+    /// defined.
+    ///
+    /// Only the TPM's own answer counts as undefined. Any other failure is an
+    /// error, because callers write new data to an index they find missing.
+    fn nv_read_public_if_exists(&mut self, index: u32) -> Result<Option<(TpmsNvPublic, Vec<u8>)>> {
         let mut cmd = TpmCommand::new(TpmCc::NvReadPublic);
         cmd.add_handle(index);
 
         let response = self.device.execute(&cmd.finalize())?;
-        response.ensure_success().context("NV_ReadPublic failed")?;
+        if matches!(response.response_code, TPM_RC_HANDLE | TPM_RC_HANDLE_1) {
+            return Ok(None);
+        }
+        response
+            .ensure_success()
+            .with_context(|| format!("NV_ReadPublic failed for index 0x{index:08x}"))?;
 
         let mut buf = response.data_buffer();
         let nv_public = Tpm2bNvPublic::unmarshal(&mut buf)?;
         let name = buf.get_tpm2b()?;
 
-        Ok((nv_public.nv_public, name))
+        Ok(Some((nv_public.nv_public, name)))
     }
 
-    /// Read data from an NV index
+    /// Read data from an NV index, or `None` if the index is not defined or
+    /// was never written.
     pub fn nv_read(&mut self, index: u32) -> Result<Option<Vec<u8>>> {
         // First get the NV public to know the size
-        let nv_public = match self.nv_read_public(index) {
-            Ok(p) => p,
-            Err(_) => return Ok(None), // NV index doesn't exist
+        let Some((nv_public, _)) = self.nv_read_public_if_exists(index)? else {
+            return Ok(None);
         };
 
         let total_size = nv_public.data_size as usize;
@@ -116,8 +125,13 @@ impl TpmContext {
             cmd.add_u16(offset);
 
             let response = self.device.execute(&cmd.finalize())?;
+            // An interrupted first write leaves an index that holds nothing.
+            if response.response_code == TPM_RC_NV_UNINITIALIZED {
+                return Ok(None);
+            }
             if !response.is_success() {
                 // Try with NV index as auth handle instead
+                let owner_error = response.error_description();
                 let mut cmd = TpmCommand::with_sessions(TpmCc::NvRead);
                 cmd.add_handle(index);
                 cmd.add_handle(index);
@@ -127,7 +141,11 @@ impl TpmContext {
 
                 let response = self.device.execute(&cmd.finalize())?;
                 if !response.is_success() {
-                    return Ok(None);
+                    anyhow::bail!(
+                        "NV_Read failed for index 0x{index:08x} at offset {offset}: \
+                         {owner_error} (owner auth), {} (index auth)",
+                        response.error_description()
+                    );
                 }
 
                 let mut buf = response.skip_parameter_size()?;
@@ -871,6 +889,62 @@ impl TpmContext {
 mod tests {
     use super::*;
 
+    const NV_INDEX: u32 = 0x0180_1101;
+
+    /// A TPM that gives `answers` in order, whatever it is asked, then hangs up.
+    fn scripted_tpm(answers: &[TpmResponse]) -> TpmContext {
+        struct Script(std::io::Cursor<Vec<u8>>);
+        impl Read for Script {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Script {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let answers = answers.iter().flat_map(|answer| answer.to_bytes());
+        let script = Script(std::io::Cursor::new(answers.collect()));
+        TpmContext::from_stream(script, "scripted TPM")
+    }
+
+    fn error(response_code: u32) -> TpmResponse {
+        TpmResponse {
+            tag: TpmSt::NoSessions,
+            response_code,
+            data: vec![],
+        }
+    }
+
+    /// The NV_ReadPublic answer for an index of `size` bytes.
+    fn nv_public(size: u16, attributes: u32) -> TpmResponse {
+        let nv_public = TpmsNvPublic::new(NV_INDEX, size, TpmaNv(attributes));
+        let mut data = CommandBuffer::new();
+        Tpm2bNvPublic { nv_public }.marshal(&mut data);
+        data.put_tpm2b(&[0x00, 0x0b]);
+        TpmResponse {
+            tag: TpmSt::NoSessions,
+            response_code: 0,
+            data: data.into_vec(),
+        }
+    }
+
+    /// The NV_Read answer carrying `chunk`.
+    fn nv_chunk(chunk: &[u8]) -> TpmResponse {
+        let mut data = CommandBuffer::new();
+        data.put_u32(2 + chunk.len() as u32);
+        data.put_tpm2b(chunk);
+        TpmResponse {
+            tag: TpmSt::Sessions,
+            response_code: 0,
+            data: data.into_vec(),
+        }
+    }
+
     #[test]
     fn get_handles_stops_when_the_tpm_goes_backwards() {
         use std::io::{Read, Write};
@@ -909,6 +983,66 @@ mod tests {
         assert!(ctx.get_handles(0x8100_0000, 0x81ff_ffff).is_err());
         drop(ctx);
         assert_eq!(server.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn nv_read_returns_the_whole_index() {
+        let content = (0..1500).map(|i| i as u8).collect::<Vec<_>>();
+        let mut tpm = scripted_tpm(&[
+            nv_public(1500, TpmaNv::WRITTEN),
+            nv_chunk(&content[..1024]),
+            nv_chunk(&content[1024..]),
+        ]);
+        assert_eq!(tpm.nv_read(NV_INDEX).unwrap(), Some(content));
+
+        // The owner is refused, the index authorizes its own read.
+        let public = nv_public(3, TpmaNv::WRITTEN);
+        let mut tpm = scripted_tpm(&[public, error(0x149), nv_chunk(&[1, 2, 3])]);
+        assert_eq!(tpm.nv_read(NV_INDEX).unwrap(), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn nv_read_returns_data_not_marked_as_written() {
+        let mut tpm = scripted_tpm(&[nv_public(3, 0), nv_chunk(&[1, 2, 3])]);
+        assert_eq!(tpm.nv_read(NV_INDEX).unwrap(), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn an_undefined_nv_index_is_missing() {
+        // TPM_RC_HANDLE, with and without the number of the handle.
+        for code in [0x18b, 0x8b] {
+            let undefined = || scripted_tpm(&[error(code)]);
+            assert!(!undefined().nv_exists(NV_INDEX).unwrap(), "0x{code:x}");
+            assert_eq!(undefined().nv_read(NV_INDEX).unwrap(), None);
+            assert!(undefined().nv_read_public(NV_INDEX).is_err());
+        }
+    }
+
+    #[test]
+    fn an_nv_index_that_was_never_written_reads_as_missing() {
+        // Left behind by a `seal` that was interrupted after NV_DefineSpace.
+        let unwritten = || scripted_tpm(&[nv_public(64, 0), error(0x14a)]);
+        assert!(unwritten().nv_exists(NV_INDEX).unwrap());
+        assert_eq!(unwritten().nv_read(NV_INDEX).unwrap(), None);
+    }
+
+    #[test]
+    fn a_failing_tpm_does_not_make_an_nv_index_missing() {
+        // TPM_RC_FAILURE, TPM_RC_VALUE for handle 1, TPM_RC_RETRY
+        for code in [0x101, 0x184, 0x922] {
+            let failing = || scripted_tpm(&[error(code)]);
+            assert!(failing().nv_exists(NV_INDEX).is_err(), "0x{code:x}");
+            let err = failing().nv_read(NV_INDEX).unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("{code:x}")), "{err:#}");
+        }
+        assert!(scripted_tpm(&[]).nv_exists(NV_INDEX).is_err());
+        assert!(scripted_tpm(&[]).nv_read(NV_INDEX).is_err());
+
+        // The index is there, but the TPM refuses to read it.
+        let public = nv_public(3, TpmaNv::WRITTEN);
+        let mut tpm = scripted_tpm(&[public, error(0x922), error(0x12f)]);
+        let err = format!("{:#}", tpm.nv_read(NV_INDEX).unwrap_err());
+        assert!(err.contains("922") && err.contains("12f"), "{err}");
     }
 
     #[test]
