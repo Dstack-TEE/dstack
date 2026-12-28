@@ -160,7 +160,7 @@ Before a data provider shares sensitive data, they should:
 2. Get the attestation quote and verify the compose hash matches
 3. Confirm it's running on genuine TDX + NVIDIA CC hardware
 
-The compose hash is a hash of your docker-compose.yaml. It's included in the attestation quote, so data providers can verify exactly what code will process their data.
+The compose hash is the SHA-256 of `app-compose.json`, which contains your docker-compose.yaml. It's included in the attestation quote, so data providers can verify exactly what code will process their data.
 
 ```python
 from dstack_sdk import DstackClient
@@ -169,7 +169,7 @@ client = DstackClient()
 info = client.info()
 
 print(f"Compose hash: {info.compose_hash.hex()}")
-# Data provider compares this against the docker-compose they reviewed
+# Data provider compares this against the hash of the app-compose.json they reviewed
 ```
 
 Full example: [dstack-examples/ai/training](https://github.com/Dstack-TEE/dstack-examples/tree/main/ai/training).

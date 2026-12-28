@@ -7,7 +7,7 @@ Attestation is cryptographic proof that your app runs in genuine TEE hardware wi
 When you verify a dstack deployment, you're checking three things:
 
 1. **Genuine platform** - Vendor signatures confirm real attested hardware or platform generated the proof (Intel TDX, AMD SEV-SNP, AWS NitroTPM, Nitro Enclave, or NVIDIA CC)
-2. **Correct code** - The compose-hash matches your docker-compose configuration
+2. **Correct code** - The compose-hash matches your `app-compose.json`, which contains the docker-compose file
 3. **Secure environment** - OS and firmware measurements show no tampering
 
 If any of these fail, the cryptographic proof won't verify.

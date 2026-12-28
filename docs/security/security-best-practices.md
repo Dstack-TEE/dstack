@@ -198,10 +198,16 @@ code originated the event name: privileged code inside the CVM can append
 additional measured events after boot.
 
 Policies that trust a named V2 event must therefore also validate ordering and
-the boot boundary. In particular, select the expected claim before
-`boot-mr-done`/`system-ready`, reject duplicate trusted claim names, and replay
-the complete quoted chain. Never accept an arbitrary later event solely because
-its digest matches its supplied pre-image.
+the boot boundary. In particular, replay the complete quoted chain and select
+the expected claim before `system-ready`. Never accept an arbitrary later event
+solely because its digest matches its supplied pre-image.
+
+Before `system-ready`, the guest emits every
+[event name](../tutorials/attestation-verification.md#expected-rtmr3-events) at
+most once, so reject a log that repeats one there. The exception is
+`init-script-hash`, which occurs once per init script: compare the whole list, in
+order. dstack's decoder, which `dstack-verifier` uses, does not make this check
+for you. It takes the first event of a name and refuses only a second `app-epoch`.
 
 V2 is a coordinated upgrade. Upgrade every KMS, gateway, verifier, and other
 relying party before enabling `event_log_version: 2`; older verifiers interpret
