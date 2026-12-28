@@ -157,10 +157,17 @@ impl TpmContext {
                 result.extend_from_slice(&data);
             }
 
+            let read = result.len() - offset as usize;
+            if read != read_size as usize {
+                anyhow::bail!(
+                    "NV_Read returned {read} bytes instead of {read_size} \
+                     for index 0x{index:08x} at offset {offset}"
+                );
+            }
+
             offset += read_size;
         }
 
-        result.truncate(total_size);
         Ok(Some(result))
     }
 
@@ -1051,5 +1058,16 @@ mod tests {
         assert_eq!(sel.hash, TpmAlgId::Sha256);
         // PCR 0, 1, 2, 7 = bits 0, 1, 2, 7 = 0b10000111 = 0x87
         assert_eq!(sel.pcr_select[0], 0x87);
+    }
+
+    #[test]
+    fn nv_read_rejects_a_chunk_of_another_length() {
+        for chunk in [&[1, 2][..], &[1, 2, 3, 4]] {
+            let public = || nv_public(3, TpmaNv::WRITTEN);
+            let mut tpm = scripted_tpm(&[public(), nv_chunk(chunk)]);
+            assert!(tpm.nv_read(NV_INDEX).is_err());
+            let mut tpm = scripted_tpm(&[public(), error(0x149), nv_chunk(chunk)]);
+            assert!(tpm.nv_read(NV_INDEX).is_err());
+        }
     }
 }
