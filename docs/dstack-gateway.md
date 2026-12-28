@@ -200,19 +200,97 @@ app and instance ids.
 Whether registrations with a missing or invalid proof are refused is one
 cluster-wide switch stored in the replicated KV, read with
 `GetWgKeyProofConfig` and toggled at runtime with `SetWgKeyProofConfig`
-(admin RPCs). It is off until set. Off, a missing or invalid proof is accepted,
-and an invalid one is logged as a warning. On, both are refused.
-Turn it on only after every CVM sends a proof and every node is upgraded: a node
+(admin RPCs). It is off until set. Off, a missing or invalid proof is accepted:
+an invalid one is logged as a warning, a missing one only at `debug` level. On,
+both are refused.
+Turn it on only after [every CVM sends a
+proof](#check-that-every-cvm-sends-a-proof) and every node is upgraded: a node
 verifies only the registrations it receives, and its peers accept whatever it
 replicates. If the stored policy cannot be decoded, nodes fail closed and
 require proofs until it is overwritten. The proof is checked at registration
 and not stored, so records written before the policy was turned on are not
-re-checked.
+re-checked: see [Records from before the
+policy](#records-from-before-the-policy).
 
 A proof is made for one node's key, so if the CVM's gateway URL is a balancer,
 it must keep a connection on one node (`Info` and `RegisterCvm` share it). A
 balancer that routes each request separately can split the two, and that node
 then refuses the proof.
+
+### Check that every CVM sends a proof
+
+Guests before 0.6.6 send no proof. If you turn the policy on too early, running
+CVMs keep their route, so nothing seems wrong. But the old ones are refused when
+they start again, and a 0.5.x guest then reboots in a loop instead of starting
+its app. Turning the policy off lets them in again. But a VMM from 0.6.0 on stops
+after five restarts by default, and then you have to start the CVM by hand.
+
+Check the images first: on each VMM host, `vmm-cli.py lsvm -v` lists the image
+of every CVM, including the stopped ones. Upgrade every guest older than 0.6.6.
+
+Then check what the gateway receives, because a newer guest can fail to send a
+valid proof too. Restart every node, one at a time, with
+`RUST_LOG=info,dstack_gateway::main_service=debug`, since a CVM registers with
+only one of them. When all of them run with it, wait ten minutes and save what
+each node logged in that time as `gateway-<node>.log`:
+
+```bash
+grep -h 'WireGuard key proof' gateway-*.log
+# ... [<instance id>] registering without a WireGuard key proof
+```
+
+If every node ran with this value, no output means that every CVM that
+registered sent a valid proof. The log alone is not enough: stopped CVMs do not
+register, and guests before 0.5.7 do so only when they start or lose their
+tunnel.
+
+A gateway that runs as a CVM sets `RUST_LOG` in its `docker-compose.yaml`, so
+changing it also changes the compose hash. Allow the new hash before you restart
+the node.
+
+### Records from before the policy
+
+A record from before can hold another CVM's key, and the CVM that owns the key
+is then refused although its proof is valid. The node it registers with logs
+`cvm registration refused` with `WireGuard public key is already registered to
+another instance`. With proofs required, only a CVM that holds the private key
+gets as far as this error, so the other record is the wrong one. The refused
+CVM's own tunnel can keep that record from expiring, because the gateway counts
+handshakes by key.
+
+Look for such records once, after turning the policy on. A CVM that sends proofs
+registers again about every three minutes, and each success is logged as `cvm
+registered`, so a record without such a line has not been proven. When
+`GetWgKeyProofConfig` shows the policy on every node, wait ten minutes and save
+what each node logged in that time as `gateway-<node>.log`. With `ADMIN_ADDR`
+and `AUTH` from Step 3, this lists the unproven records of the whole cluster:
+
+```bash
+sed -n '/ ra_rpc/d; s/.*cvm registered.* instance_id=\([0-9a-f]*\).*/\1/p' \
+  gateway-*.log | sort -u > proven.txt
+curl -sSf "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/Status" |
+  jq -r '.hosts[].instance_id' | sort | comm -23 - proven.txt
+```
+
+No output and no error means that every record has been proven. A healthy CVM is
+listed too if a node's log is missing (rotated, or its container re-created) or
+leaves out `info` lines, so get that log first. Then look for `cvm registration
+refused` with the listed id: a CVM whose proof is missing or invalid stays out
+once removed, until that is fixed.
+
+Removing a healthy CVM cuts its route until it registers again, about three
+minutes, or until it starts if it is stopped. It also deletes what was set with
+`SetInstanceReady` and `SetInstancePortPolicy`. Remove the records on any one
+node, then run the list again:
+
+```bash
+curl -sSf -X POST "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/RemoveCvm" \
+  -H "Content-Type: application/json" -d '{"instance_id":"<instance id>"}'
+# {"record_existed":true,"removed_locally":true}
+```
+
+The refused CVM gets in on its next attempt. Restarting it works too, because a
+CVM makes a new key when it boots.
 
 ## Metrics
 
