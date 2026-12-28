@@ -388,10 +388,14 @@ current source: a wrong one makes the check meaningless.
 
 | Deployed from | `UpgradeKms` | `UpgradeApp` |
 | --- | --- | --- |
-| 0.5.x | `DstackKmsV059.sol:DstackKms` | `DstackAppV059.sol:DstackApp` |
+| 0.5.4 and later 0.5.x | `DstackKmsV059.sol:DstackKms` | `DstackAppV059.sol:DstackApp` |
 | 0.6.0 to 0.6.3 | `DstackKmsV060.sol:DstackKms` | `DstackAppV060.sol:DstackApp` |
 | 0.6.6, 0.6.7 | build info | `DstackAppV067.sol:DstackApp` |
 | other | build info | build info |
+
+The contracts of 0.5.0 to 0.5.3, `KmsAuth` and `AppAuth`, have a different
+storage layout and cannot be upgraded in place. Do not name V059 for them: the
+check would pass, and the upgraded proxy would misread its state.
 
 For "build info", build the contracts of that release and copy the result:
 ```bash
