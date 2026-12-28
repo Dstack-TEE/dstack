@@ -286,11 +286,14 @@ but if everything passes, arrange a failure deliberately.
 
 The last row is the cheapest way to arrange one. `dstack-verifier --verify
 req.json`, with `req.json` holding `{"attestation": "<hex>"}` captured from
-`/v1/Attest`, gives a full result offline. Flip one byte and re-run: a flip
-inside the report signature or the launch measurement must come back
-`VEK does not sign the attestation report`. Choose the byte deliberately —
-flipping into the outer MessagePack framing instead fails at decode, which proves only
-that the parser works.
+`/v1/Attest`, gives a full result without the CVM. It needs the network: AMD's
+certificates and revocation list come from the KDS, the TDX collateral from the
+PCCS. Flip one byte and re-run: a flip inside the launch measurement, which
+follows your report data in the SNP report, must come back `VEK does not sign
+the attestation report`. On AMD leave ~25s between the two runs, or the second
+one ends in the 429 of section 9.4 instead. Choose the byte deliberately —
+flipping into the outer MessagePack framing, or a `cc`, which marks a byte from
+`80` up, instead fails at decode, which proves only that the parser works.
 
 ### One `curl` does not cover the proxy
 
@@ -434,8 +437,8 @@ differs in both.
 
 ### 9.4 KDS is on the critical path
 
-Verification needs the ASK and VCEK certificates. They come from
-`https://kdsintf.amd.com`, a **single global endpoint with no mirror**, rate
+Verification needs the ASK and VCEK certificates and AMD's revocation list. They
+come from `https://kdsintf.amd.com`, a **single global endpoint with no mirror**, rate
 limited to roughly one identical request per 10s, and unreachable for an entire
 test round — TCP timeouts and 100% ICMP loss from five vantage points across four
 autonomous systems and two continents, while every other external service
@@ -483,10 +486,12 @@ export default {
                                   headers: { "cache-control": "no-store" } });
     }
 
-    // 3. Every KDS response says `Cache-Control: no-cache`; override it.
+    // 3. Every KDS response says `Cache-Control: no-cache`; override it, but
+    //    refresh the revocation list every hour.
+    const maxAge = url.pathname.endsWith("/crl") ? 3600 : 2592000;
     const res = new Response(body, { headers: {
       "content-type": "application/octet-stream",
-      "cache-control": "public, max-age=2592000",
+      "cache-control": `public, max-age=${maxAge}`,
     }});
     ctx.waitUntil(cache.put(key, res.clone()));
     return res;
@@ -499,8 +504,9 @@ the ARK is compiled in, so a mirror can withhold or replay genuine certificates
 but cannot forge one. Two fetches of one VCEK URL return different bytes — AMD
 re-issues rather than serving a fixed object — but any valid copy is as good as
 another, and a VCEK is valid for seven years. Bound the TTL anyway: dstack checks
-no CRL and no certificate validity dates, and an unbounded cache would make that
-permanent rather than merely current.
+no certificate validity dates, and an unbounded cache would make that permanent
+rather than merely current. The revocation list expires after some weeks, and
+while a mirror serves an expired one, every SNP verification fails.
 
 Do not plan on serving the certificates from the host instead. The verifier side
 supports it — `normalize_kernel_cert_table` reads ASK and VCEK from the SNP
@@ -514,7 +520,7 @@ A note for whoever touches this code: the ARK is already compiled in, and the AR
 fetched from KDS is discarded (`let (_fetched_ark, ask) = ...`). The network
 request exists only to obtain the ASK, which is equally static per product family.
 Bundling it would remove the `cert_chain` request entirely, leaving only the
-per-chip VCEK.
+per-chip VCEK and the revocation list.
 
 ### 9.5 Reaching the API that holds the keys
 

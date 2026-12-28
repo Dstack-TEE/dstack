@@ -16,7 +16,7 @@ The fixture is derived from the real SEV-SNP attestation under
 - the embedded config is normalized to the current
   `sha256sum.txt + measurement.snp.cbor` schema;
 - the pinned ASK/VCEK PEMs are embedded in the attestation `cert_chain`, so the
-  verifier test is fully offline and does not call AMD KDS.
+  verifier test fetches only the revocation list from AMD KDS.
 
 To verify manually without image download:
 
