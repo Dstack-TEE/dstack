@@ -34,7 +34,7 @@ use dstack_guest_agent_rpc::v1::{
     GetKeyResponse, GpuEvidenceBundle, HealthRequest, HealthResponse, InfoRequest, InfoResponse,
     IssueCertRequest, IssueCertResponse, VersionRequest, VersionResponse,
 };
-use dstack_types::GPU_ATTESTATION_OUTPUT;
+use dstack_types::{GPU_ATTESTATION_OUTPUT, PPCIE_ATTESTATION_OUTPUT};
 use fs_err as fs;
 use ra_rpc::{CallContext, RpcCall};
 use tracing::warn;
@@ -58,6 +58,10 @@ const GPU_FORMAT_ON_DEMAND: &str = "nvidia-nvattest-collect-evidence-json-v1";
 /// look like" -- and a verifier for one does not appraise the other. Sharing a
 /// tag would leave a consumer no way to tell them apart.
 const GPU_FORMAT_BOOTTIME: &str = "nvidia-nvattest-boottime-json-v1";
+
+/// Format tag for the boot record of a PPCIe launch, a JSON object wrapping the
+/// GPU and NVSwitch nvattest outputs.
+const GPU_FORMAT_BOOTTIME_PPCIE: &str = "nvidia-nvattest-boottime-ppcie-json-v1";
 
 /// Read the GPU attestation output saved during boot.
 ///
@@ -85,15 +89,23 @@ fn read_gpu_attestation(path: &Path) -> Option<Vec<u8>> {
 /// Opt-in, so a caller that does not care about GPUs neither pays the disk read
 /// nor carries the payload. Returns the same bundle shape `AttestGpu` uses, so
 /// a consumer needs one parser rather than two; absence is the empty list.
-fn boottime_gpu_evidence(include: bool, path: &Path) -> Vec<GpuEvidenceBundle> {
+///
+/// A PPCIe launch also leaves the plain GPU output on disk, but only the PPCIe
+/// record matches the measured event, so it takes precedence.
+fn boottime_gpu_evidence(include: bool, path: &Path, ppcie_path: &Path) -> Vec<GpuEvidenceBundle> {
     if !include {
         return Vec::new();
     }
+    let (path, format) = if ppcie_path.exists() {
+        (ppcie_path, GPU_FORMAT_BOOTTIME_PPCIE)
+    } else {
+        (path, GPU_FORMAT_BOOTTIME)
+    };
     read_gpu_attestation(path)
         .map(|evidence| {
             vec![GpuEvidenceBundle {
                 vendor: GPU_VENDOR.to_string(),
-                format: GPU_FORMAT_BOOTTIME.to_string(),
+                format: format.to_string(),
                 evidence,
             }]
         })
@@ -159,16 +171,20 @@ impl V1RpcHandler {
         Self { state }
     }
 
-    /// Derive the key named by `(domain, algorithm)` together with its
-    /// signature chain.
-    fn derive(&self, domain: &str, algorithm: &str) -> Result<(AppKey, Vec<Vec<u8>>)> {
+    /// Derive the key named by `(domain, algorithm)` under the app root of
+    /// `root_epoch`, together with its signature chain and that epoch.
+    async fn derive(
+        &self,
+        domain: &str,
+        algorithm: &str,
+        root_epoch: Option<u32>,
+        app_epoch: Option<u32>,
+    ) -> Result<(AppKey, Vec<Vec<u8>>, u32, u32)> {
         let algorithm = Algorithm::parse(algorithm)?;
-        let key = AppKey::derive(self.state.app_root_k256_key(), domain, algorithm)?;
-        let chain = vec![
-            key.claim_signature(self.state.app_root_signing_key()?)?,
-            self.state.kms_k256_signature().to_vec(),
-        ];
-        Ok((key, chain))
+        let root = self.state.app_root(root_epoch, app_epoch).await?;
+        let key = AppKey::derive(&root.k256_key, domain, algorithm)?;
+        let chain = vec![key.claim_signature(&root.signing_key)?, root.kms_signature];
+        Ok((key, chain, root.epoch, root.app_epoch))
     }
 }
 
@@ -196,11 +212,20 @@ impl DstackGuestRpc for V1RpcHandler {
     }
 
     async fn get_key(self, request: GetKeyRequest) -> Result<GetKeyResponse> {
-        let (key, signature_chain) = self.derive(&request.domain, &request.algorithm)?;
+        let (key, signature_chain, root_epoch, app_epoch) = self
+            .derive(
+                &request.domain,
+                &request.algorithm,
+                request.root_epoch,
+                request.app_epoch,
+            )
+            .await?;
         Ok(GetKeyResponse {
             key: key.secret(),
             public_key: key.public_key(),
             signature_chain,
+            root_epoch,
+            app_epoch,
         })
     }
 
@@ -215,6 +240,7 @@ impl DstackGuestRpc for V1RpcHandler {
             boottime_gpu_evidence: boottime_gpu_evidence(
                 request.include_boottime_gpu_evidence,
                 Path::new(GPU_ATTESTATION_OUTPUT),
+                Path::new(PPCIE_ATTESTATION_OUTPUT),
             ),
         })
     }
@@ -342,7 +368,52 @@ mod tests {
         GetKeyRequest {
             domain: domain.to_string(),
             algorithm: algorithm.to_string(),
+            root_epoch: None,
+            app_epoch: None,
         }
+    }
+
+    #[tokio::test]
+    async fn get_key_selects_the_root_epoch() {
+        let (state, _guard) = state().await;
+        let handler = || V1RpcHandler::new(state.clone());
+        let request = |root_epoch| GetKeyRequest {
+            root_epoch,
+            ..get_key_request("storage-encryption", "secp256k1")
+        };
+
+        let current = handler().get_key(request(None)).await.unwrap();
+        assert_eq!(current.root_epoch, 0);
+        assert_eq!(current.app_epoch, 0);
+        assert!(handler()
+            .get_key(GetKeyRequest {
+                app_epoch: Some(1),
+                ..request(None)
+            })
+            .await
+            .is_err());
+        assert_eq!(
+            handler().get_key(request(Some(0))).await.unwrap().key,
+            current.key
+        );
+        assert!(handler().get_key(request(Some(1))).await.is_err());
+    }
+
+    /// Older epochs come from the KMS once and are then served from memory;
+    /// the fixture has no KMS, so the cache is filled directly.
+    #[tokio::test]
+    async fn an_older_root_is_fetched_once_and_cached() {
+        let (state, _guard) = state().await;
+        let key = crate::rpc_service::tests::HISTORICAL_K256_KEY.to_vec();
+        state
+            .insert_historical_root(1, key.clone(), vec![0xab; 65])
+            .await;
+        let root = state.historical_root(1, 0).await.unwrap();
+        assert_eq!(root.k256_key, key);
+        assert_eq!(root.kms_signature, [0xab; 65]);
+        // An uncached epoch needs the KMS, which a local key provider lacks.
+        assert!(state.historical_root(2, 0).await.is_err());
+        assert!(state.historical_root(1, 1).await.is_err());
     }
 
     /// The fixture's app root key is what `keys::tests` committed its vectors
@@ -458,6 +529,7 @@ mod tests {
                 path: "storage-encryption".to_string(),
                 purpose: "signing".to_string(),
                 algorithm: "secp256k1".to_string(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -482,6 +554,7 @@ mod tests {
                 path: "test".to_string(),
                 purpose: "signing".to_string(),
                 algorithm: String::new(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -556,7 +629,9 @@ mod tests {
         output.write_all(evidence.as_bytes()).unwrap();
         output.flush().unwrap();
 
-        let bundles = boottime_gpu_evidence(true, output.path());
+        let dir = tempfile::tempdir().unwrap();
+        let ppcie_path = dir.path().join("ppcie");
+        let bundles = boottime_gpu_evidence(true, output.path(), &ppcie_path);
         assert_eq!(bundles.len(), 1);
         assert_eq!(bundles[0].vendor, "nvidia");
         // The tag that separates the boot record from on-demand collection.
@@ -566,14 +641,22 @@ mod tests {
         // bytes, so anything that reformats the JSON breaks verification.
         assert_eq!(bundles[0].evidence, evidence.as_bytes());
 
-        assert!(boottime_gpu_evidence(false, output.path()).is_empty());
+        assert!(boottime_gpu_evidence(false, output.path(), &ppcie_path).is_empty());
+
+        let ppcie_evidence = br#"{"gpu_output":"","nvswitch_output":""}"#;
+        std::fs::write(&ppcie_path, ppcie_evidence).unwrap();
+        let bundles = boottime_gpu_evidence(true, output.path(), &ppcie_path);
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].format, "nvidia-nvattest-boottime-ppcie-json-v1");
+        assert_eq!(bundles[0].evidence, ppcie_evidence);
     }
 
     /// No GPU output is the empty list, not a bundle carrying nothing.
     #[tokio::test]
     async fn attest_returns_no_bundle_when_there_is_no_gpu_output() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(boottime_gpu_evidence(true, &dir.path().join("missing")).is_empty());
+        let missing = dir.path().join("missing");
+        assert!(boottime_gpu_evidence(true, &missing, &missing).is_empty());
     }
 
     #[test]

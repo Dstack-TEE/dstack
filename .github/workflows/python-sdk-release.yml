@@ -25,18 +25,25 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
-      - name: Install PDM
-        run: pip install pdm
+      # Build with the pinned, hash-checked backend alone: pdm-backend has no
+      # dependencies on Python >= 3.10, so nothing else is resolved in this
+      # credentialed job.
+      - name: Install build backend
+        run: |
+          echo 'pdm-backend==2.5.0 --hash=sha256:5b8746b567a16a1fd506ce66ee28e89d46374526f52238aa1b96cc2c08245c63' > "$RUNNER_TEMP/build-requirements.txt"
+          pip install --require-hashes --no-deps -r "$RUNNER_TEMP/build-requirements.txt"
 
       - name: Build distribution
         working-directory: sdk/python
-        run: pdm build
+        run: python -c "from pdm.backend import build_sdist, build_wheel; build_sdist('dist'); build_wheel('dist')"
 
       - name: Parse and verify version
         id: version
@@ -66,20 +73,20 @@ jobs:
 
       - name: Publish to PyPI
         if: github.event_name == 'push' || github.event.inputs.target == 'pypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: sdk/python/dist
 
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
           packages-dir: sdk/python/dist
 
       - name: GitHub Release
         if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           name: "Python SDK v${{ steps.version.outputs.version }}"
           body: |

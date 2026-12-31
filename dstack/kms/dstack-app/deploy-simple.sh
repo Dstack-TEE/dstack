@@ -4,8 +4,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Deploy KMS with external auth-simple webhook
-# auth-simple runs outside the CVM (operator infrastructure)
+# Deploy KMS with an external dstack-auth webhook.
+# dstack-auth runs outside the CVM, on the operator host. Start it first:
+#   cargo build --release -p dstack-auth
+#   dstack-auth --config auth-config.json --port 3001
+# See docs/dstack-auth-operations.md.
 
 set -e
 
@@ -20,29 +23,32 @@ else
   # Create a template .env.simple file
   echo "Creating template .env.simple file..."
   cat >.env.simple <<EOF
-# Environment variables for KMS deployment with auth-simple
-# auth-simple runs OUTSIDE the CVM on operator infrastructure
+# Environment variables for KMS deployment with dstack-auth
+# dstack-auth runs OUTSIDE the CVM on the operator host
 
 # Required: The URL of the dstack-vmm RPC service
 # VMM_RPC=unix:../../../build/vmm.sock
 
-# Required: External auth-simple webhook URL (running on operator infrastructure)
-# AUTH_WEBHOOK_URL=http://your-auth-server:3001
+# Required: dstack-auth webhook URL as seen from inside the CVM. With QEMU
+# user-mode networking the host is 10.0.2.2; dstack-auth's default
+# 127.0.0.1 bind is reachable there.
+# AUTH_WEBHOOK_URL=http://10.0.2.2:3001
 
 # Required: The address of the KMS service listening on Host machine
 # KMS_RPC_ADDR=0.0.0.0:9201
+
+# Optional: the address of the KMS admin listener on the Host machine, which
+# other KMS nodes onboard from with ADMIN_TOKEN; firewall it to KMS nodes only
+# KMS_ADMIN_ADDR=127.0.0.1:9203
 
 # Required: The address of the guest agent service listening on Host machine
 # GUEST_AGENT_ADDR=127.0.0.1:9205
 
 # Required: The URL of the dstack app image download URL
-# IMAGE_DOWNLOAD_URL=https://github.com/Dstack-TEE/meta-dstack/releases/download/v0.5.5/dstack-0.5.5.tar.gz
-
-# Image hash verification feature flag
-VERIFY_IMAGE=true
+# IMAGE_DOWNLOAD_URL=https://github.com/Dstack-TEE/meta-dstack/releases/download/v0.5.16/dstack-0.5.16.tar.gz
 
 # The dstack OS image name to use for the KMS app
-OS_IMAGE=dstack-0.5.5
+OS_IMAGE=dstack-0.5.16
 
 # The dstack KMS image name to use for the KMS app
 KMS_IMAGE=dstacktee/dstack-kms@sha256:11ac59f524a22462ccd2152219b0bec48a28ceb734e32500152d4abefab7a62a
@@ -60,7 +66,6 @@ required_env_vars=(
   "KMS_RPC_ADDR"
   "GUEST_AGENT_ADDR"
   "IMAGE_DOWNLOAD_URL"
-  "VERIFY_IMAGE"
 )
 
 for var in "${required_env_vars[@]}"; do
@@ -88,7 +93,6 @@ subvar() {
 subvar AUTH_WEBHOOK_URL
 subvar IMAGE_DOWNLOAD_URL
 subvar ADMIN_TOKEN_HASH
-subvar VERIFY_IMAGE
 subvar KMS_IMAGE
 
 echo "Docker compose file:"
@@ -130,6 +134,7 @@ echo "Deploying KMS to dstack-vmm..."
   --compose .app-compose.json \
   --image "$OS_IMAGE" \
   --port "tcp:$KMS_RPC_ADDR:8000" \
+  ${KMS_ADMIN_ADDR:+--port "tcp:$KMS_ADMIN_ADDR:8002"} \
   --port "tcp:$GUEST_AGENT_ADDR:8090" \
   --vcpu 8 \
   --memory 8G \
@@ -140,5 +145,5 @@ echo "KMS deployed successfully!"
 echo ""
 echo "Next steps:"
 echo "1. Open http://127.0.0.1:${KMS_RPC_ADDR##*:}/ in your browser"
-echo "2. Bootstrap the KMS with your domain"
-echo "3. Add the KMS mrAggregated to your auth-simple config"
+echo "2. Add the KMS mrAggregated (Onboard.GetAttestationInfo) to your dstack-auth config"
+echo "3. Bootstrap the KMS with your domain"

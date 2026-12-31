@@ -23,7 +23,13 @@ fn canonical_sdk_json_round_trips() {
 fn the_nested_shape_is_rejected() {
     // The shape this replaced. Rejected rather than ignored, so an app-compose
     // written against a pre-release SDK cannot deploy and silently lose its
-    // health gating.
-    let nested = r#"{"runner":"bash","requirements":{"health_check":{"enabled":true}}}"#;
-    assert!(serde_json::from_str::<dstack_types::AppCompose>(nested).is_err());
+    // health gating. The same document parses with the flat shape, so nothing
+    // but the shape is what gets it rejected.
+    let parse = |health_check: &str| {
+        serde_json::from_str::<dstack_types::AppCompose>(&format!(
+            r#"{{"manifest_version":"3","name":"a","runner":"bash","requirements":{{"health_check":{health_check}}}}}"#
+        ))
+    };
+    parse("true").expect("the flat shape parses");
+    assert!(parse(r#"{"enabled":true}"#).is_err());
 }

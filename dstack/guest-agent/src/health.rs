@@ -297,9 +297,9 @@ async fn read_health_file(path: &str) -> Verdict {
             )
         }
         Err(err) => {
-            // The path is measured into the compose hash, so echoing it tells
-            // an anonymous caller nothing it could not read there -- but it is
-            // still app-authored text on its way to a log line.
+            // The path is in app-compose, which callers can read unless
+            // `public_tcbinfo` is false, so echoing it gives little away -- but
+            // it is still app-authored text on its way to a log line.
             return Verdict::unhealthy(
                 HEALTH_FILE_NAME,
                 format!("cannot read {}: {err}", sanitize(path)),
@@ -593,8 +593,11 @@ mod tests {
     async fn a_fifo_health_file_does_not_park_a_thread() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fifo = dir.path().join("health");
-        let path = std::ffi::CString::new(fifo.to_str().expect("utf8")).expect("cstring");
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("mkfifo");
 
         let verdict = tokio::time::timeout(
             Duration::from_secs(5),

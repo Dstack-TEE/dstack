@@ -10,6 +10,9 @@ use fs_err as fs;
 use size_parser::parse_memory_size;
 use std::path::PathBuf;
 
+#[cfg(test)]
+mod label_tests;
+
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
@@ -53,7 +56,8 @@ struct MachineConfig {
     #[arg(long, default_value = "false")]
     smm: Bool,
 
-    /// PCI hole64 size (accepts decimal or hex with 0x prefix)
+    /// PCI hole64 size (accepts decimal or hex with 0x prefix); 0 means unset,
+    /// as in vmm.toml: QEMU chooses the size
     #[arg(long, value_parser = parse_memory_size)]
     pci_hole64_size: Option<u64>,
 
@@ -65,6 +69,11 @@ struct MachineConfig {
     /// omitted means the layout --hugepages implies
     #[arg(long, value_delimiter = ',')]
     numa_pxb_buses: Vec<u8>,
+
+    /// Number of guest NUMA nodes without PXB expanders (every device on the
+    /// root bus)
+    #[arg(long, conflicts_with = "numa_pxb_buses")]
+    numa_nodes: Option<usize>,
 
     /// Number of GPUs
     #[arg(long, default_value = "0")]
@@ -108,6 +117,14 @@ struct MachineConfig {
     json: bool,
 }
 
+impl MachineConfig {
+    /// The size QEMU is told, if any. The VMM and the verifier treat 0 as
+    /// unset too.
+    fn explicit_pci_hole64_size(&self) -> Option<u64> {
+        self.pci_hole64_size.filter(|&size| size > 0)
+    }
+}
+
 fn parse_root_bus_device(value: &str) -> Result<dstack_types::RootBusDevice, String> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map_err(|_| format!("expected endpoint or root_port, got {value}"))
@@ -132,11 +149,14 @@ fn main() -> Result<()> {
             // The image declares its OVMF layout. Older metadata.json files
             // predate the field, so fall back to the only layout that existed.
             let ovmf_variant = image_info.ovmf_variant.unwrap_or_default();
-            let numa_nodes: Vec<_> = config
-                .numa_pxb_buses
-                .iter()
-                .map(|&bus| dstack_types::NumaNodeConfig { pxb_bus: bus })
-                .collect();
+            let numa_nodes = match config.numa_nodes {
+                Some(nodes) => vec![dstack_types::NumaNodeConfig { pxb_bus: None }; nodes],
+                None => config
+                    .numa_pxb_buses
+                    .iter()
+                    .map(|&bus| dstack_types::NumaNodeConfig { pxb_bus: Some(bus) })
+                    .collect(),
+            };
 
             let machine = Machine::builder()
                 .cpu_count(config.cpu)
@@ -149,7 +169,7 @@ fn main() -> Result<()> {
                 .normalized_setup_header(image_info.kernel_header_normalized)
                 .maybe_pic(config.pic)
                 .smm(config.smm)
-                .maybe_pci_hole64_size(config.pci_hole64_size)
+                .maybe_pci_hole64_size(config.explicit_pci_hole64_size())
                 .hugepages(config.hugepages)
                 .numa_nodes(&numa_nodes)
                 .num_gpus(config.num_gpus)
@@ -239,10 +259,13 @@ fn rtmr0_labels(_variant: OvmfVariant) -> &'static [(&'static str, &'static str)
         ("separator", "fixed: sha384(0x00000000)"),
         (
             "acpi_loader",
-            "varies-with: cpu_count, pic, smm, hpet, hotplug_off, pci_hole64, root_verity, host_share_mode, num_gpus, num_nvswitches, hugepages, numa_nodes, extra_root_devices, qemu_version",
+            "varies-with: cpu_count, hotplug_off, num_gpus, num_nvswitches, num_nics, num_verity_volumes, hugepages, numa_nodes, extra_root_devices, qemu_version",
         ),
         ("acpi_rsdp", "same as acpi_loader"),
-        ("acpi_tables", "same as acpi_loader"),
+        (
+            "acpi_tables",
+            "same as acpi_loader, plus: memory_size, pic, pci_hole64_size",
+        ),
         (
             "boot_order",
             "fixed: sha384(0x0000) — raw 2 bytes in legacy OVMF",
@@ -481,4 +504,21 @@ fn run_diagnose(config: &DiagnoseConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_pci_hole64_size_is_unset() {
+        let size = |args: &[&str]| {
+            let args = [&["measure", "metadata.json"], args].concat();
+            MachineConfig::parse_from(args).explicit_pci_hole64_size()
+        };
+        assert_eq!(size(&[]), None);
+        assert_eq!(size(&["--pci-hole64-size", "1P"]), Some(1 << 50));
+        assert_eq!(size(&["--pci-hole64-size", "0"]), None);
+        assert_eq!(size(&["--pci-hole64-size", "0x0"]), None);
+    }
 }

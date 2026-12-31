@@ -53,16 +53,24 @@
       },
       "import": "./dist/verify-env-encrypt-public-key.mjs",
       "require": "./dist/verify-env-encrypt-public-key.js"
+    },
+    "./seal-env": {
+      "types": {
+        "import": "./dist/seal-env.d.mts",
+        "require": "./dist/seal-env.d.ts"
+      },
+      "import": "./dist/seal-env.mjs",
+      "require": "./dist/seal-env.js"
     }
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
   },
   "files": [
     "dist"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "tsdown",
     "clean": "rm -rf dist",
     "test": "vitest",
     "test:ci": "vitest --run",
@@ -81,16 +89,19 @@
   "author": "Leechael Yim",
   "license": "Apache-2.0",
   "dependencies": {
-    "@noble/curves": "^1.8.1",
-    "@noble/hashes": "^1.6.1"
+    "@hpke/core": "^1.10.0",
+    "@hpke/dhkem-x25519": "^1.8.0",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0"
   },
   "devDependencies": {
     "@solana/web3.js": "^1.98.4",
     "@types/node": "latest",
-    "tsup": "^8.5.1",
-    "typescript": "^5.7.0",
-    "viem": "^2.43.3",
-    "vitest": "^3.2.4"
+    "tsdown": "^0.23.8",
+    "typescript": "^7.0.2",
+    "viem": "^2.57.12",
+    "vite": "^8.3.5",
+    "vitest": "^5.0.5"
   },
   "peerDependencies": {
     "@solana/web3.js": "^1.98.4",
@@ -103,5 +114,9 @@
     "viem": {
       "optional": true
     }
+  },
+  "overrides": {
+    "jayson": "^5.0.0",
+    "postcss": "^8.5.32"
   }
 }

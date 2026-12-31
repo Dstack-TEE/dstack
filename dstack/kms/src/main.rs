@@ -3,19 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use config::KmsConfig;
+use futures::FutureExt;
 use main_service::{KmsState, RpcHandler};
 use ra_rpc::ratls_client_verifier::RaTlsClientAuth;
 use ra_rpc::rocket_helper::QuoteVerifier;
 use ra_tls::attestation::AttestationVerifier;
 use rocket::{
     fairing::AdHoc,
-    figment::{providers::Serialized, Figment},
+    figment::Figment,
     response::content::{RawHtml, RawText},
     tls::Resolver as _,
     Shutdown, State,
 };
+use rocket_proxy_listener::launch;
 use tracing::{info, warn};
 
 mod admin_auth;
@@ -24,9 +26,18 @@ mod config;
 mod crypto;
 mod main_service;
 mod onboard_service;
+mod readonly_service;
 
 fn app_version() -> String {
     dstack_build_info::app_version!()
+}
+
+fn app_version_header() -> AdHoc {
+    AdHoc::on_response("Add app version header", |_req, res| {
+        Box::pin(async move {
+            res.set_raw_header("X-App-Version", app_version());
+        })
+    })
 }
 
 #[derive(Parser)]
@@ -35,6 +46,32 @@ struct Args {
     /// Path to the configuration file
     #[arg(short, long)]
     config: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print, as hex, the attestation `registerRootEpoch` takes for epoch 0,
+    /// converted from the legacy `kmsInfo` quote and event log
+    LegacyAttestation {
+        /// TDX quote, hex
+        #[arg(long)]
+        quote: String,
+        /// Event log JSON, hex-encoded as `kmsInfo()` returns it
+        #[arg(long)]
+        eventlog: String,
+    },
+}
+
+fn legacy_attestation(quote: &str, eventlog: &str) -> Result<String> {
+    let decode = |hex_str: &str| hex::decode(hex_str.trim().trim_start_matches("0x"));
+    let quote = decode(quote).context("invalid quote hex")?;
+    let eventlog = decode(eventlog).context("invalid event log hex")?;
+    let attestation = dstack_attest::attestation::Attestation::from_tdx_quote(quote, &eventlog)?
+        .into_versioned()
+        .to_bytes()?;
+    Ok(format!("0x{}", hex::encode(attestation)))
 }
 
 async fn run_onboard_service(kms_config: KmsConfig, figment: Figment) -> Result<()> {
@@ -58,11 +95,7 @@ async fn run_onboard_service(kms_config: KmsConfig, figment: Figment) -> Result<
     }
 
     let state = OnboardState::new(kms_config)?;
-    let figment = figment
-        .clone()
-        .merge(Serialized::defaults(figment.find_value("core.onboard")?));
-
-    // Remove section tls
+    let figment = config::listener_figment(&figment, "onboard")?;
 
     let rocket = rocket::custom(figment)
         .mount("/", rocket::routes![index, finish, health])
@@ -122,9 +155,15 @@ async fn main() -> Result<()> {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         fmt().with_env_filter(filter).with_ansi(false).init();
     }
+    ra_rpc::install_crypto_provider();
     let args = Args::parse();
+    if let Some(Command::LegacyAttestation { quote, eventlog }) = args.command {
+        println!("{}", legacy_attestation(&quote, &eventlog)?);
+        return Ok(());
+    }
 
     let figment = config::load_config_figment(args.config.as_deref());
+    config::reject_moved_settings(&figment)?;
     let config: KmsConfig = figment.focus("core").extract()?;
 
     if !config.attest_rpc_cert {
@@ -135,6 +174,24 @@ async fn main() -> Result<()> {
         );
     }
 
+    // before onboarding or bootstrap, so a misconfigured node fails before it
+    // gets or generates root keys: the handover path, and the admin listener
+    // serving it (enabled with no credential fails here).
+    let listeners = config::ListenersConfig::load(&figment)?;
+    config::check_key_handover(&config, &listeners, &figment)?;
+    let admin_config = listeners.admin.clone();
+    let admin_setup = if listeners.admin.enabled {
+        let admin_fairing = admin_auth::AdminAuthFairing::from_config(&admin_config)?;
+        Some((config::listener_figment(&figment, "admin")?, admin_fairing))
+    } else {
+        None
+    };
+    let public_figment = if listeners.public.enabled {
+        Some(config::listener_figment(&figment, "public")?)
+    } else {
+        None
+    };
+
     if config.onboard.enabled && !config.keys_exists() {
         info!("Onboarding");
         run_onboard_service(config.clone(), figment.clone()).await?;
@@ -143,8 +200,12 @@ async fn main() -> Result<()> {
         }
     }
 
+    let keyring = main_service::Keyring::load(&config).context("Failed to load the root keys")?;
+    let (rpc_epoch, startup_info) = main_service::wait_for_servable_epoch(&config, &keyring).await;
+    info!("Issuing RPC certificate under root epoch {rpc_epoch}");
+
     info!("Updating certs");
-    if let Err(err) = onboard_service::update_certs(&config).await {
+    if let Err(err) = onboard_service::update_certs(&config, rpc_epoch).await {
         if config.attest_rpc_cert {
             return Err(err).context(
                 "Failed to reissue the attested KMS RPC certificate; refusing to start with a \
@@ -161,38 +222,24 @@ async fn main() -> Result<()> {
     }
 
     let metrics_enabled = config.metrics.enabled;
-    let admin_config = config.admin.clone();
-    // build the admin listener figment from `[core.admin]` before `config` is
-    // moved into the state; the fairing is built now so a misconfigured admin
-    // (enabled but no credential) fails fast before we start serving.
-    let admin_setup = if admin_config.enabled {
-        let admin_value = figment
-            .find_value("core.admin")
-            .context("core.admin section not found")?;
-        let admin_figment =
-            Figment::from(rocket::Config::default()).merge(Serialized::defaults(admin_value));
-        let admin_fairing = admin_auth::AdminAuthFairing::from_config(&admin_config)?;
-        Some((admin_figment, admin_fairing))
-    } else {
-        None
-    };
-    let state = main_service::KmsState::new(config).context("Failed to initialize KMS state")?;
+    // Reload certificates after renewal before exposing them through RPCs.
+    let rpc_ca_cert = fs_err::read_to_string(config.root_key_paths(rpc_epoch).ca_cert)?;
+    let keyring = main_service::Keyring::load(&config).context("Failed to reload the root keys")?;
+    let state = main_service::KmsState::new(config, keyring, rpc_ca_cert)
+        .context("Failed to initialize KMS state")?;
+    if let Some(info) = startup_info {
+        state.seed_auth_info(info).await;
+    }
+    state.spawn_auth_info_refresh();
     let quote_verifier = QuoteVerifier::new(state.attestation_verifier());
     let admin_quote_verifier = QuoteVerifier::new(state.attestation_verifier());
-    let figment = figment
-        .clone()
-        .merge(Serialized::defaults(figment.find_value("rpc")?));
-    let mut rocket = rocket::custom(figment)
+    let mut rocket = rocket::custom(config::listener_figment(&figment, "guest")?)
         // Verify client certificates by their attestation rather than by issuer. The
         // certificates guests and onboarding mint from the temp CA today keep working
         // unchanged - they are now accepted for the attestation they carry rather than
         // for who signed them - and a self-issued certificate would be accepted too.
         .attach(RaTlsClientAuth::fairing())
-        .attach(AdHoc::on_response("Add app version header", |_req, res| {
-            Box::pin(async move {
-                res.set_raw_header("X-App-Version", app_version());
-            })
-        }))
+        .attach(app_version_header())
         .mount(
             "/prpc",
             ra_rpc::prpc_routes!(KmsState, RpcHandler, trim: "KMS."),
@@ -212,35 +259,75 @@ async fn main() -> Result<()> {
 
     rocket = rocket.manage(quote_verifier);
 
-    let main_srv = rocket.launch();
-    match admin_setup {
-        Some((admin_figment, admin_fairing)) => {
-            if admin_config.insecure_no_auth {
-                warn!(
-                    "admin API is served with insecure_no_auth = true; the admin RPCs are exposed without authentication"
-                );
-            } else {
-                info!("admin API authentication enabled");
-            }
-            let admin_srv = rocket::custom(admin_figment)
-                .attach(admin_fairing)
-                .attach(RaTlsClientAuth::fairing())
-                .mount("/", admin_auth::routes())
-                .mount(
-                    "/prpc",
-                    ra_rpc::prpc_routes!(KmsState, admin_service::AdminRpcHandler, trim: "Admin."),
-                )
-                .manage(state)
-                .manage(admin_quote_verifier)
-                .launch();
-            tokio::try_join!(
-                async { main_srv.await.map_err(|err| anyhow!(err.to_string())) },
-                async { admin_srv.await.map_err(|err| anyhow!(err.to_string())) },
-            )?;
+    let mut servers = vec![launch(rocket).boxed()];
+    if let Some(public_figment) = public_figment {
+        info!("serving the read-only RPCs on the public listener");
+        let public = rocket::custom(public_figment)
+            .attach(app_version_header())
+            .mount("/", rocket::routes![health])
+            .mount(
+                "/prpc",
+                ra_rpc::prpc_routes!(
+                    KmsState,
+                    readonly_service::ReadOnlyRpcHandler,
+                    trim: "ReadOnly."
+                ),
+            )
+            .manage(state.clone());
+        servers.push(launch(public).boxed());
+    }
+    if let Some((admin_figment, admin_fairing)) = admin_setup {
+        if admin_config.insecure_no_auth {
+            warn!(
+                "admin API is served with insecure_no_auth = true; the admin RPCs are exposed without authentication"
+            );
+        } else {
+            info!("admin API authentication enabled");
         }
-        None => {
-            main_srv.await.map_err(|err| anyhow!(err.to_string()))?;
+        let admin = rocket::custom(admin_figment)
+            .attach(admin_fairing)
+            .attach(RaTlsClientAuth::fairing())
+            .mount("/", admin_auth::routes())
+            .mount(
+                "/prpc",
+                ra_rpc::prpc_routes!(KmsState, admin_service::AdminRpcHandler, trim: "Admin."),
+            )
+            .manage(state.clone())
+            .manage(admin_quote_verifier);
+        servers.push(launch(admin).boxed());
+    }
+    // Refresh the TLS listeners when the authorized root CA changes.
+    tokio::select! {
+        result = futures::future::try_join_all(servers) => {
+            result.map_err(|err| anyhow!(err.to_string()))?;
+        }
+        () = state.restart_requested() => {
+            bail!("the RPC root CA changed; restarting to refresh the TLS certificate")
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use dstack_attest::attestation::VersionedAttestation;
+
+    #[test]
+    fn legacy_attestation_converts_a_get_quote_response() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../verifier/fixtures/tdx-lite-getquote.json"
+        ))
+        .unwrap();
+        let quote = fixture["quote"].as_str().unwrap();
+        let eventlog = hex::encode(fixture["event_log"].as_str().unwrap());
+
+        let attestation = super::legacy_attestation(quote, &format!("0x{eventlog}")).unwrap();
+        let attestation =
+            VersionedAttestation::from_bytes(&hex::decode(&attestation[2..]).unwrap()).unwrap();
+        let attestation = attestation.into_v1();
+        assert_eq!(
+            hex::encode(attestation.report_data().unwrap()),
+            fixture["report_data"].as_str().unwrap()
+        );
+    }
 }

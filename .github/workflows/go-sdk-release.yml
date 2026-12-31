@@ -1,0 +1,216 @@
+# SPDX-FileCopyrightText: © 2026 Phala Network <dstack@phala.network>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Publish Go SDK
+on:
+  push:
+    # sdk/go/v0.6.1 is special: it tags the package-less deprecation stub and
+    # must be pushed before the carved-out modules get theirs.
+    tags: ['sdk/go/dstack/v*', 'sdk/go/ratls/v*', 'sdk/go/v0.6.1']
+  workflow_dispatch:
+    inputs:
+      module:
+        description: 'Module to (re)index on pkg.go.dev'
+        required: true
+        default: 'sdk/go/dstack'
+        type: choice
+        options:
+          - sdk/go
+          - sdk/go/dstack
+          - sdk/go/ratls
+      version:
+        description: 'Version, with the leading v (e.g. v0.6.1)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # workflow_dispatch is only for re-indexing pkg.go.dev after a release, so
+    # it skips the gate.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.92.0
+
+      # The simulator is built from the dstack workspace; without the cache
+      # this build is most of the job's wall time.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: dstack
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # sdk/go/ratls and sdk/go/tappd ask for an older Go, so this one
+          # toolchain covers all three modules.
+          go-version-file: sdk/go/dstack/go.mod
+
+      - name: Go SDK tests against the simulator
+        run: |
+          set -Eeuo pipefail
+          source sdk/simulator/lifecycle.sh
+          trap 'simulator_print_logs' ERR
+          trap simulator_stop EXIT INT TERM
+          simulator_start
+
+          unformatted=$(gofmt -l sdk/go)
+          if [ -n "$unformatted" ]; then
+            echo "::error::unformatted Go files: $unformatted"
+            exit 1
+          fi
+
+          # Each of the three directories under sdk/go is its own module
+          # (dstack, tappd, ratls), so they are vetted and tested separately.
+          pushd sdk/go/dstack
+          go vet ./...
+          go test -v .
+          popd
+
+          pushd sdk/go/tappd
+          go vet ./...
+          go test -v .
+          popd
+
+          pushd sdk/go/ratls
+          go vet ./...
+          # Compiling is as far as this goes: the test binary links against
+          # libdcap_qvl, which no CI job installs (run-tests.sh and the compat
+          # runner don't exercise ratls either).
+          go build ./...
+          popd
+
+  release:
+    needs: test
+    # Without a status function the condition gets an implicit `success()`,
+    # which is false once `test` is skipped on workflow_dispatch.
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.test.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      # The GitHub Release step creates the release.
+      contents: write
+    steps:
+      - name: Resolve module and version
+        id: meta
+        env:
+          MODULE_INPUT: ${{ github.event.inputs.module }}
+          VERSION_INPUT: ${{ github.event.inputs.version }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            module="$MODULE_INPUT"
+            version="$VERSION_INPUT"
+          else
+            tag="${GITHUB_REF_NAME}"
+            case "$tag" in
+              sdk/go/dstack/v*) module="sdk/go/dstack" ;;
+              sdk/go/ratls/v*) module="sdk/go/ratls" ;;
+              sdk/go/v0.6.1) module="sdk/go" ;;
+              *)
+                echo "::error::unexpected tag $tag, expected sdk/go/dstack/v*, sdk/go/ratls/v*, or sdk/go/v0.6.1"
+                exit 1
+                ;;
+            esac
+            version="v${tag##*/v}"
+            # sdk/go/dstack requires the package-less sdk/go v0.6.1 to defuse
+            # ambiguous imports for importers pinned to sdk/go v0.6.0, so that
+            # tag must be indexed on the proxy first. ratls does not require
+            # the stub and is not gated on it.
+            if [ "$module" = "sdk/go/dstack" ] && ! curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
+                -o /dev/null "https://proxy.golang.org/github.com/!dstack-!t!e!e/dstack/sdk/go/@v/v0.6.1.mod"; then
+              echo "::error::sdk/go v0.6.1 is not on the module proxy; tag sdk/go/v0.6.1 first"
+              exit 1
+            fi
+          fi
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid version $version"
+            exit 1
+          fi
+          echo "module=$module" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          name: "Go SDK ${{ steps.meta.outputs.version }}"
+          body: |
+            ## Go module
+
+            **Module**: `github.com/Dstack-TEE/dstack/${{ steps.meta.outputs.module }}`
+            **Version**: `${{ steps.meta.outputs.version }}`
+
+            ```bash
+            go get github.com/Dstack-TEE/dstack/${{ steps.meta.outputs.module }}@${{ steps.meta.outputs.version }}
+            ```
+
+            **Docs**: https://pkg.go.dev/github.com/Dstack-TEE/dstack/${{ steps.meta.outputs.module }}@${{ steps.meta.outputs.version }}
+
+      # pkg.go.dev and the module proxy both crawl on demand, and the crawl
+      # takes minutes after a tag push. A plain curl right after the release
+      # races the crawl and 404s. Pull the version through the proxy first
+      # (that request is what indexes the proxy), then poll pkg.go.dev until
+      # its own crawl finishes.
+      - name: Index the module on pkg.go.dev
+        run: |
+          module="${{ steps.meta.outputs.module }}"
+          module_path="github.com/Dstack-TEE/dstack/$module"
+          version="${{ steps.meta.outputs.version }}"
+          # Go module proxy escaping applies to both the path and the version:
+          # every uppercase letter becomes "!" + its lowercase form (BSD sed
+          # has no \L, so loop in bash). A raw uppercase prerelease like
+          # v0.6.1-RC1 is rejected by the proxy as an invalid escaped version.
+          escape() {
+            local s="$1" out="" c i
+            for ((i = 0; i < ${#s}; i++)); do
+              c="${s:i:1}"
+              if [[ "$c" =~ [A-Z] ]]; then
+                out+="!${c,,}"
+              else
+                out+="$c"
+              fi
+            done
+            echo "$out"
+          }
+          proxy_path=$(escape "$module_path")
+          proxy_version=$(escape "$version")
+          deadline=$((SECONDS + 240))
+          until curl -fsSL --max-time 30 -o /dev/null "https://proxy.golang.org/${proxy_path}/@v/${proxy_version}.info"; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::module proxy never served ${module_path}@${version}"
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "proxy serves ${module_path}@${version}"
+          if [ "$module" = "sdk/go" ]; then
+            # The package-less deprecation stub is never indexed by
+            # pkg.go.dev (observed: 404 for 50+ minutes while the proxy
+            # serves it). It only needs the proxy, where `go get` resolves
+            # it for importers pinned to v0.6.0.
+            echo "sdk/go is a package-less stub; skipping pkg.go.dev"
+            exit 0
+          fi
+          deadline=$((SECONDS + 480))
+          until curl -fsSL --max-time 30 -o /dev/null "https://pkg.go.dev/${module_path}@${version}"; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::pkg.go.dev never indexed ${module_path}@${version}"
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "pkg.go.dev indexed ${module_path}@${version}"
+          # Best effort: the unversioned page can lag minutes behind the
+          # versioned one, and a transient error here says nothing about the
+          # indexing above.
+          curl -fsSL --max-time 30 -o /dev/null "https://pkg.go.dev/${module_path}" || \
+            echo "::warning::unversioned pkg.go.dev page not refreshed yet"

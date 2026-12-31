@@ -29,6 +29,9 @@ on:
       - '.github/workflows/gateway-release.yml'
       - '.github/workflows/verifier-release.yml'
 
+permissions:
+  contents: read
+
 env:
   DSTACK_REV: ${{ github.event.pull_request.head.sha || github.sha }}
   DSTACK_SRC_URL: ${{ github.event.pull_request.head.repo.clone_url || format('{0}/{1}', github.server_url, github.repository) }}
@@ -51,22 +54,26 @@ jobs:
   build-script-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Test release build orchestration
         run: python3 -m unittest discover -s dstack/build/shared/tests -v
 
   gateway:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
         with:
           driver: docker
 
       - name: Build Gateway Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: dstack/gateway/dstack-app/builder
           push: false
@@ -104,7 +111,9 @@ jobs:
   kms:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Checkout KMS contract dependencies
         run: |
@@ -114,12 +123,12 @@ jobs:
             dstack/kms/auth-eth/lib/openzeppelin-foundry-upgrades
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
         with:
           driver: docker
 
       - name: Build KMS Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: dstack/kms/dstack-app/builder
           push: false
@@ -165,15 +174,17 @@ jobs:
   verifier:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
         with:
           driver: docker
 
       - name: Build Verifier Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: dstack/verifier
           file: dstack/verifier/builder/Dockerfile

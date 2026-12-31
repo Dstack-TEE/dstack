@@ -2,28 +2,76 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-[default]
-workers = 8
-max_blocking = 64
+# Listeners. `[listeners.default]` applies to every listener unless the
+# listener's own section overrides it; it also takes Rocket settings such as
+# `workers` or `keep_alive`. The KMS refuses the older locations of these
+# settings (`[rpc]`, `[core.admin]`, `[core.onboard]`, `[default]`).
+[listeners.default]
+# Sent as the `Server` header.
 ident = "DStack KMS"
-temp_dir = "/tmp"
-keep_alive = 10
-log_level = "info"
+# Require a PROXY protocol (v1 or v2) header on every connection and log its
+# source address as the client. Enable only behind a proxy that sends one, such
+# as HAProxy with `send-proxy-v2`; connections without it are dropped. Not
+# supported on the onboard listener.
+proxy_protocol = false
 
-[rpc]
+# No `mutual` section: client certificates are verified by the attestation they
+# carry, not by an issuer CA (see ra-rpc's ratls_client_verifier).
+[listeners.default.tls]
+key = "/var/lib/kms/certs/rpc.key"
+certs = "/var/lib/kms/certs/rpc.crt"
+
+# For CVMs: all KMS RPCs, including those that release keys.
+[listeners.guest]
 address = "0.0.0.0"
 port = 8000
 
-[rpc.tls]
-key = "/etc/kms/certs/rpc.key"
-certs = "/etc/kms/certs/rpc.crt"
+# Operator RPCs (e.g. ClearImageCache) and the key handover to onboarding KMS
+# nodes, behind the admin credential below. It fails closed: the KMS does not
+# start until auth_token (or DSTACK_KMS_ADMIN_TOKEN), auth_token_hash or
+# htpasswd_file is set. Unless core.onboard.public_key_handover = true, the KMS
+# requires this listener with TLS, so that other KMS nodes can onboard. Keep it
+# off the public network; to serve KMS onboarding, bind to an address the new
+# KMS can reach.
+[listeners.admin]
+enabled = true
+address = "127.0.0.1"
+port = 8001
+# Shared admin token required by every admin RPC. Can also be supplied via the
+# `DSTACK_KMS_ADMIN_TOKEN` or `ADMIN_API_TOKEN` env vars. Clients send it as
+# `Authorization: Bearer <token>` or the `X-Admin-Token: <token>` header.
+# Required unless insecure_no_auth = true. Generate with: openssl rand -hex 32
+auth_token = ""
+# Or the token's hex SHA-256, for a config that is not secret (an app compose).
+# The hash is public there, so the token must be high-entropy random, or it can
+# be brute-forced offline: TOKEN=$(openssl rand -hex 32)
+# printf '%s' "$TOKEN" | sha256sum
+auth_token_hash = ""
+# Optional Apache bcrypt htpasswd file (create with `htpasswd -B -c file admin`).
+htpasswd_file = ""
+# Development/testing escape hatch only. Never enable this on an admin
+# interface that is reachable from the network.
+insecure_no_auth = false
 
-# No `[rpc.tls.mutual]`: client certificates are verified by the attestation they
-# carry, not by an issuer CA (see ra-rpc's ratls_client_verifier). Leaving a
-# `mutual` section here is harmless — it is no longer the trust anchor.
+# For deployers and verifiers: only the read-only RPCs (GetMeta,
+# GetAppEnvEncryptPubKey, GetSealedEnvPubKey) at the same paths, so the guest
+# listener can be restricted to the CVMs.
+[listeners.public]
+enabled = false
+address = "0.0.0.0"
+port = 8002
+
+# The setup page, while [core.onboard] enabled = true and the KMS has no keys.
+# Plain HTTP: it does not inherit the default `tls`.
+[listeners.onboard]
+address = "0.0.0.0"
+port = 8000
 
 [core]
-cert_dir = "/etc/kms/certs"
+cert_dir = "/var/lib/kms/certs"
+# Root keys of every epoch, the only state the KMS cannot regenerate. Keep it on
+# persistent storage.
+keyring_dir = "/var/lib/kms/keyring"
 subject_postfix = ".dstack"
 site_name = ""
 # Whether trusted RPCs require the KMS to first attest itself to its own
@@ -63,6 +111,9 @@ insecure_allow_external_trust_anchors = false
 # Hosts the GCP TPM AK issuer certificates and CRLs may be fetched from; `*`
 # matches within one DNS label. Unset keeps Google's Private CA hosts.
 # allowed_collateral_hosts = ["privateca-content-*.storage.googleapis.com"]
+# Minimum SEV-SNP TCBs for CPUs the auth API publishes none for, as the same
+# JSON list; see docs/amd-sev-snp.md. A published minimum takes precedence.
+# sev_snp_tcb_requirements_file = "/etc/dstack/sev-snp-tcb-requirements.json"
 
 [core.attestation.urls]
 # pccs = "https://pccs.phala.network"
@@ -78,41 +129,13 @@ insecure_allow_external_trust_anchors = false
 # sev_snp_turin = "/etc/dstack/roots/amd-turin-ark.pem"
 
 [core.image]
-# Verify os_image_hash against the booted image. If false, os_image_hash is
-# caller-supplied, so allowedOsImages is not enforced. Never disable in production.
-verify = true
 cache_dir = "/usr/share/dstack/images"
 download_url = "http://localhost:8000/{OS_IMAGE_HASH}.tar.gz"
 download_timeout = "2m"
 
-# Admin API: serves operator RPCs (e.g. ClearImageCache) on a dedicated
-# listener behind the shared HTTP authenticator. Disabled by default; when
-# enabled it fails closed unless auth_token or htpasswd_file is set.
-[core.admin]
-enabled = false
-# Bind address/port for the admin listener (keep it off the public network).
-address = "127.0.0.1"
-port = 8001
-# Shared admin token required by every admin RPC. Can also be supplied via the
-# `DSTACK_KMS_ADMIN_TOKEN` or `ADMIN_API_TOKEN` env vars. Clients send it as
-# `Authorization: Bearer <token>` or the `X-Admin-Token: <token>` header.
-# Required unless insecure_no_auth = true. Generate with: openssl rand -hex 32
-auth_token = ""
-# Optional Apache bcrypt htpasswd file (create with `htpasswd -B -c file admin`).
-htpasswd_file = ""
-# Development/testing escape hatch only. Never enable this on an admin
-# interface that is reachable from the network.
-insecure_no_auth = false
-
-# Optional TLS for the admin listener. When configured, clients may present an
-# RA-TLS certificate. GetKmsKey requires it; other admin RPCs do not.
-# [core.admin.tls]
-# key = "/etc/kms/certs/rpc.key"
-# certs = "/etc/kms/certs/rpc.crt"
-
 [core.metrics]
 # Expose unauthenticated Prometheus metrics on /metrics.
-# Disable this if the KMS RPC listener is not protected by network policy
+# Disable this if the rpc listener is not protected by network policy
 # or another access-control layer.
 enabled = true
 
@@ -130,8 +153,6 @@ gateway_app_id = "any"
 [core.onboard]
 enabled = true
 auto_bootstrap_domain = ""
-# Keep KMS.GetKmsKey on the public RPC listener for older onboarding clients.
-# New deployments should point onboarding at the admin listener instead.
-public_key_handover = true
-address = "0.0.0.0"
-port = 8000
+# Also serve KMS.GetKmsKey on the public RPC listener, for onboarding clients
+# that cannot reach the admin listener (KMS 0.5.x, or no source admin token).
+public_key_handover = false

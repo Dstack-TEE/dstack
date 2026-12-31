@@ -83,6 +83,15 @@ record_compose_runtime() {
         >"$COMPOSE_RUNTIME_FILE"
 }
 
+# Docker sets the FORWARD policy to DROP, and the CNI firewall plugin accepts
+# only replies to a container, so connections that portmap DNATs to a nerdctl
+# container are dropped. Accept DNATed connections, as Docker does for its own
+# published ports.
+allow_published_ports() {
+    iptables -w -C DOCKER-USER -m conntrack --ctstate DNAT -j ACCEPT 2>/dev/null ||
+        iptables -w -I DOCKER-USER -m conntrack --ctstate DNAT -j ACCEPT
+}
+
 compose_start() {
     ensure_compose_file
     record_compose_runtime
@@ -96,6 +105,7 @@ compose_start() {
             echo "ERROR: nerdctl-compose requires pre-built images; Compose build sections are not supported" >&2
             return 1
         fi
+        allow_published_ports
         nerdctl --namespace "$NERDCTL_NAMESPACE" --snapshotter "$snapshotter" \
             compose -f "$COMPOSE_FILE" up --remove-orphans -d
         ;;

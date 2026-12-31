@@ -16,9 +16,10 @@ use bon::Builder;
 use dstack_kms_rpc::kms_client::KmsClient;
 use dstack_types::mr_config::MrConfigV3;
 use dstack_types::shared_filenames::{
-    APP_COMPOSE, ENCRYPTED_ENV, INSTANCE_INFO, SYS_CONFIG, TEE_SIMULATOR_CONFIG, USER_CONFIG,
+    APP_COMPOSE, ENCRYPTED_ENV, SEALED_ENV, SYS_CONFIG, TEE_SIMULATOR_CONFIG, USER_CONFIG,
 };
 use dstack_types::version::Version;
+use dstack_types::AppCompose;
 use dstack_vmm_rpc::{
     self as pb, GpuInfo, ReloadVmsResponse, StatusRequest, StatusResponse, VmConfiguration,
 };
@@ -29,6 +30,7 @@ use nix::unistd::Uid;
 use or_panic::ResultOrPanic;
 use ra_rpc::client::RaClient;
 use rand::seq::SliceRandom;
+use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -41,6 +43,7 @@ use supervisor_client::SupervisorClient;
 use tracing::{debug, error, info, warn};
 
 pub use image::{Image, ImageInfo};
+pub(crate) use mr_config::{launch_app_epoch, validate_app_epoch_pin};
 pub(crate) use network::{
     filters_bridge_traffic, mode_carries_ingress, needs_netd_interface, resolve_networking,
     resolved_networks, settle_vhost, stranded_ingress, validate_resolved_network,
@@ -62,28 +65,18 @@ mod qemu;
 mod vm_info;
 mod workdir;
 
-fn signal_pidfd(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: pidfd syscalls receive scalar arguments and a null siginfo pointer.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd,
-            signal,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    };
-    // SAFETY: fd was returned by pidfd_open and is owned by this function.
-    unsafe { libc::close(fd as libc::c_int) };
-    if result < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+fn signal_pidfd(pid: u32, signal: Signal) -> std::io::Result<()> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid pid {pid}"),
+            )
+        })?;
+    pidfd_send_signal(pidfd_open(pid, PidfdFlags::empty())?, signal)?;
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -146,6 +139,12 @@ pub struct Manifest {
     /// Opaque metadata for host-side tooling; see `VmConfiguration.annotations`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub annotations: BTreeMap<String, String>,
+    /// Written to the guest's sys-config, never returned by the RPCs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_ticket: Option<String>,
+    /// App key epoch pinned in MrConfigV3; see `VmConfiguration.app_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_epoch: Option<u32>,
 }
 
 impl Manifest {
@@ -423,16 +422,7 @@ impl App {
     ) -> Result<()> {
         let vm_work_dir = VmWorkDir::new(work_dir.as_ref());
         let manifest = vm_work_dir.manifest().context("Failed to read manifest")?;
-        if manifest.image.len() > 64
-            || manifest.image.contains("..")
-            || !manifest
-                .image
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
-        {
-            bail!("Invalid image name");
-        }
-        let image_path = self.config.image.path.join(&manifest.image);
+        let image_path = self.config.image.image_dir(&manifest.image)?;
         let image = Image::load(&image_path).context("Failed to load image")?;
         let vm_id = manifest.id.clone();
         let mut runtime_networks = vm_work_dir.runtime_networks();
@@ -457,7 +447,6 @@ impl App {
                 manifest,
                 image,
                 cid,
-                workdir: vm_work_dir.path().to_path_buf(),
                 gateway_enabled: app_compose.gateway_enabled(),
             };
             match states.get_mut(&vm_id) {
@@ -473,7 +462,9 @@ impl App {
             }
         };
         if auto_start && vm_work_dir.started().unwrap_or_default() {
-            self.start_vm(&vm_id).await?;
+            // Not an explicit start: re-read `started` under the launch lock
+            // so a stop that lands meanwhile sticks.
+            self.start_vm_with_restart_policy(&vm_id, false).await?;
         }
         Ok(())
     }
@@ -495,11 +486,24 @@ impl App {
         self.start_vm_with_restart_policy(id, true).await
     }
 
+    /// Runs the start in its own task. A dropped request -- a client that gave
+    /// up, an HTTP/2 stream reset -- would otherwise cancel it wherever it is,
+    /// including between deploying QEMU and returning, which releases the
+    /// launch lock while the deploy may still land. The next start then reads
+    /// "not running" and deploys a second QEMU next to the untracked one.
     async fn start_vm_with_restart_policy(
         &self,
         id: &str,
         reset_restart_policy: bool,
     ) -> Result<()> {
+        let app = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move { app.run_start(&id, reset_restart_policy).await })
+            .await
+            .context("VM start task failed")?
+    }
+
+    async fn run_start(&self, id: &str, reset_restart_policy: bool) -> Result<()> {
         if reset_restart_policy {
             if let Some(vm) = self.lock().get_mut(id) {
                 vm.state.auto_restart.reset();
@@ -537,11 +541,26 @@ impl App {
             }
             is_running = false;
         }
-        self.sync_dynamic_config(id)?;
+        // Launch inputs are written for a launch only. A running guest copied
+        // its own at boot and never reads these again, so rewriting them from
+        // a manifest edited since would only make the host's copy disagree
+        // with the measured one. Adopting it also leaves its boot's env window
+        // as it is: open only while a boot this VMM launched has not reached
+        // application code, and closed for a guest it did not launch.
+        let env_update = if is_running {
+            None
+        } else {
+            let app_epoch = self.launch_app_epoch(id).await?;
+            self.sync_dynamic_config(id, app_epoch)?;
+            Some(self.sha256_of_env(id)?)
+        };
         self.set_started(id, true)?;
         let vm_config = {
             let mut state = self.lock();
             let vm_state = state.get_mut(id).context("VM not found")?;
+            if env_update.is_some() {
+                vm_state.state.env_update = env_update;
+            }
             // Older images does not support for progress reporting
             if vm_state.config.image.info.shared_ro {
                 vm_state.state.start(is_running);
@@ -673,6 +692,7 @@ impl App {
         // Teardown deletes the same interfaces a launch creates, and derives
         // their names rather than reading a record, so it must not overlap one.
         let _launch = self.launch_lock(id).await;
+        self.refuse_if_removing(id)?;
         self.set_started(id, false)?;
         self.stop_vm_process(id).await?;
         // Not fallible: a VM that has been asked to stop is stopped whether or
@@ -1006,7 +1026,7 @@ impl App {
         }
         if info.state.status.is_running() {
             let pid = info.state.pid.context("running VM launcher has no PID")?;
-            if let Err(error) = signal_pidfd(pid, libc::SIGTERM) {
+            if let Err(error) = signal_pidfd(pid, Signal::Term) {
                 warn!(id, %pid, %error, "failed to signal VM launcher gracefully; forcing shutdown");
                 return self.supervisor.stop(id).await;
             }
@@ -1231,16 +1251,22 @@ impl App {
             self.spawn_finish_remove(&id);
         }
 
-        // Clean up orphaned supervisor processes (in supervisor but not loaded as VMs)
+        // Clean up orphaned supervisor processes (in supervisor but not loaded as VMs).
+        // A process whose workdir is still there belongs to a VM that failed to
+        // load, not to one that is gone: stopping it would take a running VM
+        // down over a missing image or an unreadable manifest.
         let loaded_vm_ids: HashSet<String> = self.lock().vms.keys().cloned().collect();
         for (_, process) in &running_vms {
-            if !loaded_vm_ids.contains(&process.config.id) {
-                info!(
-                    "Cleaning up orphaned supervisor process: {}",
-                    process.config.id
-                );
-                self.spawn_finish_remove(&process.config.id);
+            let id = &process.config.id;
+            if loaded_vm_ids.contains(id) {
+                continue;
             }
+            if self.work_dir(id).is_ok_and(|dir| dir.path().exists()) {
+                error!(id, "VM failed to load, leaving its running process alone");
+                continue;
+            }
+            info!("Cleaning up orphaned supervisor process: {id}");
+            self.spawn_finish_remove(id);
         }
 
         Ok(())
@@ -1286,6 +1312,17 @@ impl App {
             }
         }
 
+        // Get VM IDs currently in memory and their CIDs, before the directory
+        // scan: a VM created after the scan would otherwise be in memory but
+        // not in the scan, and be torn down as if its directory were gone.
+        let (memory_vm_ids, existing_cids): (HashSet<String>, HashSet<u32>) = {
+            let state = self.lock();
+            (
+                state.vms.keys().cloned().collect(),
+                state.vms.values().map(|vm| vm.config.cid).collect(),
+            )
+        };
+
         // Get VM IDs from filesystem
         let mut fs_vm_ids = HashSet::new();
         if vm_path.exists() {
@@ -1300,15 +1337,6 @@ impl App {
                 }
             }
         }
-
-        // Get VM IDs currently in memory and their CIDs
-        let (memory_vm_ids, existing_cids): (HashSet<String>, HashSet<u32>) = {
-            let state = self.lock();
-            (
-                state.vms.keys().cloned().collect(),
-                state.vms.values().map(|vm| vm.config.cid).collect(),
-            )
-        };
 
         // Remove VMs that no longer exist in filesystem
         let to_remove: Vec<String> = memory_vm_ids.difference(&fs_vm_ids).cloned().collect();
@@ -1385,16 +1413,7 @@ impl App {
     ) -> Result<bool> {
         let vm_work_dir = VmWorkDir::new(work_dir.as_ref());
         let manifest = vm_work_dir.manifest().context("Failed to read manifest")?;
-        if manifest.image.len() > 64
-            || manifest.image.contains("..")
-            || !manifest
-                .image
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
-        {
-            bail!("Invalid image name");
-        }
-        let image_path = self.config.image.path.join(&manifest.image);
+        let image_path = self.config.image.image_dir(&manifest.image)?;
         let image = Image::load(&image_path).context("Failed to load image")?;
         let vm_id = manifest.id.clone();
         let already_running = cids_assigned.contains_key(&vm_id);
@@ -1430,7 +1449,6 @@ impl App {
                 manifest,
                 image,
                 cid,
-                workdir: vm_work_dir.path().to_path_buf(),
                 gateway_enabled: app_compose.gateway_enabled(),
             };
 
@@ -1458,7 +1476,8 @@ impl App {
             if already_running {
                 info!("Skipping, {vm_id} is already running");
             } else {
-                self.start_vm(&vm_id).await?;
+                // See `load_vm`.
+                self.start_vm_with_restart_policy(&vm_id, false).await?;
             }
         }
 
@@ -1562,7 +1581,6 @@ impl App {
             error!("Event body too large, skipping");
             return Ok(());
         }
-        // Persist outside the global state lock so disk I/O does not stall other VMs.
         let mut state = self.lock();
         let Some(vm) = state.vms.values_mut().find(|vm| vm.config.cid == cid) else {
             bail!("VM not found");
@@ -1579,33 +1597,139 @@ impl App {
             vm.state.events.pop_front();
         }
         match event {
-            "boot.progress" => vm.state.boot_progress = body,
+            "boot.progress" => {
+                // Application code (init and pre-launch scripts, containers)
+                // runs from here on, so the guest OS can no longer vouch for
+                // an env update.
+                if matches!(
+                    body.as_str(),
+                    "init-script"
+                        | "pre-launch"
+                        | "starting containers"
+                        | "running main script"
+                        | "done"
+                ) {
+                    vm.state.env_update = None;
+                }
+                vm.state.boot_progress = body;
+            }
             "boot.error" => vm.state.boot_error = body,
             "shutdown.progress" => {
                 let powering_off = body == "powering off";
                 vm.state.shutdown_progress = body;
                 let id = vm.config.manifest.id.clone();
                 drop(state);
-                if powering_off {
-                    self.set_started(&id, false)?;
+                if powering_off && self.refuse_if_removing(&id).is_ok() {
+                    let app = self.clone();
+                    tokio::spawn(async move { app.record_guest_power_off(&id).await });
                 }
             }
+            // Only the VMM writes `.instance_info`. Refuse sealing parameters
+            // so a sealing guest stops before it formats a disk it cannot
+            // unlock after a restart.
             "instance.info" => {
-                let workdir = VmWorkDir::new(vm.config.workdir.clone());
-                drop(state);
-                safe_write::safe_write(workdir.instance_info_path(), &body)?;
+                let report: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                if !report["snp_sealing"].is_null() || !report["tdx_sealing"].is_null() {
+                    bail!("persisting sealing parameters is not supported");
+                }
             }
             _ => error!("Guest reported unknown event: {event}"),
         }
         Ok(())
     }
 
-    pub(crate) fn compose_file_path(&self, id: &str) -> Result<PathBuf> {
-        Ok(self.shared_dir(id)?.join(APP_COMPOSE))
+    /// Clears `started` for a guest that is powering itself off, so it is not
+    /// restarted. Under the launch lock like every other transition, and only
+    /// while the report is still current: a start that landed since reset the
+    /// shutdown progress, and is the later word.
+    async fn record_guest_power_off(&self, id: &str) {
+        let _launch = self.launch_lock(id).await;
+        let current = {
+            let state = self.lock();
+            !state.is_removing(id)
+                && state
+                    .get(id)
+                    .is_some_and(|vm| vm.state.shutdown_progress == "powering off")
+        };
+        if current {
+            if let Err(err) = self.set_started(id, false) {
+                error!(id, "failed to record guest power-off: {err:?}");
+            }
+        }
     }
 
-    pub(crate) fn encrypted_env_path(&self, id: &str) -> Result<PathBuf> {
-        Ok(self.shared_dir(id)?.join(ENCRYPTED_ENV))
+    /// Close the boot's env update window and store the encrypted env the
+    /// guest re-encrypted, if any. Accepted once per boot, before application
+    /// code runs, and only over the env the VM booted with, so an update made
+    /// since then is never overwritten.
+    ///
+    /// Once the VM is found, the window is closed and the call succeeds whether
+    /// or not the env is stored: the guest starts application code only after
+    /// an answer.
+    pub(crate) async fn update_sealed_env(&self, cid: u32, env: Vec<u8>) -> Result<()> {
+        let id = self
+            .lock()
+            .vms
+            .values()
+            .find(|vm| vm.config.cid == cid)
+            .context("VM not found")?
+            .config
+            .manifest
+            .id
+            .clone();
+        let _launch = self.launch_lock(&id).await;
+        let (boot_env, supports_sealed_env) = {
+            let mut state = self.lock();
+            let vm = state.vms.get_mut(&id).context("VM not found")?;
+            if vm.config.cid != cid {
+                bail!("VM CID changed");
+            }
+            (vm.state.env_update.take(), vm.config.image.info.sealed_env)
+        };
+        let stored = (|| {
+            let Some(boot_env) = boot_env else {
+                bail!("the env can only be updated once per boot, before applications start");
+            };
+            if env.is_empty() {
+                return Ok(false);
+            }
+            if !supports_sealed_env {
+                bail!("the VM image does not support sealed_env");
+            }
+            if self.sha256_of_env(&id)? != boot_env {
+                bail!("the env changed since the VM booted; not replacing it");
+            }
+            self.work_dir(&id)?.write_env(&[], &env)?;
+            Ok(true)
+        })();
+        match stored {
+            Ok(true) => info!(id, "stored sealed env from the guest"),
+            Ok(false) => {}
+            Err(err) => warn!(id, "not storing the guest's sealed env: {err:#}"),
+        }
+        Ok(())
+    }
+
+    fn sha256_of_env(&self, id: &str) -> Result<[u8; 32]> {
+        let shared = self.shared_dir(id)?;
+        let mut hasher = Sha256::new();
+        for name in [ENCRYPTED_ENV, SEALED_ENV] {
+            hasher.update(name.as_bytes());
+            match fs::read(shared.join(name)) {
+                Ok(data) => {
+                    hasher.update([1]);
+                    hasher.update((data.len() as u64).to_le_bytes());
+                    hasher.update(data);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => hasher.update([0]),
+                Err(err) => return Err(err).context("failed to read env"),
+            }
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    pub(crate) fn compose_file_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.shared_dir(id)?.join(APP_COMPOSE))
     }
 
     pub(crate) fn user_config_path(&self, id: &str) -> Result<PathBuf> {
@@ -1617,39 +1741,34 @@ impl App {
         Ok(self.config.run_path.join(id).join("shared"))
     }
 
-    pub(crate) fn prepare_work_dir(
-        &self,
-        id: &str,
-        req: &VmConfiguration,
-        app_id: &str,
-    ) -> Result<VmWorkDir> {
+    pub(crate) fn prepare_work_dir(&self, id: &str, req: &VmConfiguration) -> Result<VmWorkDir> {
+        VmWorkDir::validate_env_update(&req.encrypted_env, &req.sealed_env)?;
         let work_dir = self.work_dir(id)?;
         let shared_dir = work_dir.join("shared");
         fs::create_dir_all(&shared_dir).context("Failed to create shared directory")?;
         fs::write(shared_dir.join(APP_COMPOSE), &req.compose_file)
             .context("Failed to write compose file")?;
-        if !req.encrypted_env.is_empty() {
-            fs::write(shared_dir.join(ENCRYPTED_ENV), &req.encrypted_env)
-                .context("Failed to write encrypted env")?;
-        }
+        work_dir.write_env(&req.encrypted_env, &req.sealed_env)?;
         if !req.user_config.is_empty() {
             fs::write(shared_dir.join(USER_CONFIG), &req.user_config)
                 .context("Failed to write user config")?;
         }
-        if !app_id.is_empty() {
-            let instance_info = json!({
-                "app_id": app_id,
-            });
-            fs::write(
-                shared_dir.join(INSTANCE_INFO),
-                serde_json::to_string(&instance_info)?,
-            )
-            .context("Failed to write vm config")?;
-        }
         Ok(work_dir)
     }
 
-    pub(crate) fn sync_dynamic_config(&self, id: &str) -> Result<()> {
+    async fn launch_app_epoch(&self, id: &str) -> Result<Option<u32>> {
+        let work_dir = self.work_dir(id)?;
+        let manifest = work_dir.manifest().context("Failed to read manifest")?;
+        let app_compose = work_dir
+            .app_compose()
+            .context("Failed to get app compose")?;
+        let image_dir = self.config.image.image_dir(&manifest.image)?;
+        let image = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {:?}", manifest.image))?;
+        launch_app_epoch(&manifest, &self.config, &app_compose, &image.info).await
+    }
+
+    pub(crate) fn sync_dynamic_config(&self, id: &str, app_epoch: Option<u32>) -> Result<()> {
         let work_dir = self.work_dir(id)?;
         let shared_dir = self.shared_dir(id)?;
         let manifest = work_dir.manifest().context("Failed to read manifest")?;
@@ -1658,15 +1777,18 @@ impl App {
         let app_compose = work_dir
             .app_compose()
             .context("Failed to get app compose")?;
+        let image_dir = cfg.image.image_dir(&manifest.image)?;
+        let image = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {:?}", manifest.image))?;
         let mr_config = work_dir
-            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose)
+            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, &image.info, app_epoch)
             .context("Failed to prepare mr_config")?;
         let sys_config_str = make_sys_config(
             cfg,
             &manifest,
             &hex::encode(compose_hash),
             mr_config,
-            app_compose.requirements.as_ref(),
+            Some(&app_compose),
         )?;
         fs::write(shared_dir.join(SYS_CONFIG), &sys_config_str)
             .context("Failed to write vm config")?;
@@ -2024,7 +2146,7 @@ pub(crate) fn make_sys_config(
     manifest: &Manifest,
     compose_hash: &str,
     mr_config: Option<String>,
-    requirements: Option<&dstack_types::Requirements>,
+    app_compose: Option<&AppCompose>,
 ) -> Result<String> {
     let image_path = cfg.image.path.join(&manifest.image);
     let image = Image::load(image_path).context("Failed to load image info")?;
@@ -2065,7 +2187,7 @@ pub(crate) fn make_sys_config(
         &image,
         compose_hash,
         mr_config.clone(),
-        requirements,
+        app_compose,
     )?;
     let mut sys_config = json!({
         "kms_urls": kms_urls,
@@ -2078,6 +2200,14 @@ pub(crate) fn make_sys_config(
         "host_api_url": format!("vsock://2:{}/api", cfg.host_api.port),
         "vm_config": serde_json::to_string(&vm_config)?,
     });
+    // Omitted when unconfigured so an existing node's sys-config does not
+    // change shape just because this setting exists.
+    if cfg.cvm.guest_agent_api != Default::default() {
+        sys_config["guest_agent_api"] = serde_json::to_value(&cfg.cvm.guest_agent_api)?;
+    }
+    if let Some(ticket) = &manifest.launch_ticket {
+        sys_config["launch_ticket"] = ticket.as_str().into();
+    }
     // No attestation trust anchor is ever written here. Simulated deployments
     // receive only the development seed through `.tee-simulator.json`; the
     // in-guest simulator derives the matching roots itself and publishes them
@@ -2144,11 +2274,17 @@ fn make_vm_config(
     image: &Image,
     _compose_hash: &str,
     mr_config: Option<String>,
-    requirements: Option<&dstack_types::Requirements>,
+    app_compose: Option<&AppCompose>,
 ) -> Result<serde_json::Value> {
+    let requirements = app_compose.and_then(|compose| compose.requirements.as_ref());
     let platform = cfg.cvm.resolved_platform();
     let is_amd_sev_snp = platform == crate::config::CvmPlatform::AmdSevSnp && !manifest.no_tee;
-    let is_tdx = platform == crate::config::CvmPlatform::Tdx && !manifest.no_tee;
+    // A simulated TDX guest gets the vm_config of a TDX guest, so the simulator
+    // can derive its measurements from the same lite measurement document. The
+    // lite ACPI measurement does not cover swtpm, so a simulated guest with one
+    // keeps the placeholder measurements.
+    let is_tdx = (platform == crate::config::CvmPlatform::Tdx && !manifest.no_tee)
+        || (manifest.simulated_tee == Some(dstack_types::TeeVariant::DstackTdx) && !manifest.swtpm);
     let is_gcp_tdx = manifest.simulated_tee == Some(dstack_types::TeeVariant::DstackGcpTdx);
     let is_aws_nitro_tpm =
         manifest.simulated_tee == Some(dstack_types::TeeVariant::DstackAwsNitroTpm);
@@ -2213,7 +2349,7 @@ fn make_vm_config(
     } else {
         pxb_buses
             .into_iter()
-            .map(|pxb_bus| dstack_types::NumaNodeConfig { pxb_bus })
+            .map(|bus| dstack_types::NumaNodeConfig { pxb_bus: Some(bus) })
             .collect()
     };
     // Each resolved network interface becomes one virtio-net-pci device in the
@@ -2312,7 +2448,9 @@ fn make_vm_config(
             measurement: image_measurement.measurement.clone(),
             vcpus: effective_vcpus,
             vcpu_type: Some("EPYC-v4".to_string()),
-            guest_features: 1,
+            guest_features: dstack_mr::sev::launch_guest_features(
+                app_compose.is_some_and(|compose| compose.secure_time),
+            ),
         };
         config["sev_snp_measurement"] = serde_json::Value::String(
             serde_json::to_string(&measurement)
@@ -2332,8 +2470,29 @@ pub(crate) fn needs_swtpm(
 
 #[cfg(test)]
 mod tests {
-    use super::mr_config::{mr_config_version, MrConfigVersion};
+    use super::mr_config::{mr_config_version, MrConfigVersion, MR_CONFIG_V3_REQUIRED};
     use super::*;
+
+    #[test]
+    fn signal_pidfd_rejects_unrepresentable_pid() {
+        for pid in [0, u32::MAX] {
+            let err = signal_pidfd(pid, Signal::Term).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), format!("invalid pid {pid}"));
+        }
+    }
+
+    #[test]
+    fn signal_pidfd_terminates_child() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        signal_pidfd(child.id(), Signal::Term).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
 
     fn test_app() -> App {
         use rocket::figment::providers::Format as _;
@@ -2477,6 +2636,90 @@ mod tests {
         server.abort();
     }
 
+    /// A supervisor that lists `ids` as running CVMs and answers everything
+    /// else with nothing.
+    async fn listing_supervisor(ids: &'static [&'static str]) -> SupervisorClient {
+        use supervisor_client::supervisor::{
+            ProcessConfig, ProcessInfo, ProcessState, ProcessStatus, Response,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                let mut header = String::new();
+                loop {
+                    header.clear();
+                    assert!(reader.read_line(&mut header).await.unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                }
+                let body = if request_line.contains("/list") {
+                    let list: Vec<ProcessInfo> = ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| ProcessInfo {
+                            config: serde_json::from_value::<ProcessConfig>(serde_json::json!({
+                                "id": id, "command": "qemu", "cid": 10 + i as u32,
+                            }))
+                            .unwrap(),
+                            state: ProcessState {
+                                status: ProcessStatus::Running,
+                                started: true,
+                                pid: Some(1),
+                                started_at: None,
+                                stopped_at: None,
+                            },
+                        })
+                        .collect();
+                    serde_json::to_string(&Response::Data(list)).unwrap()
+                } else {
+                    serde_json::to_string(&Response::Data(Option::<ProcessInfo>::None)).unwrap()
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body,
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        SupervisorClient::new(&format!("http://{address}"))
+    }
+
+    /// A running VM that fails to load at VMM start -- its image is gone, its
+    /// manifest is unreadable -- is still a VM. Only a process with no workdir
+    /// at all is an orphan to clean up.
+    #[tokio::test]
+    async fn a_running_vm_that_fails_to_load_is_not_treated_as_an_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            listing_supervisor(&["unloadable", "orphan"]).await,
+        );
+        let workdir = app.work_dir("unloadable").unwrap();
+        fs::create_dir_all(workdir.path()).unwrap();
+        fs::write(workdir.manifest_path(), b"{\"id\":").unwrap();
+
+        app.reload_vms().await.unwrap();
+        assert!(app.lock().get("unloadable").is_none());
+        assert!(
+            !app.lock().is_removing("unloadable"),
+            "a VM that failed to load must keep running"
+        );
+        assert!(app.lock().is_removing("orphan"));
+    }
+
     #[tokio::test]
     async fn successful_sweep_clears_the_pending_marker() {
         let netd = netd::testing::FakeNetd::spawn(&["RemoveVm"]);
@@ -2512,13 +2755,333 @@ mod tests {
         }];
         let networks = app.runtime_networks(&manifest);
         let vm = VmConfig {
-            workdir: app.work_dir(id).unwrap().path().to_path_buf(),
             manifest,
             image: test_tdx_image(true),
             cid: 3,
             gateway_enabled: false,
         };
         (vm, networks)
+    }
+
+    #[test]
+    fn prepare_work_dir_stores_sealed_and_rejects_both_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        let mut request = VmConfiguration {
+            compose_file: "{}".into(),
+            sealed_env: b"sealed".to_vec(),
+            ..Default::default()
+        };
+        let workdir = app.prepare_work_dir("vm-1", &request).unwrap();
+        assert_eq!(fs::read(workdir.sealed_env_path()).unwrap(), b"sealed");
+        assert!(!workdir.encrypted_env_path().exists());
+        request.encrypted_env = b"legacy".to_vec();
+        assert!(app.prepare_work_dir("vm-2", &request).is_err());
+        assert!(!app.work_dir("vm-2").unwrap().path().exists());
+    }
+
+    // Only the socket boundary is substituted: the guest wrapper, generated RPC
+    // decoder, host handler and filesystem/CAS implementation are production code.
+    #[rocket::post("/UpdateSealedEnv", data = "<body>")]
+    async fn sealed_env_rpc(
+        body: Vec<u8>,
+        state: &rocket::State<(App, u32)>,
+    ) -> (rocket::http::Status, Vec<u8>) {
+        use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
+        let handler = crate::host_api_service::HostApiHandler::construct(
+            CallContext::builder()
+                .state(&state.0)
+                .remote_endpoint(RemoteEndpoint::Vsock {
+                    cid: state.1,
+                    port: 1234,
+                })
+                .build(),
+        )
+        .unwrap();
+        let (status, body) = handler
+            .call("UpdateSealedEnv".into(), body, true, false)
+            .await;
+        (rocket::http::Status::new(status), body)
+    }
+
+    #[tokio::test]
+    async fn sealed_env_rpc_keeps_injection_payloads_bound_to_the_transport_vm() {
+        use crate::guest_host_api::HostApi;
+        use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        for (id, cid) in [("sender", 3), ("victim", 4)] {
+            let (mut vm, _) = bridge_vm(&app, id);
+            vm.cid = cid;
+            vm.image.info.sealed_env = true;
+            app.lock().vms.insert(id.into(), VmState::new(vm));
+            let workdir = app.work_dir(id).unwrap();
+            fs::create_dir_all(workdir.shared_dir()).unwrap();
+            workdir.write_env(&[], id.as_bytes()).unwrap();
+            let hash = app.sha256_of_env(id).unwrap();
+            app.lock().vms.get_mut(id).unwrap().state.env_update = Some(hash);
+        }
+        let sender = app.work_dir("sender").unwrap();
+        let victim = app.work_dir("victim").unwrap();
+        let marker = dir.path().join("injected");
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"untouched").unwrap();
+        let mut payload = format!(
+            "\"}},\"cid\":4,\"id\":\"victim\",\"path\":\"{}\",\"sealed_env\":\"overwritten\"}}\n../../../outside\n{}\n$(touch {}) ; touch {} #\n`touch {}`\n\\u0022\\n\\x00\r\n",
+            victim.sealed_env_path().display(), outside.display(),
+            marker.display(), marker.display(), marker.display(),
+        ).into_bytes();
+        payload.extend(0u8..=255);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        let server = rocket::custom(
+            rocket::Config::figment()
+                .merge(("address", "127.0.0.1"))
+                .merge(("port", 0))
+                .merge(("log_level", "off"))
+                .merge(("shutdown.ctrlc", false)),
+        )
+        .manage((app.clone(), 3u32))
+        .mount("/", rocket::routes![sealed_env_rpc])
+        .attach(rocket::fairing::AdHoc::on_liftoff("port", move |rocket| {
+            tx.lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(
+                    rocket
+                        .endpoints()
+                        .find_map(|endpoint| endpoint.port())
+                        .unwrap(),
+                )
+                .unwrap();
+            Box::pin(async {})
+        }))
+        .ignite()
+        .await
+        .unwrap();
+        let shutdown = server.shutdown();
+        let server = tokio::spawn(server.launch());
+        // HostApi skips unsupported platforms; pin dstack so the host it runs on
+        // cannot turn this regression into a passing no-op.
+        let host = HostApi::new(
+            Some(format!("http://127.0.0.1:{}", rx.await.unwrap())),
+            None,
+        )
+        .on_platform(dstack_types::Platform::Dstack);
+        host.update_sealed_env(payload.clone()).await.unwrap();
+        assert_eq!(fs::read(sender.sealed_env_path()).unwrap(), payload);
+        assert!(!sender.encrypted_env_path().exists());
+        assert_eq!(fs::read(victim.sealed_env_path()).unwrap(), b"victim");
+        assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        assert!(!marker.exists());
+        assert!(app
+            .lock()
+            .vms
+            .get("victim")
+            .unwrap()
+            .state
+            .env_update
+            .is_some());
+        // A repeated call, as after a lost answer, is answered but stores nothing.
+        host.update_sealed_env(b"again".to_vec()).await.unwrap();
+        assert_eq!(fs::read(sender.sealed_env_path()).unwrap(), payload);
+
+        // Even top-level forged JSON fields cannot select a VM or revive the CAS.
+        let forged = serde_json::to_vec(&serde_json::json!({
+            "sealed_env": hex::encode(&payload), "cid": 4, "id": "victim",
+            "path": victim.sealed_env_path(), "env_update": true,
+        }))
+        .unwrap();
+        for cid in [3, 999] {
+            let handler = crate::host_api_service::HostApiHandler::construct(
+                CallContext::builder()
+                    .state(&app)
+                    .remote_endpoint(RemoteEndpoint::Vsock { cid, port: 1234 })
+                    .build(),
+            )
+            .unwrap();
+            let (status, body) = handler
+                .call("UpdateSealedEnv".into(), forged.clone(), true, false)
+                .await;
+            if cid == 3 {
+                assert_eq!(status, 200);
+            } else {
+                assert_eq!(status, 400);
+                assert!(String::from_utf8(body).unwrap().contains("VM not found"));
+            }
+        }
+        assert!(crate::host_api_service::HostApiHandler::construct(
+            CallContext::builder().state(&app).build()
+        )
+        .is_err());
+
+        // An owner change after the boot snapshot wins over the guest payload.
+        let hash = app.sha256_of_env("sender").unwrap();
+        app.lock().vms.get_mut("sender").unwrap().state.env_update = Some(hash);
+        sender.write_env(&[], b"owner update").unwrap();
+        host.update_sealed_env(payload).await.unwrap();
+        assert_eq!(fs::read(sender.sealed_env_path()).unwrap(), b"owner update");
+        assert_eq!(fs::read(victim.sealed_env_path()).unwrap(), b"victim");
+        assert_eq!(fs::read(outside).unwrap(), b"untouched");
+        assert!(!marker.exists());
+        shutdown.notify();
+        server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn guest_instance_info_report_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        let (vm, _) = bridge_vm(&app, "vm-1");
+        let cid = vm.cid;
+        app.lock().vms.insert("vm-1".into(), VmState::new(vm));
+        let workdir = app.work_dir("vm-1").unwrap();
+        fs::create_dir_all(workdir.shared_dir()).unwrap();
+        let report = json!({"app_id": "44".repeat(20)}).to_string();
+        app.vm_event_report(cid, "instance.info", report).unwrap();
+        for field in ["snp_sealing", "tdx_sealing"] {
+            let sealing = json!({ field: {"version": 1} }).to_string();
+            assert!(app.vm_event_report(cid, "instance.info", sealing).is_err());
+        }
+        assert!(!workdir.instance_info_path().exists());
+    }
+
+    #[tokio::test]
+    async fn sealed_env_cas_binds_both_files_and_serializes_owner_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        let (vm, _) = bridge_vm(&app, "vm-1");
+        let cid = vm.cid;
+        app.lock().vms.insert("vm-1".into(), VmState::new(vm));
+        let workdir = app.work_dir("vm-1").unwrap();
+        fs::create_dir_all(workdir.shared_dir()).unwrap();
+        let boot = || {
+            let hash = app.sha256_of_env("vm-1").unwrap();
+            app.lock().vms.get_mut("vm-1").unwrap().state.env_update = Some(hash);
+        };
+        let window_open = || app.lock().vms["vm-1"].state.env_update.is_some();
+        // Every answer closes the window, whether or not the env is stored.
+        let update = |env: &[u8]| app.update_sealed_env(cid, env.to_vec());
+        update(b"new").await.unwrap();
+        assert!(!workdir.sealed_env_path().exists());
+        workdir.write_env(b"legacy", &[]).unwrap();
+        boot();
+        update(b"sealed").await.unwrap();
+        assert!(!window_open());
+        assert_eq!(fs::read(workdir.encrypted_env_path()).unwrap(), b"legacy");
+        assert!(!workdir.sealed_env_path().exists());
+        Arc::get_mut(&mut app.lock().vms.get_mut("vm-1").unwrap().config)
+            .unwrap()
+            .image
+            .info
+            .sealed_env = true;
+        boot();
+        update(b"sealed").await.unwrap();
+        assert!(!window_open());
+        assert!(!workdir.encrypted_env_path().exists());
+        assert_eq!(fs::read(workdir.sealed_env_path()).unwrap(), b"sealed");
+        update(b"again").await.unwrap();
+        assert_eq!(fs::read(workdir.sealed_env_path()).unwrap(), b"sealed");
+
+        for name in [ENCRYPTED_ENV, SEALED_ENV] {
+            let path = workdir.shared_dir().join(name);
+            let _ = fs::remove_file(&path);
+            boot();
+            fs::write(&path, []).unwrap();
+            update(b"stale").await.unwrap();
+            assert!(!window_open());
+            assert_eq!(fs::read(&path).unwrap(), b"");
+        }
+
+        boot();
+        let held = app.launch_lock("vm-1").await;
+        let guest = update(b"stale");
+        tokio::pin!(guest);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut guest)
+            .await
+            .is_err());
+        workdir.write_env(b"owner", &[]).unwrap();
+        drop(held);
+        guest.await.unwrap();
+        assert_eq!(fs::read(workdir.encrypted_env_path()).unwrap(), b"owner");
+        assert!(!workdir.sealed_env_path().exists());
+
+        // An empty update closes the window too.
+        boot();
+        update(b"").await.unwrap();
+        assert!(!window_open());
+        update(b"again").await.unwrap();
+        assert_eq!(fs::read(workdir.encrypted_env_path()).unwrap(), b"owner");
+        // An application-stage progress report still closes it.
+        boot();
+        app.vm_event_report(cid, "boot.progress", "init-script".into())
+            .unwrap();
+        assert!(!window_open());
+        update(b"late").await.unwrap();
+        assert!(!workdir.sealed_env_path().exists());
+        // A VM the host does not know gets an error.
+        assert!(app.update_sealed_env(cid + 1000, Vec::new()).await.is_err());
+    }
+
+    /// A guest powering itself off clears `started` so it is not restarted, but
+    /// only once no launch is in flight, and not over a start that landed after
+    /// the report or for a VM being removed.
+    #[tokio::test]
+    async fn a_guest_power_off_does_not_override_a_later_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        let (vm, _) = bridge_vm(&app, "vm-1");
+        let cid = vm.cid;
+        app.lock().vms.insert("vm-1".into(), VmState::new(vm));
+        let workdir = app.work_dir("vm-1").unwrap();
+        fs::create_dir_all(workdir.path()).unwrap();
+        let power_off = || {
+            app.vm_event_report(cid, "shutdown.progress", "powering off".into())
+                .unwrap()
+        };
+        // Queued behind the lock and run once it is free (tokio's mutex is FIFO).
+        let settle = || async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(app.launch_lock("vm-1").await);
+        };
+
+        workdir.set_started(true).unwrap();
+        power_off();
+        settle().await;
+        assert!(!workdir.started().unwrap());
+
+        workdir.set_started(true).unwrap();
+        let held = app.launch_lock("vm-1").await;
+        power_off();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(workdir.started().unwrap(), "the write waits for the launch");
+        app.lock().get_mut("vm-1").unwrap().state.start(true);
+        drop(held);
+        settle().await;
+        assert!(workdir.started().unwrap(), "the later start wins");
+
+        assert!(app.lock().start_removing("vm-1"));
+        power_off();
+        settle().await;
+        assert!(workdir.started().unwrap());
     }
 
     /// A launch that never reached a netd built nothing, so it must not leave
@@ -2793,6 +3356,98 @@ mod tests {
         );
     }
 
+    /// An app whose `vm-1` has a workdir and image complete enough to load and
+    /// to pass the start's config sync.
+    fn loadable_vm(supervisor: SupervisorClient) -> (tempfile::TempDir, App, VmConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let image_dir = dir.path().join("images/dstack-test");
+        fs::create_dir_all(&image_dir).unwrap();
+        for file in ["kernel", "initrd", "rootfs", "ovmf.fd"] {
+            fs::write(image_dir.join(file), file).unwrap();
+        }
+        fs::write(
+            image_dir.join("metadata.json"),
+            r#"{"cmdline":"","kernel":"kernel","initrd":"initrd","rootfs":"rootfs","bios":"ovmf.fd","version":"0.5.11"}"#,
+        )
+        .unwrap();
+        let mut config = test_config(Path::new("/nonexistent/netd.sock"), &dir.path().join("run"));
+        config.image.path = dir.path().join("images");
+        config.cvm.qemu_version = Some("9.2.1".into());
+        let app = App::new(config, supervisor);
+        let (vm, _) = bridge_vm(&app, "vm-1");
+        app.work_dir("vm-1")
+            .unwrap()
+            .put_manifest(&vm.manifest)
+            .unwrap();
+        let request = VmConfiguration {
+            compose_file: r#"{"manifest_version":2,"name":"test","runner":"none"}"#.into(),
+            ..Default::default()
+        };
+        app.prepare_work_dir("vm-1", &request).unwrap();
+        (dir, app, vm)
+    }
+
+    /// `create_vm` accepts an image whose metadata has no version by the one in
+    /// its folder name, so the launch must not refuse it.
+    #[test]
+    fn a_launch_takes_a_missing_image_version_from_the_folder_name() {
+        let (dir, app, mut vm) = loadable_vm(SupervisorClient::new("http://127.0.0.1:0"));
+        let images = dir.path().join("images");
+        fs::rename(images.join("dstack-test"), images.join("dstack-0.5.11")).unwrap();
+        fs::write(
+            images.join("dstack-0.5.11/metadata.json"),
+            r#"{"cmdline":"","kernel":"kernel","initrd":"initrd","rootfs":"rootfs","bios":"ovmf.fd"}"#,
+        )
+        .unwrap();
+        let image = Image::load(images.join("dstack-0.5.11")).unwrap();
+        image.info.ensure_accepts_new_seed().unwrap();
+        vm.manifest.image = "dstack-0.5.11".into();
+        let workdir = app.work_dir("vm-1").unwrap();
+        workdir.put_manifest(&vm.manifest).unwrap();
+        app.sync_dynamic_config("vm-1", None).unwrap();
+        assert_eq!(workdir.instance_info().unwrap().instance_id_seed.len(), 20);
+    }
+
+    /// Loading reads `started` off disk and only then queues a start behind
+    /// the launch lock. A stop acknowledged in between must stick, as it does
+    /// for the automatic restart.
+    #[tokio::test]
+    async fn an_auto_start_on_load_does_not_outlive_the_stop_it_raced() {
+        let (_dir, app, _) = loadable_vm(exiting_supervisor(0).await.0);
+        let workdir = app.work_dir("vm-1").unwrap();
+        workdir.set_started(true).unwrap();
+
+        let held = app.launch_lock("vm-1").await;
+        let load = tokio::spawn({
+            let app = app.clone();
+            let path = workdir.path().to_path_buf();
+            async move { app.load_vm(path, &Default::default(), true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        workdir.set_started(false).unwrap();
+        drop(held);
+        load.await.unwrap().unwrap();
+        assert!(app.lock().get("vm-1").is_some());
+        assert!(!workdir.started().unwrap(), "the stop must stick");
+    }
+
+    /// A start that finds the VM already running -- a double click, or the
+    /// automatic restart racing an explicit start -- must not close the sealed
+    /// env window of the boot that start just launched.
+    #[tokio::test]
+    async fn a_start_on_a_running_vm_keeps_its_env_window() {
+        let (_dir, app, vm) = loadable_vm(exiting_supervisor(0).await.0);
+        app.lock().vms.insert("vm-1".into(), VmState::new(vm));
+        app.lock().vms.get_mut("vm-1").unwrap().state.env_update = Some([1; 32]);
+
+        app.start_vm("vm-1").await.unwrap();
+        assert_eq!(
+            app.lock().vms["vm-1"].state.env_update,
+            Some([1; 32]),
+            "the running boot's window is left as it was"
+        );
+    }
+
     /// A restart decided before a stop must not outlive it. The restart task
     /// reads the started flag off disk and only then queues a launch, which
     /// waits for the lock the stop is holding; without a re-read under that
@@ -2826,6 +3481,32 @@ mod tests {
         assert!(app.start_vm("vm-1").await.is_err());
     }
 
+    /// A stop waiting for the launch lock while a removal is marked must not
+    /// go on to stop and tear down what the removal is already handling.
+    #[tokio::test]
+    async fn a_stop_queued_behind_a_removal_is_turned_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(Path::new("/nonexistent/netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        let work_dir = app.work_dir("vm-1").unwrap();
+        std::fs::create_dir_all(work_dir.path()).unwrap();
+        work_dir.set_started(true).unwrap();
+
+        let held = app.launch_lock("vm-1").await;
+        let stop = tokio::spawn({
+            let app = app.clone();
+            async move { app.stop_vm("vm-1").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(app.lock().start_removing("vm-1"));
+        drop(held);
+        let error = stop.await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("being removed"), "{error:#}");
+        assert!(work_dir.started().unwrap());
+    }
+
     /// The window a launch spends between reading "not running" and actually
     /// starting QEMU is long -- a GPU reset, a netd conversation -- and the
     /// sweep inside it deletes interfaces by deriving their names. Two entrants
@@ -2854,6 +3535,145 @@ mod tests {
         assert!(app.launch_locks.lock().unwrap().len() <= 1);
         let _ = app.launch_lock("vm-3").await;
         assert!(app.launch_locks.lock().unwrap().len() <= 2);
+    }
+
+    /// A supervisor that takes `delay` to answer a deploy and reports the VM
+    /// running once one has landed. Counts the deploys it was asked for.
+    async fn slow_deploy_supervisor(
+        delay: Duration,
+    ) -> (SupervisorClient, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use supervisor_client::supervisor::{
+            ProcessConfig, ProcessInfo, ProcessState, ProcessStatus, Response,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requested = Arc::new(AtomicUsize::new(0));
+        let deployed = Arc::new(AtomicUsize::new(0));
+        let counter = requested.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (requested, deployed) = (counter.clone(), deployed.clone());
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).await.unwrap();
+                    let mut length = 0;
+                    let mut header = String::new();
+                    loop {
+                        header.clear();
+                        assert!(reader.read_line(&mut header).await.unwrap() > 0);
+                        if header == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            header.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).await.unwrap();
+                    let body = if request_line.contains("/deploy") {
+                        requested.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        deployed.fetch_add(1, Ordering::SeqCst);
+                        serde_json::to_string(&Response::Data(())).unwrap()
+                    } else if deployed.load(Ordering::SeqCst) > 0 {
+                        let info = ProcessInfo {
+                            config: serde_json::from_value::<ProcessConfig>(
+                                serde_json::json!({ "id": "vm-1", "command": "qemu" }),
+                            )
+                            .unwrap(),
+                            state: ProcessState {
+                                status: ProcessStatus::Running,
+                                started: true,
+                                pid: Some(1),
+                                started_at: None,
+                                stopped_at: None,
+                            },
+                        };
+                        serde_json::to_string(&Response::Data(Some(info))).unwrap()
+                    } else {
+                        serde_json::to_string(&Response::Data(Option::<ProcessInfo>::None)).unwrap()
+                    };
+                    stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body,
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        (
+            SupervisorClient::new(&format!("http://{address}")),
+            requested,
+        )
+    }
+
+    /// A start whose caller goes away mid-deploy -- a client that gave up --
+    /// still finishes its launch before anything else may enter, so a second
+    /// start finds the VM running instead of deploying it again.
+    #[tokio::test]
+    async fn a_dropped_start_still_finishes_its_launch() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let image_dir = dir.path().join("images/dstack-test");
+        fs::create_dir_all(&image_dir).unwrap();
+        for file in ["kernel", "initrd", "rootfs.verity", "ovmf.fd"] {
+            fs::write(image_dir.join(file), file).unwrap();
+        }
+        fs::write(
+            image_dir.join("metadata.json"),
+            r#"{"cmdline":"","kernel":"kernel","initrd":"initrd","rootfs":"rootfs.verity","bios":"ovmf.fd","version":"0.5.11"}"#,
+        )
+        .unwrap();
+        let mut config = test_config(Path::new("/nonexistent/netd.sock"), &dir.path().join("run"));
+        config.image.path = dir.path().join("images");
+        config.cvm.qemu_version = Some("9.2.1".into());
+        let (supervisor, deploys) = slow_deploy_supervisor(Duration::from_millis(300)).await;
+        let app = App::new(config, supervisor);
+        let mut manifest = test_manifest(2048);
+        manifest.id = "vm-1".into();
+        let workdir = app.work_dir("vm-1").unwrap();
+        workdir.put_manifest(&manifest).unwrap();
+        // An existing data disk, so the launch does not need qemu-img.
+        fs::write(workdir.hda_path(), b"").unwrap();
+        let request = VmConfiguration {
+            compose_file: r#"{"manifest_version":2,"name":"test","runner":"none"}"#.into(),
+            ..Default::default()
+        };
+        app.prepare_work_dir("vm-1", &request).unwrap();
+        app.load_vm(workdir.path(), &Default::default(), false)
+            .await
+            .unwrap();
+
+        let mut first = tokio::spawn({
+            let app = app.clone();
+            async move { app.start_vm("vm-1").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while deploys.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    result = &mut first => panic!("the first start ended before deploying: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the first start reaches deploy");
+        first.abort();
+
+        app.start_vm("vm-1").await.unwrap();
+        assert_eq!(deploys.load(Ordering::SeqCst), 1, "one QEMU, not two");
     }
 
     #[test]
@@ -3344,7 +4164,49 @@ mod tests {
             volumes: vec![],
             disk_prealloc: DiskPrealloc::Off,
             annotations: Default::default(),
+            launch_ticket: None,
+            app_epoch: None,
         }
+    }
+
+    #[rocket::async_test]
+    async fn launch_app_epoch_pins_sev_snp_kms_launches() -> Result<()> {
+        let mut config: Config = Figment::from(load_config_figment(None)).extract()?;
+        config.cvm.platform = Some(CvmPlatform::AmdSevSnp);
+        config.cvm.kms_urls = vec!["http://127.0.0.1:1".into()];
+        let image = |capable: bool| -> ImageInfo {
+            serde_json::from_value(serde_json::json!({
+                "kernel": "bzImage", "initrd": "initrd", "app_epoch_pin": capable,
+            }))
+            .unwrap()
+        };
+        let compose = |key_provider: &str| -> AppCompose {
+            serde_json::from_value(serde_json::json!({
+                "manifest_version": 2, "name": "test", "runner": "docker-compose",
+                "key_provider": key_provider,
+            }))
+            .unwrap()
+        };
+        let config = &config;
+        let epoch = |app_epoch: Option<u32>, key_provider: &'static str, capable: bool| async move {
+            let manifest = Manifest {
+                app_epoch,
+                ..test_manifest(2048)
+            };
+            launch_app_epoch(&manifest, config, &compose(key_provider), &image(capable)).await
+        };
+
+        // Older images get no pin, and refuse an explicit one.
+        assert_eq!(epoch(None, "kms", false).await?, None);
+        let err = epoch(Some(2), "kms", false).await.unwrap_err();
+        assert!(err.to_string().contains("does not support"), "{err:#}");
+        // Without KMS keys there is no app epoch to bind.
+        assert_eq!(epoch(None, "none", true).await?, None);
+        assert_eq!(epoch(Some(2), "kms", true).await?, Some(2));
+        // SEV-SNP with KMS keys asks the KMS for the current epoch.
+        let err = epoch(None, "kms", true).await.unwrap_err();
+        assert!(err.to_string().contains("current app epoch"), "{err:#}");
+        Ok(())
     }
 
     #[test]
@@ -3370,7 +4232,19 @@ mod tests {
             mr_config_version(&manifest, CvmPlatform::Tdx, false, true)
                 .err()
                 .map(|error| error.to_string()),
-            Some("key provider ID requires MrConfigV3, but use_mrconfigid is disabled".to_string())
+            Some(MR_CONFIG_V3_REQUIRED.to_string())
+        );
+        let mut pinned = manifest.clone();
+        pinned.app_epoch = Some(1);
+        assert_eq!(
+            mr_config_version(&pinned, CvmPlatform::Tdx, true, false)?,
+            Some(MrConfigVersion::V3)
+        );
+        assert_eq!(
+            mr_config_version(&pinned, CvmPlatform::Tdx, false, false)
+                .err()
+                .map(|error| error.to_string()),
+            Some(MR_CONFIG_V3_REQUIRED.to_string())
         );
 
         let mut no_tee = manifest.clone();
@@ -3419,6 +4293,8 @@ mod tests {
         let tdx_measurement = supports_lite.then(dummy_tdx_measurement_document);
         Image {
             info: ImageInfo {
+                sealed_env: false,
+                app_epoch_pin: false,
                 cmdline: None,
                 kernel: "kernel".to_string(),
                 initrd: "initrd".to_string(),
@@ -3558,6 +4434,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn simulated_tdx_gets_the_vm_config_of_a_tdx_guest() -> Result<()> {
+        let mut config = test_tdx_config()?;
+        let mut manifest = test_manifest(2048);
+        manifest.no_tee = true;
+        manifest.simulated_tee = Some(dstack_types::TeeVariant::DstackTdx);
+        for platform in [CvmPlatform::Tdx, CvmPlatform::AmdSevSnp] {
+            config.cvm.platform = Some(platform);
+            let vm_config =
+                make_vm_config(&config, &manifest, &test_tdx_image(true), "", None, None)?;
+            assert_eq!(vm_config["tdx_attestation_variant"], "lite");
+            assert!(vm_config.get("tdx_measurement").is_some());
+        }
+
+        config.cvm.platform = Some(CvmPlatform::Tdx);
+        manifest.swtpm = true;
+        let vm_config = make_vm_config(&config, &manifest, &test_tdx_image(true), "", None, None)?;
+        assert!(vm_config.get("tdx_measurement").is_none());
+
+        manifest.swtpm = false;
+        manifest.simulated_tee = None;
+        let vm_config = make_vm_config(&config, &manifest, &test_tdx_image(true), "", None, None)?;
+        assert!(vm_config.get("tdx_measurement").is_none());
+        Ok(())
+    }
+
     /// 1 GiB used to fall back to legacy: it is below 3 GiB and not the 2 GiB
     /// exemption. That heuristic existed for images whose OVMF leaves the setup
     /// header for QEMU to rewrite, which the build system no longer produces.
@@ -3615,23 +4517,34 @@ mod tests {
         Ok(())
     }
 
+    fn test_app_compose(extra: serde_json::Value) -> AppCompose {
+        let mut compose = json!({
+            "manifest_version": 2,
+            "name": "test",
+            "runner": "docker-compose"
+        });
+        if let (Some(compose), Some(extra)) = (compose.as_object_mut(), extra.as_object()) {
+            compose.extend(extra.clone());
+        }
+        serde_json::from_value(compose).expect("valid app compose")
+    }
+
     #[test]
     fn tdx_requirements_measure_acpi_tables_overrides_lite_to_legacy() -> Result<()> {
         let mut config = test_tdx_config()?;
         config.cvm.tdx_attestation_variant = TdxAttestationVariantConfig::Lite;
         let manifest = test_manifest(2048);
         let image = test_tdx_image(true);
-        let requirements = dstack_types::Requirements {
-            tdx_measure_acpi_tables: Some(true),
-            ..Default::default()
-        };
+        let app_compose = test_app_compose(json!({
+            "requirements": { "tdx_measure_acpi_tables": true }
+        }));
         let vm_config = make_vm_config(
             &config,
             &manifest,
             &image,
             &hex_of(0x22, 32),
             None,
-            Some(&requirements),
+            Some(&app_compose),
         )?;
 
         assert!(vm_config.get("tdx_attestation_variant").is_none());
@@ -3647,17 +4560,16 @@ mod tests {
         config.cvm.tdx_attestation_variant = TdxAttestationVariantConfig::Legacy;
         let manifest = test_manifest(2048);
         let image = test_tdx_image(true);
-        let requirements = dstack_types::Requirements {
-            tdx_measure_acpi_tables: Some(false),
-            ..Default::default()
-        };
+        let app_compose = test_app_compose(json!({
+            "requirements": { "tdx_measure_acpi_tables": false }
+        }));
         let vm_config = make_vm_config(
             &config,
             &manifest,
             &image,
             &hex_of(0x22, 32),
             None,
-            Some(&requirements),
+            Some(&app_compose),
         )?;
 
         assert_eq!(vm_config["tdx_attestation_variant"], "lite");
@@ -3720,6 +4632,8 @@ mod tests {
             volumes: vec![],
             disk_prealloc: DiskPrealloc::Off,
             annotations: Default::default(),
+            launch_ticket: Some("t".repeat(32)),
+            app_epoch: None,
         };
 
         let mr_config = MrConfigV3::new(
@@ -3757,6 +4671,22 @@ mod tests {
         let build_hash = Sha256::digest(sha256sum.as_bytes()).to_vec();
         fs::write(image_dir.join("digest.txt"), hex::encode(&build_hash))?;
 
+        let secure_time = test_app_compose(json!({ "secure_time": true }));
+        let image = Image::load(&image_dir)?;
+        let secure_time_vm_config = make_vm_config(
+            &config,
+            &manifest,
+            &image,
+            &compose_hash,
+            None,
+            Some(&secure_time),
+        )?;
+        let secure_time_measurement: dstack_mr::sev::SnpMeasurementDocument = serde_json::from_str(
+            secure_time_vm_config["sev_snp_measurement"]
+                .as_str()
+                .context("sev_snp_measurement must be a string")?,
+        )?;
+        assert_eq!(secure_time_measurement.guest_features, 0x201);
         let sys_config_document =
             make_sys_config(&config, &manifest, &compose_hash, Some(mr_config), None)?;
         let sys_config: serde_json::Value = serde_json::from_str(&sys_config_document)?;
@@ -3781,6 +4711,12 @@ mod tests {
                 .as_str()
                 .context("vm_config must be a string")?,
         )?;
+        // The ticket reaches the guest, but never vm_config, which attestations embed.
+        assert_eq!(sys_config["launch_ticket"], "t".repeat(32));
+        assert!(!sys_config["vm_config"]
+            .as_str()
+            .unwrap()
+            .contains(&"t".repeat(32)));
         let measurement_document = vm_config["sev_snp_measurement"]
             .as_str()
             .context("sev_snp_measurement must be a string")?;
@@ -3963,6 +4899,10 @@ struct VmStateMut {
     auto_restart: AutoRestartState,
     /// True when the VM is being removed (cleanup in progress).
     removing: bool,
+    /// SHA-256 of both env files, including presence, this boot started with, while the guest
+    /// may still replace it; taken by the first update and cleared once the
+    /// boot reaches application code.
+    env_update: Option<[u8; 32]>,
 }
 
 impl VmStateMut {

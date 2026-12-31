@@ -386,21 +386,26 @@ curl --unix-socket /var/run/dstack.sock -X POST \
 
 `boottime_gpu_evidence` uses the same `GpuEvidenceBundle` shape
 [`/v1/AttestGpu`](#7-attest-gpu-v1) returns, so one parser handles both. Dispatch
-on `format`: `nvidia-nvattest-boottime-json-v1` is the record written at boot,
+on `format`: `nvidia-nvattest-boottime-json-v1` is the record written at boot
+(`nvidia-nvattest-boottime-ppcie-json-v1` after a PPCIe launch),
 `nvidia-nvattest-collect-evidence-json-v1` is collected on demand against a
 nonce you choose. A verifier for one does not appraise the other.
 
 It is an empty list when the flag was not set or the guest has no boot-time GPU
 output — there is no sentinel value.
 
-Each bundle's `evidence` decodes to the exact UTF-8 `nvattest` output saved
-during boot, byte for byte. Requesting it does not perform a new attestation,
+Each bundle's `evidence` decodes to the exact UTF-8 boot record saved during
+boot, byte for byte: the `nvattest` output, or for PPCIe a JSON object whose
+`gpu_output` and `nvswitch_output` are the two hex-encoded outputs. Requesting it does
+not perform a new attestation,
 and it is **not** bound to `report_data`.
 
 To authenticate it on TDX, first verify the quote and replay the supplied event
-log to the quote's RTMR3. Then decode the `gpu-attestation` event payload and
-compare its `evidence_sha256` with the SHA-256 digest of the exact returned
-string:
+log to the quote's RTMR3 (recomputing each runtime event's SHA-384 digest from
+its type, name, and payload rather than trusting `event["digest"]` directly).
+Then take the single `gpu-attestation` event before `system-ready`, decode its
+JSON payload, and compare `evidence_sha256` with the SHA-256 digest of the
+exact returned bytes:
 
 ```python
 import hashlib
@@ -418,7 +423,7 @@ measured = json.loads(bytes.fromhex(entry["event_payload"]))
 # re-serialize the JSON first: that changes the digest.
 bundle = next(
     b for b in attest_response["boottime_gpu_evidence"]
-    if b["format"] == "nvidia-nvattest-boottime-json-v1"
+    if b["format"].startswith("nvidia-nvattest-boottime-")
 )
 actual = hashlib.sha256(bytes.fromhex(bundle["evidence"])).hexdigest()
 assert actual == measured["evidence_sha256"]

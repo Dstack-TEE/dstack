@@ -217,8 +217,9 @@ mod tests {
         let data = include_bytes!("../samples/tpm_eventlog.bin");
         let event_log = TpmEventLog::decode(&mut data.as_slice()).unwrap();
 
+        // Without the two EV_NO_ACTION events, which extend no PCR
         let pcr0_events = event_log.filter_by_pcr(0);
-        assert!(!pcr0_events.is_empty());
+        assert_eq!(pcr0_events.len(), 3);
 
         let pcr2_events = event_log.filter_by_pcr(2);
         assert_eq!(pcr2_events.len(), 4);

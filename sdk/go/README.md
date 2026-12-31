@@ -5,8 +5,25 @@ The dstack SDK provides a Go client for secure communication with the dstack Tru
 ## Installation
 
 ```bash
-go get github.com/Dstack-TEE/dstack/sdk/go
+go get github.com/Dstack-TEE/dstack/sdk/go/dstack
 ```
+
+Since v0.6.1 the Go SDK is split into three modules under `sdk/go`: `dstack`
+(the client), `ratls` (RA-TLS verification), and `tappd` (the retired legacy
+client, frozen and deprecated). The pre-v0.6.1 root module
+`github.com/Dstack-TEE/dstack/sdk/go` is a package-less deprecated stub; both
+`dstack` and `tappd` require its v0.6.1, so upgrading an existing
+`sdk/go v0.6.0` pin is a plain `go get`:
+
+```bash
+go get github.com/Dstack-TEE/dstack/sdk/go/dstack@latest
+# if you also still import the legacy client:
+go get github.com/Dstack-TEE/dstack/sdk/go/tappd@latest
+```
+
+Importing only `dstack` while pinning `sdk/go v0.6.0` works as-is; importing
+both clients without the second `go get` fails with an ambiguous import,
+because the old root module still supplies tappd.
 
 ## Overview
 
@@ -102,6 +119,23 @@ First, ensure your dstack application is properly configured:
 ```
 
 **Note**: The `docker_compose_file` field contains the actual Docker Compose YAML content as a string, not a file path.
+
+### Compose Hash
+
+`GetComposeHash` hashes the SDK's compact, sorted JSON representation of the
+app compose. The SDK compose hash is not a Rust round-trip. SDKs preserve input
+presence and form: they do not add Rust defaults, keep empty lists, and retain
+the input form of `init_script`. The hash matches the deployed/on-chain hash
+only if those exact bytes are deployed. JSON field names are case-sensitive:
+`RUNNER` is an extra field, not `runner`.
+
+When building a compose in Go, a nil `Features`, `AllowedEnvs`, `VerityVolumes`,
+or `PortPolicy.Ports` slice omits the field. A non-nil empty slice emits `[]`,
+just as an explicit empty list in JSON does. To reproduce a hash made with an
+older Go SDK that omitted empty typed slices, leave those slices nil.
+
+Numeric edge cases differ across SDKs: Go and JavaScript lose precision for
+`swap_size` values above 2^53, while Python emits `2.0` where they emit `2`.
 
 ### SDK Integration
 
@@ -208,8 +242,8 @@ cert2, _ := client.IssueCert(ctx)
 You can validate SDK changes immediately from another Go project by using `replace`:
 
 ```go
-require github.com/Dstack-TEE/dstack/sdk/go v0.0.0
-replace github.com/Dstack-TEE/dstack/sdk/go => ../dstack/sdk/go
+require github.com/Dstack-TEE/dstack/sdk/go/dstack v0.0.0
+replace github.com/Dstack-TEE/dstack/sdk/go/dstack => ../dstack/sdk/go/dstack
 ```
 
 Then run your starter normally:
@@ -235,6 +269,50 @@ go run -tags "ethereum solana" .
 ```
 
 ## Environment Variables Encryption
+
+### Sealed environment variables
+
+`SealEnv` returns a version 1 HPKE JSON envelope for the VMM's `sealed_env`
+field (send its UTF-8 bytes). It requires a **trusted X25519 public key**:
+fetch `GetSealedEnvPubKey` for your app and authenticate the response before
+passing its key and both of its epochs to `SealEnv`. The guest decrypts with the
+key of the epochs the envelope names, so passing other epochs produces an
+envelope it cannot open. `EncryptEnvVars` remains available for the legacy format.
+
+`VerifySealedEnvPublicKey` checks the app ID and key widths, signature, and
+freshness (300 seconds maximum age, 60 seconds future skew by default). It
+returns the recovered compressed secp256k1 signer as `[]byte` containing
+`0x`-prefixed hex, like the existing verifier. Recovery alone does not establish
+trust: compare the epoch with your expected epoch and the signer with that
+epoch's `rootEpoch(epoch).k256Pubkey` from a trusted contract read or an
+independently configured pin. Never take the pin from the same untrusted response.
+
+```go
+// publicKey and signature are decoded response bytes; appID is your requested
+// app. expectedEpoch and trustedSignerHex come from your trusted epoch policy.
+func sealTrustedEnv(envs []dstack.EnvVar, publicKey, signature []byte,
+    appID string, rootEpoch, appEpoch uint32, timestamp uint64,
+    expectedEpoch uint32, trustedSignerHex string) (string, error) {
+    if rootEpoch != expectedEpoch {
+        return "", fmt.Errorf("unexpected root epoch")
+    }
+    signer, err := dstack.VerifySealedEnvPublicKey(
+        publicKey, signature, appID, rootEpoch, appEpoch, timestamp, nil,
+    )
+    if err != nil {
+        return "", err
+    }
+    // trustedSignerHex is canonical lowercase, 0x-prefixed compressed hex.
+    if string(signer) != trustedSignerHex {
+        return "", fmt.Errorf("unexpected epoch signer")
+    }
+    return dstack.SealEnv(envs, hex.EncodeToString(publicKey), rootEpoch, appEpoch)
+}
+```
+
+The example uses `encoding/hex`, `fmt`, and the `dstack` SDK package.
+
+### Legacy environment variables
 
 **Important**: This feature is specifically for **deployment-time security**, not runtime SDK operations.
 
@@ -649,7 +727,8 @@ fmt.Println("Trusted KMS identity:", actualKMSIdentity)
    - Validate RTMR measurements against expected values
 
 3. **TLS Configuration**
-   - Enable RA-TLS for attestation-based authentication
+   - The `ratls` package's `TLSConfig` alone is not application authentication; use `WithVerify` to enforce trusted application, OS, and compose policy. Use `VerifyResult.BootEvent` for boot-time identity fields; events after `system-ready` are app-controlled.
+   - The `ratls` verifier supports TDX only: gcp-tdx, nitro, sev-snp, and dstack-pod evidence are rejected.
    - Use appropriate certificate validity periods
    - Implement proper certificate validation
 
@@ -673,18 +752,39 @@ cd dstack/sdk/simulator
 
 ### Running Tests
 
-```bash
-# Set environment variables and run tests
-TAPPD_SIMULATOR_ENDPOINT=/path/to/simulator/tappd.sock \
-DSTACK_SIMULATOR_ENDPOINT=/path/to/simulator/dstack.sock \
-go test -v ./dstack ./tappd
-```
-
-Run tests:
+The client tests exercise the real guest-agent wire surface, so they need the
+[simulator](#running-the-simulator) built and running. The easiest path runs
+every SDK suite from the repo root, with the simulator started and stopped by
+the script:
 
 ```bash
-go test -v ./dstack
+cd sdk
+./run-tests.sh
 ```
+
+For a Go-only run, start the simulator yourself and export the endpoints the
+test suites read (`sdk/simulator/lifecycle.sh` does both for you):
+
+```bash
+source sdk/simulator/lifecycle.sh
+simulator_start
+
+# from sdk/go; simulator_start exports both endpoint variables
+# (DSTACK_SIMULATOR_ENDPOINT and TAPPD_SIMULATOR_ENDPOINT)
+(cd dstack && go test -v .)
+(cd tappd && go test -v .)
+
+(cd ratls && go build ./...)           # standalone module; its tests link libdcap_qvl
+```
+
+A Go SDK release is cut by pushing an `sdk/go/dstack/v*` (or
+`sdk/go/ratls/v*`) tag. The [release
+workflow](../../.github/workflows/go-sdk-release.yml) gates the tag on these
+simulator tests, publishes the GitHub release, and warms pkg.go.dev so the new
+version shows up in search immediately. The gate is advisory: the Go module
+proxy serves a tag as soon as it is pushed, so run the tests before tagging. `sdk/go/dstack` and `sdk/go/tappd`
+require the package-less `sdk/go` v0.6.1, so the `sdk/go/v0.6.1` tag must exist
+before the first release of either module.
 
 ---
 
@@ -944,8 +1044,8 @@ import "github.com/Dstack-TEE/dstack/sdk/go/dstack"
 v0 := dstack.NewDstackClientV0()
 ```
 
-The table above maps tappd onto the v0 method set, which is the smallest step
-away from `TappdClient`. It is not the destination: new code should target
+If a method reports `unsupported on tappd.sock`, use `DstackClientV0` on
+`/var/run/dstack.sock` to call that legacy method. New code should target
 `NewDstackClient` (v1). See [Two API versions](#two-api-versions) for what
 changes, including the warning that v1 derives different key material.
 

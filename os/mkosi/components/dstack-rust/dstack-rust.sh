@@ -7,10 +7,11 @@ COMPONENT_KERNEL_TREES=()
 
 component_cache_key() {
     key_file "$COMPONENT_PATH/dstack-rust-build.sh"
-    key_tree dstack os/common/rootfs os/yocto/layers/meta-dstack/recipes-core/chrony
+    key_tree dstack os/common/rootfs
     key_tools rustc cargo
+    key_packages musl-tools
 }
 
 component_build() {
-    "$COMPONENT_PATH/dstack-rust-build.sh" "$WORK/component-stages/dstack-rust" "$FLAVOR"
+    "$COMPONENT_PATH/dstack-rust-build.sh" "$WORK/component-stages/dstack-rust"
 }

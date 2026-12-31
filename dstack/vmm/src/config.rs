@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, process::Command, s
 use anyhow::{bail, Context, Result};
 use load_config::load_config;
 use path_absolutize::Absolutize;
-use rocket::figment::Figment;
+use rocket::{figment::Figment, listener::Endpoint};
 use serde::{Deserialize, Serialize};
 
 use dstack_types::TdxAttestationVariant;
@@ -308,6 +308,29 @@ where
     )
 }
 
+/// Check the block before it is handed to guests: the guest rejects the same
+/// things at boot, and an operator would rather learn about a typo at `vmm`
+/// startup than from a CVM that will not come up.
+fn validate_guest_agent_api(config: &dstack_types::GuestAgentApiConfig) -> Result<()> {
+    for name in &config.anonymous_scopes {
+        anyhow::ensure!(
+            dstack_api_auth::jwt::scope::is_known(name),
+            "unknown anonymous scope {name:?}"
+        );
+    }
+    for issuer in &config.external_issuers {
+        anyhow::ensure!(!issuer.name.is_empty(), "an external issuer needs a name");
+        for key in &issuer.public_keys {
+            anyhow::ensure!(
+                hex::decode(key).is_ok_and(|bytes| bytes.len() == 32),
+                "issuer {:?}: public key must be 32 bytes of hex",
+                issuer.name
+            );
+        }
+    }
+    Ok(())
+}
+
 impl CvmConfig {
     /// The effective TEE platform: the configured one, or host auto-detection
     /// when left unset (`platform` omitted / `auto`).
@@ -442,7 +465,11 @@ pub struct CvmConfig {
     /// Use mrconfigid instead of compose hash
     pub use_mrconfigid: bool,
 
-    /// QEMU single pass add page
+    /// Order in which QEMU adds and measures the firmware pages; verifiers need it
+    /// to recompute MRTD. The name says the opposite of what the value means and is
+    /// kept for compatibility: `true` is the two-pass order of Canonical's TDX
+    /// builds of QEMU 8.2 and 9.0, `false` the single-pass order of QEMU 9.1 and
+    /// later. Unset follows the QEMU version.
     pub qemu_single_pass_add_pages: Option<bool>,
     /// QEMU pic
     pub qemu_pic: Option<bool>,
@@ -496,6 +523,14 @@ pub struct CvmConfig {
     #[serde(default)]
     pub instance_id: String,
 
+    /// Who may call the guest agent's external API (port 8090). Handed to the
+    /// guest in sys-config, so it is a host decision and not part of the
+    /// measurement; the measured `public_*` switches in app-compose still
+    /// decide whether logs, sysinfo and the app-compose document are served
+    /// at all.
+    #[serde(default)]
+    pub guest_agent_api: dstack_types::GuestAgentApiConfig,
+
     /// Host sharing mode. (9p, vhd, vvfat)
     pub host_share_mode: String,
 
@@ -510,7 +545,8 @@ pub struct CvmConfig {
     /// QGS (Quote Generation Service) vsock port for kernel-level TSM support.
     /// When set, QEMU will pass this port to tdx-guest for configfs-tsm quote generation.
     /// The guest kernel will use this vsock port to communicate with the host QGS.
-    /// Default is None (disabled), common value is 4050.
+    /// Defaults to 4050, from the built-in `vmm.toml`; leaving it out does not
+    /// turn it off.
     pub qgs_port: Option<u32>,
 
     /// SMBIOS product information for cloud environment detection
@@ -638,6 +674,24 @@ pub struct ImageConfig {
     pub path: PathBuf,
 }
 
+impl ImageConfig {
+    /// The directory of the image called `name`. Names are plain directory
+    /// names under `path`; a leading `.` is refused so `.`, `..` and hidden
+    /// entries can never resolve to the image root or outside it.
+    pub fn image_dir(&self, name: &str) -> Result<PathBuf> {
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && !name.starts_with('.')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if !valid {
+            bail!("invalid image name: {name:?}");
+        }
+        Ok(self.path.join(name))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// Deprecated: use `[image] path` instead. Kept for backward compatibility.
@@ -745,8 +799,8 @@ pub struct NetdConfig {
     /// Unset derives it from `cvm.network_filter` in the same file, which is
     /// the whole answer whenever netd and the VMM share one `vmm.toml` -- the
     /// normal deployment. Set it explicitly when netd runs with a config that
-    /// carries no `[cvm]` section, so the daemon holding the privilege is never
-    /// left inferring policy from a file that does not state it.
+    /// carries no `[cvm]` section: with neither, the built-in `mode = "none"`
+    /// applies and netd builds unfiltered TAPs for any caller that asks.
     #[serde(default)]
     pub network_filter: Option<NetworkFilterConfig>,
 }
@@ -763,8 +817,9 @@ impl Default for NetdConfig {
 }
 
 impl NetdConfig {
-    /// Resolved policy. Unset means the config named no `[cvm]` section to
-    /// derive it from, and an unfiltered node is the historical shape.
+    /// Resolved policy. `dstack-vmm netd` always fills an unset section in from
+    /// `cvm.network_filter`, so only a config built elsewhere, as in tests, gets
+    /// the unfiltered default here.
     pub fn filter_policy(&self) -> &NetworkFilterConfig {
         static UNFILTERED: std::sync::OnceLock<NetworkFilterConfig> = std::sync::OnceLock::new();
         self.network_filter
@@ -828,6 +883,8 @@ impl Config {
             .context("Invalid host_api configuration")?;
 
         self.netd.validate()?;
+        validate_guest_agent_api(&self.cvm.guest_agent_api)
+            .context("Invalid cvm.guest_agent_api configuration")?;
 
         anyhow::ensure!(self.cvm.cid_start >= 3, "cvm.cid_start must be at least 3");
         anyhow::ensure!(
@@ -1378,9 +1435,61 @@ impl Config {
     }
 }
 
+/// Where Rocket serves the management API: at `address`, whose port a separate
+/// `port` replaces if it is a TCP address.
+pub fn management_endpoint(figment: &Figment) -> Result<Endpoint> {
+    let mut endpoint = figment
+        .extract_inner("address")
+        .context("Invalid management API address")?;
+    if let Endpoint::Tcp(address) = &mut endpoint {
+        if figment.contains("port") {
+            let port = figment
+                .extract_inner("port")
+                .context("Invalid management API port")?;
+            address.set_port(port);
+        }
+    }
+    Ok(endpoint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_api_limits_sealed_env_updates() {
+        use rocket::data::ToByteUnit;
+        use rocket::figment::providers::Serialized;
+        // Built the way `run_host_api` builds the host API server's config.
+        let figment = load_config_figment(None);
+        let figment = figment.clone().merge(Serialized::defaults(
+            figment.find_value("host_api").unwrap(),
+        ));
+        let config: rocket::Config = figment.extract().unwrap();
+        assert_eq!(config.limits.get("UpdateSealedEnv"), Some(1.mebibytes()));
+    }
+
+    #[test]
+    fn image_dir_stays_a_direct_child_of_the_image_root() {
+        let cfg = ImageConfig {
+            path: PathBuf::from("/images"),
+        };
+        for name in ["dstack-0.6.1", "dstack-dev-0.5.3", "nvidia_gpu-1.0"] {
+            assert_eq!(cfg.image_dir(name).unwrap(), cfg.path.join(name));
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a/b",
+            "../etc",
+            "ïmage",
+            &"a".repeat(65),
+        ] {
+            assert!(cfg.image_dir(name).is_err(), "{name:?}");
+        }
+    }
 
     /// The four names are spelled out three times -- serde, `FromStr` and
     /// `as_str` -- so a new variant that misses one of them fails here.
@@ -1463,6 +1572,29 @@ mod tests {
     }
 
     #[test]
+    fn guest_agent_api_rejects_what_the_guest_would_reject_at_boot() {
+        let mut config = dstack_types::GuestAgentApiConfig::default();
+        config.anonymous_scopes = vec!["guest:dashboard".into()];
+        assert!(validate_guest_agent_api(&config).is_ok());
+
+        config.anonymous_scopes = vec!["guest:everything".into()];
+        assert!(validate_guest_agent_api(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("guest:everything"));
+
+        config.anonymous_scopes.clear();
+        config.external_issuers = vec![dstack_types::ExternalJwtIssuer {
+            name: "ops".into(),
+            public_keys: vec!["not-hex".into()],
+        }];
+        assert!(validate_guest_agent_api(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("ops"));
+    }
+
+    #[test]
     fn auto_restart_config_rejects_hot_loop_and_inverted_backoff() {
         let mut config = AutoRestartConfig {
             enabled: true,
@@ -1497,6 +1629,33 @@ mod tests {
         config.interval = 0;
         config.initial_backoff = 7;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn the_management_port_is_part_of_the_address_unless_set() {
+        use rocket::figment::providers::{Format, Toml};
+
+        for (file, expected) in [
+            ("", "unix:./vmm.sock"),
+            ("address = \"tcp:0.0.0.0:9080\"", "tcp:0.0.0.0:9080"),
+            ("address = \"127.0.0.1:9080\"", "tcp:127.0.0.1:9080"),
+            ("address = \"127.0.0.1\"\nport = 9081", "tcp:127.0.0.1:9081"),
+            (
+                "address = \"tcp:127.0.0.1:9080\"\nport = 9081",
+                "tcp:127.0.0.1:9081",
+            ),
+        ] {
+            let figment = Figment::from(Toml::string(DEFAULT_CONFIG)).merge(Toml::string(file));
+            let endpoint = management_endpoint(&figment).unwrap();
+            assert_eq!(endpoint, expected.parse::<Endpoint>().unwrap(), "{file}");
+        }
+        for file in [
+            "address = \"tcp:nowhere\"",
+            "address = \"127.0.0.1\"\nport = 99999",
+        ] {
+            let figment = Figment::from(Toml::string(DEFAULT_CONFIG)).merge(Toml::string(file));
+            assert!(management_endpoint(&figment).is_err(), "{file}");
+        }
     }
 
     #[test]

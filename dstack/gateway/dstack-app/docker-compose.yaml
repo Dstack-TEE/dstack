@@ -20,7 +20,6 @@ services:
       - WG_CLIENT_RANGE=${WG_CLIENT_RANGE}
       - NODE_ID=${NODE_ID}
       - RUST_LOG=info,certbot=debug
-      - PCCS_URL=${PCCS_URL}
       - RPC_DOMAIN=${RPC_DOMAIN}
       - PROXY_LISTEN_PORT=${PROXY_LISTEN_PORT:-443}
       - PROXY_WORKERS=${PROXY_WORKERS:-32}

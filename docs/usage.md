@@ -17,7 +17,7 @@ Open the dstack-vmm webpage [http://localhost:9080](http://localhost:9080) (chan
 After the container is deployed, it should take some time to start the CVM and the containers. Time would vary depending on your workload.
 
 - **[Logs]**: Click this button to view the CVM logs and monitor container startup progress
-- **[Dashboard]**: Once the container is running, click this button to view container information and logs. (Note: This button is only visible when dstack-gateway is enabled. If disabled, you'll need to add a port mapping to port 8090 to access the CVM dashboard)
+- **[Board]**: Once the container is running, click this link to view container information and logs, as far as `[cvm.guest_agent_api]` grants the dashboard scopes to anonymous callers; see [Guest Agent API access control](./guest-api-auth.md). (Note: The link needs dstack-gateway. Without it, a click only shows an alert, and you'll need to add a port mapping to port 8090)
 
 <div align="center">
 <img src="./assets/guest-agent.png" alt="Guest Agent Dashboard" height="300">
@@ -49,7 +49,13 @@ The `<id>` can be either the app ID or instance ID. When using the app ID, the l
 
 **Note:** If dstack-gateway is disabled, you'll need to use port mappings configured during deployment to access your application via the host's IP address and mapped ports.
 
-For development images (`dstack-x.x.x-dev`), you can SSH into the CVM for inspection:
+For development images (`dstack-dev-x.x.x`), you can SSH into the CVM for inspection. The image accepts only public keys and ships none, so authorize yours from an `init_script` in `app-compose.json`:
+
+```bash
+# /root is read-only, so mount a tmpfs over its .ssh directory
+mount -t tmpfs -o mode=700 tmpfs /root/.ssh
+echo "ssh-ed25519 AAAA... you@example.com" > /root/.ssh/authorized_keys
+```
 
 ```bash
 # Find the CVM wg IP address in the dstack-vmm dashboard
@@ -98,13 +104,14 @@ For advanced compatibility with unmodified binaries that expect native Linux TEE
 
 ## Container Logs
 
-Container logs can be obtained from the CVM's `dashboard` page or by curl:
+If the app sets `public_logs` in `app-compose.json`, the guest agent serves container logs on port 8090 to callers with the `guest:logs` [scope](./guest-api-auth.md#scopes). A browser sends no token, so the log links on the CVM's `dashboard` page need that scope in the host's `anonymous_scopes`. With curl you can send a token:
 
 ```bash
-curl 'http://<appid>.<the domain you set for dstack-gateway>:9090/logs/<container name>?since=0&until=0&follow=true&text=true&timestamps=true&bare=true'
+curl -H 'Authorization: Bearer <token>' \
+  'https://<appid>-8090.<the domain you set for dstack-gateway>/logs/<container name>?since=0&until=0&follow=true&text=true&timestamps=true&bare=true'
 ```
 
-Replace `<appid>` and `<container name>` with actual values. Available parameters:
+Replace `<token>`, `<appid>` and `<container name>` with actual values. The answer is 401 without the scope and 404 without `public_logs`. Available parameters:
 
 | Parameter | Description |
 |-----------|-------------|

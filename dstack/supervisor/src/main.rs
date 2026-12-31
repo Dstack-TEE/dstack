@@ -45,7 +45,16 @@ struct Args {
     #[arg(long)]
     remove_existing_uds: bool,
     /// detach from terminal
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
     #[arg(short, long)]
     detach: bool,
     /// pid file
@@ -92,13 +101,21 @@ fn main() -> Result<()> {
             .with_ansi(false)
             .init();
     }
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
     if args.detach {
         // run in background
-        let ret = unsafe { libc::daemon(1, 0) };
-        if ret != 0 {
-            error!("Failed to run in background, error code: {ret}");
-            bail!("Failed to run in background, error code: {ret}");
+        if let Err(err) = nix::unistd::daemon(true, false) {
+            error!("failed to run in background: {err}");
+            bail!("failed to run in background: {err}");
         }
     }
     if let Err(err) = async_main(args) {

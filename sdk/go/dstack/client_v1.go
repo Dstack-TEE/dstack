@@ -42,6 +42,9 @@ type GetKeyV1Response struct {
 	// key over the app root public key. See `docs/guest-api-v1.md` for the claim
 	// encoding and the verification steps.
 	SignatureChain [][]byte
+	// KMS root key epoch the key was derived from.
+	RootEpoch uint32
+	AppEpoch  uint32
 }
 
 // Response from a v1 attestation request.
@@ -72,6 +75,7 @@ type GpuEvidenceBundle struct {
 	// Vendor-specific evidence format and version. Known values:
 	//   `nvidia-nvattest-collect-evidence-json-v1`  fresh, from AttestGpu
 	//   `nvidia-nvattest-boottime-json-v1`          the record written at boot
+	//   `nvidia-nvattest-boottime-ppcie-json-v1`    the same for a PPCIe launch
 	Format string
 	// Opaque vendor-native evidence bytes, hex-encoded on the wire. Do not
 	// assume UTF-8 or JSON.
@@ -216,6 +220,22 @@ func optionalString(name string, raw json.RawMessage) (string, error) {
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return "", fmt.Errorf("malformed %s in response: %w", name, err)
+	}
+	return value, nil
+}
+
+// defaultUint32Field reads a proto3 uint32 field. An omitted field has the
+// protobuf zero default, while an explicit JSON null is not a numeric value.
+func defaultUint32Field(name string, raw json.RawMessage) (uint32, error) {
+	if len(raw) == 0 {
+		return 0, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 0, fmt.Errorf("malformed %s in response: expected a uint32, got null", name)
+	}
+	var value uint32
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return 0, fmt.Errorf("malformed %s in response: %w", name, err)
 	}
 	return value, nil
 }
@@ -442,6 +462,18 @@ func (c *DstackClientV1) IssueCert(ctx context.Context, options ...IssueCertV1Op
 // Derivation is flat -- `a/b` is not a child of `a` -- and binds both arguments,
 // so these keys differ from the v0 keys of the same name.
 func (c *DstackClientV1) GetKey(ctx context.Context, domain string, algorithm string) (*GetKeyV1Response, error) {
+	return c.getKey(ctx, domain, algorithm, nil, nil)
+}
+
+// GetKeyAtEpochs is GetKey under the given KMS root key epoch and application
+// key epoch; nil selects the current one. Epoch 0 is the original keys. Name an
+// older epoch only to reach a key from before a rotation, for example to
+// migrate off it.
+func (c *DstackClientV1) GetKeyAtEpochs(ctx context.Context, domain, algorithm string, rootEpoch, appEpoch *uint32) (*GetKeyV1Response, error) {
+	return c.getKey(ctx, domain, algorithm, rootEpoch, appEpoch)
+}
+
+func (c *DstackClientV1) getKey(ctx context.Context, domain string, algorithm string, rootEpoch *uint32, appEpoch *uint32) (*GetKeyV1Response, error) {
 	if algorithm == "" {
 		return nil, fmt.Errorf("algorithm is required, use `secp256k1` or `ed25519`")
 	}
@@ -450,7 +482,13 @@ func (c *DstackClientV1) GetKey(ctx context.Context, domain string, algorithm st
 		"domain":    domain,
 		"algorithm": algorithm,
 	}
+	if rootEpoch != nil {
+		payload["root_epoch"] = *rootEpoch
+	}
 
+	if appEpoch != nil {
+		payload["app_epoch"] = *appEpoch
+	}
 	data, err := c.sendRPCRequest(ctx, "/v1/GetKey", payload)
 	if err != nil {
 		return nil, err
@@ -461,14 +499,24 @@ func (c *DstackClientV1) GetKey(ctx context.Context, domain string, algorithm st
 	}
 
 	var response struct {
-		Key            *string    `json:"key"`
-		PublicKey      *string    `json:"public_key"`
-		SignatureChain *[]*string `json:"signature_chain"`
+		Key            *string         `json:"key"`
+		PublicKey      *string         `json:"public_key"`
+		SignatureChain *[]*string      `json:"signature_chain"`
+		RootEpoch      json.RawMessage `json:"root_epoch"`
+		AppEpoch       json.RawMessage `json:"app_epoch"`
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
 		return nil, err
 	}
 
+	responseRootEpoch, err := defaultUint32Field("root_epoch", response.RootEpoch)
+	if err != nil {
+		return nil, err
+	}
+	responseAppEpoch, err := defaultUint32Field("app_epoch", response.AppEpoch)
+	if err != nil {
+		return nil, err
+	}
 	key, err := requireHexField("key", response.Key)
 	if err != nil {
 		return nil, err
@@ -489,7 +537,18 @@ func (c *DstackClientV1) GetKey(ctx context.Context, domain string, algorithm st
 		}
 	}
 
-	return &GetKeyV1Response{Key: key, PublicKey: publicKey, SignatureChain: chain}, nil
+	// An agent older than the epoch fields ignores the selectors and omits them.
+	if (rootEpoch != nil && (len(response.RootEpoch) == 0 || responseRootEpoch != *rootEpoch)) ||
+		(appEpoch != nil && (len(response.AppEpoch) == 0 || responseAppEpoch != *appEpoch)) {
+		return nil, fmt.Errorf("GetKey returned different epochs than requested")
+	}
+	return &GetKeyV1Response{
+		Key:            key,
+		PublicKey:      publicKey,
+		SignatureChain: chain,
+		RootEpoch:      responseRootEpoch,
+		AppEpoch:       responseAppEpoch,
+	}, nil
 }
 
 // Attest produces a versioned attestation over reportData, which must be

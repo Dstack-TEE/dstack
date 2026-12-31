@@ -5,3 +5,5 @@
 # enabling it: dstack-rust-build.sh installing the unit and parity.json
 # forbidding the binary are both independent of the preset.
 enable dstack-tee-simulator.service
+# Key-only, and the image ships no key: see docs/usage.md.
+enable ssh.service

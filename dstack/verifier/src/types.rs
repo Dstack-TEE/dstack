@@ -81,13 +81,18 @@ pub struct VerificationDetails {
     /// quote.
     ///
     /// On dstack TDX, GCP TDX and AWS NitroTPM that evidence is the runtime
-    /// event log, already replayed during quote verification against RTMR3
-    /// (plus TPM PCR14 on GCP) or PCR14 on NitroTPM, so a replay mismatch fails
-    /// `quote_verified` rather than this flag. Digests and payloads are both
-    /// covered, because `app_id`, `compose_hash` and the rest are read out of
-    /// the payloads. SEV-SNP has no runtime event log and takes the identity
-    /// from `mr_config`, bound through HOST_DATA; Nitro Enclave derives it from
-    /// the PCRs.
+    /// event log (`stack.runtime_events`), already replayed during quote
+    /// verification against RTMR3 (plus TPM PCR14 on GCP) or PCR14 on NitroTPM,
+    /// so a replay mismatch fails `quote_verified` rather than this flag.
+    /// Digests and payloads are both covered, because `app_id`, `compose_hash`
+    /// and the rest are read out of the payloads. SEV-SNP has no runtime event
+    /// log and takes the identity from `mr_config`, bound through HOST_DATA;
+    /// Nitro Enclave derives it from the PCRs.
+    ///
+    /// A TDX `VersionedAttestation` also carries a copy of `imr == 3` entries
+    /// in `platform.event_log` (`TdxQuote.event_log`). Those entries are not
+    /// replayed or checked against `stack.runtime_events` (only V2 preimages
+    /// are checked); read verified identity from `app_info` / `boot_info`.
     ///
     /// It says nothing about the RTMR 0-2 entries a TDX event log carries;
     /// nothing replays them. On dstack TDX those registers are verified by
@@ -120,8 +125,13 @@ pub struct VerificationDetails {
     pub report_data: Option<String>,
     pub tcb_status: Option<String>,
     pub advisory_ids: Vec<String>,
-    /// decoded app_info.key_provider_info; name is e.g. "kms" or "local".
+    /// decoded app_info.key_provider_info; name is e.g. "kms" or "local-sgx".
     pub key_provider: Option<KeyProviderInfo>,
+    /// App key epoch the measurement binds: the boot-time `app-epoch` event on
+    /// dstack TDX, GCP TDX and AWS NitroTPM, the MrConfigV3 `app_epoch` on
+    /// SEV-SNP. None where nothing records it, such as older guests, Nitro
+    /// Enclave or keys not provided by a KMS.
+    pub app_epoch: Option<u32>,
     pub app_info: Option<AppInfo>,
     /// Canonical auth-policy input matching the KMS bootAuth payload.
     #[serde(skip_serializing_if = "Option::is_none")]

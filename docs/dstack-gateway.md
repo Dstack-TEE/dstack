@@ -32,7 +32,7 @@ The base domain is not set here: it is the ZT domain you add in Step 3.
 Two more sections matter for certificates:
 
 ```toml
-[core.admin]
+[listeners.admin]
 enabled = true
 address = "127.0.0.1:9016"
 auth_token = "<paste output of: openssl rand -hex 32>"
@@ -55,7 +55,7 @@ Start the gateway.
 
 ## Step 3: Give the gateway its ACME configuration
 
-Open the admin dashboard at `http://<core.admin.address>` and fill in **Certbot
+Open the admin dashboard at `http://<listeners.admin.address>` and fill in **Certbot
 Configuration**, **DNS Credentials** and **ZT-Domains**, or do the same over the
 admin API:
 
@@ -150,10 +150,10 @@ Note: The `s` and `g` suffixes cannot be used together
 
 ## Admin API authentication
 
-The gateway exposes a separate admin API (used for sync, WireGuard peer management, and other operator RPCs). Configure it in the `core.admin` section of `gateway.toml`:
+The gateway exposes a separate admin API (used for sync, WireGuard peer management, and other operator RPCs). Configure it in the `listeners.admin` section of `gateway.toml`:
 
 ```toml
-[core.admin]
+[listeners.admin]
 enabled = true
 address = "0.0.0.0:9016"
 # generate with: openssl rand -hex 32
@@ -173,10 +173,129 @@ The admin server is fail-closed: if it is enabled with no `auth_token` and no `h
 
 Clients authenticate by sending `Authorization: Bearer <token>` or the `X-Admin-Token: <token>` header.
 
+## PROXY protocol on the gateway's own listeners
+
+Behind a TCP proxy such as HAProxy, the gateway's RPC and admin listeners see
+the proxy's address. Set `proxy_protocol = true` in `[listeners.default]`, or in
+one listener's section (`[listeners.guest]`, `[listeners.admin]`,
+`[listeners.debug]`), to read the client address from a PROXY protocol (v1 or
+v2) header; the RPC request logs then carry it as `remote`. With it on, the listener drops connections that send
+no header within five seconds, and trusts the header as sent, so make it
+reachable only through the proxy (HAProxy `send-proxy-v2`, plus
+`check-send-proxy` for health checks). This is separate from
+`[core.proxy] inbound_pp_enabled`, which covers the app traffic the gateway
+proxies. It works on TCP listeners only: a listener bound to a Unix socket
+(`address = "unix:..."`) fails to start with it, so set `proxy_protocol = false`
+in that listener's section when `[listeners.default]` turns it on.
+
+## WireGuard key proof on registration
+
+A CVM registers its WireGuard public key with `RegisterCvm`. Without a proof
+the gateway takes that key on trust, so a CVM that learned another CVM's public
+key could claim it while the other CVM's record is recycled, and keep it once
+that CVM comes back. Newer CVMs read the node's WireGuard key from `Info` and
+attach a proof that they hold the matching private key, bound to their attested
+app and instance ids.
+
+Whether registrations with a missing or invalid proof are refused is one
+cluster-wide switch stored in the replicated KV, read with
+`GetWgKeyProofConfig` and toggled at runtime with `SetWgKeyProofConfig`
+(admin RPCs). It is off until set. Off, a missing or invalid proof is accepted:
+an invalid one is logged as a warning, a missing one only at `debug` level. On,
+both are refused.
+Turn it on only after [every CVM sends a
+proof](#check-that-every-cvm-sends-a-proof) and every node is upgraded: a node
+verifies only the registrations it receives, and its peers accept whatever it
+replicates. If the stored policy cannot be decoded, nodes fail closed and
+require proofs until it is overwritten. The proof is checked at registration
+and not stored, so records written before the policy was turned on are not
+re-checked: see [Records from before the
+policy](#records-from-before-the-policy).
+
+A proof is made for one node's key, so if the CVM's gateway URL is a balancer,
+it must keep a connection on one node (`Info` and `RegisterCvm` share it). A
+balancer that routes each request separately can split the two, and that node
+then refuses the proof.
+
+### Check that every CVM sends a proof
+
+Guests before 0.6.6 send no proof. If you turn the policy on too early, running
+CVMs keep their route, so nothing seems wrong. But the old ones are refused when
+they start again, and a 0.5.x guest then reboots in a loop instead of starting
+its app. Turning the policy off lets them in again. But a VMM from 0.6.0 on stops
+after five restarts by default, and then you have to start the CVM by hand.
+
+Check the images first: on each VMM host, `vmm-cli.py lsvm -v` lists the image
+of every CVM, including the stopped ones. Upgrade every guest older than 0.6.6.
+
+Then check what the gateway receives, because a newer guest can fail to send a
+valid proof too. Restart every node, one at a time, with
+`RUST_LOG=info,dstack_gateway::main_service=debug`, since a CVM registers with
+only one of them. When all of them run with it, wait ten minutes and save what
+each node logged in that time as `gateway-<node>.log`:
+
+```bash
+grep -h 'WireGuard key proof' gateway-*.log
+# ... [<instance id>] registering without a WireGuard key proof
+```
+
+If every node ran with this value, no output means that every CVM that
+registered sent a valid proof. The log alone is not enough: stopped CVMs do not
+register, and guests before 0.5.7 do so only when they start or lose their
+tunnel.
+
+A gateway that runs as a CVM sets `RUST_LOG` in its `docker-compose.yaml`, so
+changing it also changes the compose hash. Allow the new hash before you restart
+the node.
+
+### Records from before the policy
+
+A record from before can hold another CVM's key, and the CVM that owns the key
+is then refused although its proof is valid. The node it registers with logs
+`cvm registration refused` with `WireGuard public key is already registered to
+another instance`. With proofs required, only a CVM that holds the private key
+gets as far as this error, so the other record is the wrong one. The refused
+CVM's own tunnel can keep that record from expiring, because the gateway counts
+handshakes by key.
+
+Look for such records once, after turning the policy on. A CVM that sends proofs
+registers again about every three minutes, and each success is logged as `cvm
+registered`, so a record without such a line has not been proven. When
+`GetWgKeyProofConfig` shows the policy on every node, wait ten minutes and save
+what each node logged in that time as `gateway-<node>.log`. With `ADMIN_ADDR`
+and `AUTH` from Step 3, this lists the unproven records of the whole cluster:
+
+```bash
+sed -n '/ ra_rpc/d; s/.*cvm registered.* instance_id=\([0-9a-f]*\).*/\1/p' \
+  gateway-*.log | sort -u > proven.txt
+curl -sSf "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/Status" |
+  jq -r '.hosts[].instance_id' | sort | comm -23 - proven.txt
+```
+
+No output and no error means that every record has been proven. A healthy CVM is
+listed too if a node's log is missing (rotated, or its container re-created) or
+leaves out `info` lines, so get that log first. Then look for `cvm registration
+refused` with the listed id: a CVM whose proof is missing or invalid stays out
+once removed, until that is fixed.
+
+Removing a healthy CVM cuts its route until it registers again, about three
+minutes, or until it starts if it is stopped. It also deletes what was set with
+`SetInstanceReady` and `SetInstancePortPolicy`. Remove the records on any one
+node, then run the list again:
+
+```bash
+curl -sSf -X POST "${AUTH[@]}" "http://$ADMIN_ADDR/prpc/RemoveCvm" \
+  -H "Content-Type: application/json" -d '{"instance_id":"<instance id>"}'
+# {"record_existed":true,"removed_locally":true}
+```
+
+The refused CVM gets in on its next attempt. Restarting it works too, because a
+CVM makes a new key when it boots.
+
 ## Metrics
 
 The admin server exposes Prometheus metrics at `GET /metrics`. It is part of the
-admin API, so it is only reachable when `core.admin.enabled` is true and it
+admin API, so it is only reachable when `listeners.admin.enabled` is true and it
 requires the same credentials — unless `insecure_no_auth` is set, which exposes
 it along with the rest of the admin API. The series name domains, node ids and
 instance counts, which is topology that should not be readable without
@@ -186,7 +305,7 @@ authentication.
 scrape_configs:
   - job_name: dstack-gateway
     static_configs:
-      - targets: ["<core.admin.address>"]
+      - targets: ["<listeners.admin.address>"]
     authorization:
       credentials: "<the admin token>"
 ```

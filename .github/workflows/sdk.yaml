@@ -11,7 +11,7 @@ on:
   push:
     branches: [next, 'release/**']
   pull_request:
-    branches: [next, 'release/**']
+    branches: [next, 'release/**', 'feat/**']
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,10 +20,11 @@ jobs:
   sdk-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # The change detection below diffs against the base commit.
           fetch-depth: 0
+          persist-credentials: false
 
       # Which files changed, decided here rather than with a workflow-level
       # `paths:` filter.
@@ -61,8 +62,9 @@ jobs:
           fi
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.92.0
+        uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: 1.92.0
           components: clippy, rustfmt
           # This additional target is needed for wasm32 compatibility check.
           targets: wasm32-unknown-unknown, thumbv6m-none-eabi
@@ -83,6 +85,21 @@ jobs:
           # would quickly push the repository past its cache quota and evict
           # the entries that are actually shared.
           save-if: ${{ github.event_name == 'push' }}
+
+      # Pin the interpreter: the runner image's system Python can be newer than
+      # the PyO3 versions in the Python SDK's locked dependencies support.
+      - name: Install Python
+        if: steps.changes.outputs.relevant == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      # tsdown and vitest need node 22.18+ to build and test the JS SDK.
+      - name: Install Node
+        if: steps.changes.outputs.relevant == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
 
       - name: SDK tests
         if: steps.changes.outputs.relevant == 'true'

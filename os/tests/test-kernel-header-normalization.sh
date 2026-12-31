@@ -21,7 +21,7 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$here/../.." && pwd)
 script=$root/os/image/normalize-kernel-header.py
-patch=$root/os/yocto/layers/meta-dstack/recipes-core/dstack-ovmf/dstack-ovmf/0007-OvmfPkg-QemuKernelLoaderFsDxe-normalize-setup-header.patch
+patch=$root/os/common/ovmf/patches/0007-OvmfPkg-QemuKernelLoaderFsDxe-normalize-setup-header.patch
 
 [ -x "$script" ] || { echo "missing $script" >&2; exit 1; }
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 1; }

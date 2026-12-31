@@ -9,7 +9,7 @@ set -euo pipefail
 usage() {
     local status=${1:-1}
     echo "Usage: ${0##*/} <url_or_local_file>"
-    echo "Example: $0 https://github.com/Dstack-TEE/dstack/releases/download/guest-os-v0.6.0/dstack-0.6.0.tar.gz"
+    echo "Example: $0 https://github.com/Dstack-TEE/dstack/releases/download/mkosi-os-v0.6.7/dstack-0.6.7.tar.gz"
     echo "Example: $0 /path/to/local/file.tar.gz"
     exit "$status"
 }

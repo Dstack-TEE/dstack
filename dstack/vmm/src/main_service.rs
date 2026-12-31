@@ -14,8 +14,9 @@ use dstack_vmm_rpc::vmm_server::{VmmRpc, VmmServer};
 use dstack_vmm_rpc::{
     AppId, ComposeHash as RpcComposeHash, GatewaySettings, GetInfoResponse, GetMetaResponse, Id,
     ImageInfo as RpcImageInfo, ImageListResponse, KmsSettings, ListGpusResponse, PublicKeyResponse,
-    ReloadVmsResponse, ResizeVmRequest, ResourcesSettings, StatusRequest, StatusResponse,
-    SvListResponse, SvProcessInfo, UpdateVmRequest, VersionResponse, VmConfiguration,
+    ReloadVmsResponse, ResizeVmRequest, ResourcesSettings, SealedEnvPubKeyRequest,
+    SealedEnvPubKeyResponse, StatusRequest, StatusResponse, SvListResponse, SvProcessInfo,
+    UpdateVmRequest, VersionResponse, VmConfiguration,
 };
 use fs_err as fs;
 use path_absolutize::Absolutize;
@@ -23,9 +24,9 @@ use ra_rpc::{CallContext, RpcCall};
 use tracing::{info, warn};
 
 use crate::app::{
-    mode_carries_ingress, needs_swtpm, resolve_networking, validate_resolved_network,
-    validate_resolved_networks, App, AttachMode, GpuConfig, GpuSpec, Manifest, PortMapping,
-    VmWorkDir,
+    mode_carries_ingress, needs_swtpm, resolve_networking, validate_app_epoch_pin,
+    validate_resolved_network, validate_resolved_networks, App, AttachMode, GpuConfig, GpuSpec,
+    Image, Manifest, PortMapping, VmWorkDir,
 };
 use crate::config::{
     CvmConfig, DiskPrealloc, Networking, NetworkingMode, NicNetworking, PortMappingConfig,
@@ -311,6 +312,7 @@ pub fn create_manifest_from_vm_config(
     request: VmConfiguration,
     cvm_config: &crate::config::CvmConfig,
 ) -> Result<Manifest> {
+    VmWorkDir::validate_env_update(&request.encrypted_env, &request.sealed_env)?;
     validate_label(&request.name)?;
     // Same checks as `validate_resize_request`.
     if request.vcpu == 0 {
@@ -357,11 +359,28 @@ pub fn create_manifest_from_vm_config(
         bail!("tee simulator credentials are not configured on this VMM");
     }
     let key_provider = key_provider_from_compose(&request.compose_file)?;
+    let hardware_sealing = match key_provider {
+        dstack_types::KeyProviderKind::SevSnp => Some((
+            crate::config::CvmPlatform::AmdSevSnp,
+            "the SEV-SNP key provider requires a real AMD SEV-SNP platform",
+        )),
+        dstack_types::KeyProviderKind::TdxSeal => Some((
+            crate::config::CvmPlatform::Tdx,
+            "the tdx-seal key provider requires a real TDX platform",
+        )),
+        _ => None,
+    };
+    if let Some((platform, error)) = hardware_sealing {
+        if cvm_config.resolved_platform() != platform || simulated_tee.is_some() || request.no_tee {
+            bail!("{error}");
+        }
+    }
     let swtpm = needs_swtpm(key_provider, simulated_tee);
     let disk_prealloc = disk_prealloc_from_vm_config(&request, cvm_config)?;
     validate_disk_prealloc_against_compose(disk_prealloc, &request.compose_file)?;
+    validate_allowed_envs(&allowed_envs_from_compose(&request.compose_file)?)?;
 
-    Ok(Manifest {
+    let manifest = Manifest {
         id,
         name: request.name.clone(),
         app_id,
@@ -383,7 +402,21 @@ pub fn create_manifest_from_vm_config(
         volumes,
         disk_prealloc,
         annotations: annotations_from_proto(&request.annotations)?,
-    })
+        launch_ticket: launch_ticket_from_proto(&request.launch_ticket)?,
+        app_epoch: request.app_epoch,
+    };
+    validate_app_epoch_pin(&manifest, cvm_config, &request.compose_file)?;
+    Ok(manifest)
+}
+
+/// Refuse a ticket the KMS would refuse, so the mistake surfaces here rather
+/// than at boot. Empty means none.
+fn launch_ticket_from_proto(ticket: &str) -> Result<Option<String>> {
+    if ticket.is_empty() {
+        return Ok(None);
+    }
+    dstack_types::authorization::check_launch_ticket(ticket).map_err(anyhow::Error::msg)?;
+    Ok(Some(ticket.to_string()))
 }
 
 fn annotations_from_proto(
@@ -437,6 +470,34 @@ fn validate_disk_prealloc_against_compose(
          with disk_prealloc = \"off\" or \"metadata\" -- the mode is fixed at deployment",
         prealloc.as_str()
     )
+}
+
+/// Catch mistyped `allowed_envs` value specs before the guest fails on them at
+/// boot. Regex specs are left to the guest: compiling one is too costly to do
+/// for as many entries as a compose file can hold.
+fn validate_allowed_envs(entries: &[String]) -> Result<()> {
+    for entry in entries {
+        let check = || {
+            let (_, spec) = value_spec::split_named(entry)?;
+            match spec.filter(|spec| !spec.starts_with('/')) {
+                Some(spec) => spec.parse::<value_spec::ValueSpec>().map(drop),
+                None => Ok(()),
+            }
+        };
+        check().with_context(|| format!("invalid allowed_envs entry {entry:?}"))?;
+    }
+    Ok(())
+}
+
+fn allowed_envs_from_compose(compose_file: &str) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Compose {
+        #[serde(default)]
+        allowed_envs: Vec<String>,
+    }
+    let compose: Compose =
+        serde_json::from_str(compose_file).context("invalid app compose JSON")?;
+    Ok(compose.allowed_envs)
 }
 
 /// Read `storage_discard` out of app-compose. Everything else in the document
@@ -919,6 +980,10 @@ impl RpcHandler {
             manifest.memory = memory;
         }
         if let Some(image) = image {
+            // Checked here because callers write the manifest before
+            // `load_vm` would reject it, leaving a VM that never loads again.
+            let image_dir = self.app.config.image.image_dir(image)?;
+            Image::load(&image_dir).with_context(|| format!("failed to load image {image:?}"))?;
             manifest.image = image.to_string();
         }
         if let Some(disk_size) = disk_size {
@@ -929,6 +994,47 @@ impl RpcHandler {
         }
 
         Ok(true)
+    }
+
+    /// Refuse an app epoch pin the target image would reject at boot.
+    fn validate_app_epoch_image(&self, manifest: &Manifest) -> Result<()> {
+        if manifest.app_epoch.is_none() {
+            return Ok(());
+        }
+        let image_dir = self.app.config.image.image_dir(&manifest.image)?;
+        let image = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {:?}", manifest.image))?;
+        if !image.info.app_epoch_pin {
+            bail!("image {:?} does not support app epoch pins", manifest.image);
+        }
+        Ok(())
+    }
+
+    fn validate_new_vm_image(&self, image: &str) -> Result<()> {
+        let image_dir = self.app.config.image.image_dir(image)?;
+        Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {image:?}"))?
+            .info
+            .ensure_accepts_new_seed()
+    }
+
+    fn validate_env_image(
+        &self,
+        work_dir: &VmWorkDir,
+        image: &str,
+        encrypted_env: &[u8],
+        sealed_env: &[u8],
+    ) -> Result<()> {
+        if !work_dir.uses_sealed_env(encrypted_env, sealed_env)? {
+            return Ok(());
+        }
+        let image_dir = self.app.config.image.image_dir(image)?;
+        let target =
+            Image::load(&image_dir).with_context(|| format!("failed to load image {image:?}"))?;
+        if !target.info.sealed_env {
+            bail!("image {image:?} does not support sealed_env; provide encrypted_env or choose a compatible image");
+        }
+        Ok(())
     }
 
     /// Grows the data disk to `manifest.disk_size` if that exceeds `old_size`.
@@ -984,14 +1090,21 @@ impl VmmRpc for RpcHandler {
     async fn create_vm(self, request: VmConfiguration) -> Result<Id> {
         let manifest = create_manifest_from_vm_config(request.clone(), &self.app.config.cvm)?;
         self.validate_port_mapping_conflicts(None, &manifest.port_map)?;
+        self.validate_app_epoch_image(&manifest)?;
         let id = manifest.id.clone();
         info!(vm_id = %id, "create_vm RPC called");
-        let app_id = manifest.app_id.clone();
         let vm_work_dir = self.app.work_dir(&id)?;
+        self.validate_env_image(
+            &vm_work_dir,
+            &manifest.image,
+            &request.encrypted_env,
+            &request.sealed_env,
+        )?;
+        self.validate_new_vm_image(&manifest.image)?;
         vm_work_dir
             .put_manifest(&manifest)
             .context("Failed to write manifest")?;
-        let work_dir = self.prepare_work_dir(&id, &request, &app_id)?;
+        let work_dir = self.prepare_work_dir(&id, &request)?;
         if let Err(err) = vm_work_dir.set_started(!request.stopped) {
             warn!("Failed to set started: {}", err);
         }
@@ -1064,6 +1177,8 @@ impl VmmRpc for RpcHandler {
                     name,
                     description: serde_json::to_string(&info).unwrap_or_default(),
                     version: info.version,
+                    sealed_env: info.sealed_env,
+                    app_epoch_pin: info.app_epoch_pin,
                     is_dev: info.is_dev,
                 })
                 .collect(),
@@ -1088,6 +1203,7 @@ impl VmmRpc for RpcHandler {
         // deleted that directory would recreate it holding nothing but a
         // manifest: invisible to `list_vms`, unloadable at every start, and
         // claiming the VM's netd interfaces against collection forever.
+        VmWorkDir::validate_env_update(&request.encrypted_env, &request.sealed_env)?;
         let _launch = self.app.launch_lock(&request.id).await;
         // Again under the lock: removal can have claimed the VM while this
         // waited for it.
@@ -1095,16 +1211,23 @@ impl VmmRpc for RpcHandler {
         let vm_work_dir = self.app.work_dir(&request.id)?;
         let mut manifest = vm_work_dir.manifest().context("Failed to read manifest")?;
         let old_disk_size = manifest.disk_size;
+        self.validate_env_image(
+            &vm_work_dir,
+            request.image.as_deref().unwrap_or(&manifest.image),
+            &request.encrypted_env,
+            &request.sealed_env,
+        )?;
         // Validate the whole request against an in-memory manifest before
         // touching the host, so a rejected update changes nothing.
         let new_id = if !request.compose_file.is_empty() {
             // check the compose file is valid
-            let _app_compose: AppCompose =
+            let app_compose: AppCompose =
                 serde_json::from_str(&request.compose_file).context("Invalid compose file")?;
             if !self.compose_file_path(&request.id)?.exists() {
                 bail!("The instance {} not found", request.id);
             }
             validate_disk_prealloc_against_compose(manifest.disk_prealloc, &request.compose_file)?;
+            validate_allowed_envs(&app_compose.allowed_envs)?;
             app_id_of(&request.compose_file)
         } else {
             Default::default()
@@ -1138,6 +1261,12 @@ impl VmmRpc for RpcHandler {
         }
         if request.update_gateway_urls {
             manifest.gateway_urls = request.gateway_urls.clone();
+        }
+        if let Some(ticket) = &request.launch_ticket {
+            manifest.launch_ticket = launch_ticket_from_proto(ticket)?;
+        }
+        if request.update_app_epoch {
+            manifest.app_epoch = request.app_epoch;
         }
         if request.update_annotations {
             manifest.annotations = annotations_from_proto(&request.annotations)?;
@@ -1180,6 +1309,8 @@ impl VmmRpc for RpcHandler {
             key_provider_from_compose(&compose_file)?,
             manifest.simulated_tee,
         );
+        validate_app_epoch_pin(&manifest, &self.app.config.cvm, &compose_file)?;
+        self.validate_app_epoch_image(&manifest)?;
 
         Self::grow_disk_if_needed(&vm_work_dir, &manifest, old_disk_size).await?;
         if request.update_networking {
@@ -1203,11 +1334,7 @@ impl VmmRpc for RpcHandler {
             fs::write(self.compose_file_path(&request.id)?, &request.compose_file)
                 .context("Failed to write compose file")?;
         }
-        if !request.encrypted_env.is_empty() {
-            let encrypted_env_path = self.encrypted_env_path(&request.id)?;
-            fs::write(encrypted_env_path, &request.encrypted_env)
-                .context("Failed to write encrypted env")?;
-        }
+        vm_work_dir.write_env(&request.encrypted_env, &request.sealed_env)?;
         if !request.user_config.is_empty() {
             let user_config_path = self.user_config_path(&request.id)?;
             fs::write(user_config_path, &request.user_config)
@@ -1236,6 +1363,26 @@ impl VmmRpc for RpcHandler {
             signature: response.signature,
             timestamp: response.timestamp,
             signature_v1: response.signature_v1,
+        })
+    }
+
+    async fn get_sealed_env_pub_key(
+        self,
+        request: SealedEnvPubKeyRequest,
+    ) -> Result<SealedEnvPubKeyResponse> {
+        let kms = self.kms_client()?;
+        let response = kms
+            .get_sealed_env_pub_key(dstack_kms_rpc::SealedEnvPubKeyRequest {
+                app_id: request.app_id,
+                app_epoch: request.app_epoch,
+            })
+            .await?;
+        Ok(SealedEnvPubKeyResponse {
+            app_epoch: response.app_epoch,
+            public_key: response.public_key,
+            root_epoch: response.root_epoch,
+            timestamp: response.timestamp,
+            signature: response.signature,
         })
     }
 
@@ -1273,6 +1420,12 @@ impl VmmRpc for RpcHandler {
         let vm_work_dir = self.app.work_dir(&request.id)?;
         let mut manifest = vm_work_dir.manifest().context("failed to read manifest")?;
         let old_disk_size = manifest.disk_size;
+        self.validate_env_image(
+            &vm_work_dir,
+            request.image.as_deref().unwrap_or(&manifest.image),
+            &[],
+            &[],
+        )?;
         self.apply_resource_updates(
             &request.id,
             &mut manifest,
@@ -1282,6 +1435,7 @@ impl VmmRpc for RpcHandler {
             request.image.as_deref(),
         )
         .await?;
+        self.validate_app_epoch_image(&manifest)?;
         Self::grow_disk_if_needed(&vm_work_dir, &manifest, old_disk_size).await?;
         vm_work_dir
             .put_manifest(&manifest)
@@ -1374,8 +1528,9 @@ impl VmmRpc for RpcHandler {
     async fn get_compose_hash(self, request: VmConfiguration) -> Result<RpcComposeHash> {
         validate_label(&request.name)?;
         // check the compose file is valid
-        let _app_compose: AppCompose =
+        let app_compose: AppCompose =
             serde_json::from_str(&request.compose_file).context("Invalid compose file")?;
+        validate_allowed_envs(&app_compose.allowed_envs)?;
         let hash = hex_sha256(&request.compose_file);
         Ok(RpcComposeHash { hash })
     }
@@ -1432,9 +1587,7 @@ impl VmmRpc for RpcHandler {
 
     async fn delete_image(self, request: Id) -> Result<()> {
         let name = &request.id;
-        if name.is_empty() || name.contains("..") || name.contains('/') {
-            bail!("invalid image name");
-        }
+        let image_dir = self.app.config.image.image_dir(name)?;
 
         // Check no VM uses this image
         {
@@ -1450,7 +1603,6 @@ impl VmmRpc for RpcHandler {
             }
         }
 
-        let image_dir = self.app.config.image.path.join(name);
         if !image_dir.exists() {
             bail!("image '{}' not found", name);
         }
@@ -1496,6 +1648,7 @@ mod tests {
             disk_size: 10,
             ports: vec![],
             encrypted_env: vec![],
+            sealed_env: vec![],
             app_id: None,
             user_config: String::new(),
             hugepages: false,
@@ -1510,6 +1663,37 @@ mod tests {
             networks: vec![],
             disk_prealloc: None,
             annotations: Default::default(),
+            launch_ticket: String::new(),
+            app_epoch: None,
+        }
+    }
+
+    #[test]
+    fn app_epoch_pin_needs_kms_and_a_bound_mr_config() {
+        let compose = |key_provider: &str| {
+            serde_json::json!({
+                "manifest_version": 2,
+                "name": "test",
+                "runner": "docker-compose",
+                "key_provider": key_provider,
+            })
+            .to_string()
+        };
+        let request = |compose_file: String, no_tee: bool| VmConfiguration {
+            compose_file,
+            no_tee,
+            app_epoch: Some(1),
+            ..test_vm_configuration()
+        };
+        for (request, error) in [
+            (
+                request(compose("none"), false),
+                "requires the KMS key provider",
+            ),
+            (request(compose("kms"), true), "binds MrConfigV3"),
+        ] {
+            let err = create_manifest_from_vm_config(request, &test_cvm_config()).unwrap_err();
+            assert!(err.to_string().contains(error), "{err:#}");
         }
     }
 
@@ -1676,6 +1860,30 @@ mod tests {
     }
 
     #[test]
+    fn allowed_envs_specs_are_checked_at_deployment() {
+        let create = |allowed_envs: &[&str]| {
+            let mut request = test_vm_configuration();
+            request.compose_file = serde_json::json!({ "allowed_envs": allowed_envs }).to_string();
+            create_manifest_from_vm_config(request, &test_cvm_config())
+        };
+        create(&["TOKEN", "PORT: int(1..=65535)", "RATIO:float(0<..=1)?"]).unwrap();
+        // Regex specs are not compiled here, valid or not.
+        create(&["NET: /main|test/?", "BAD: /(/", r"SLOW: /\w{200}/"]).unwrap();
+        for bad in [
+            "PORT: int(1..=",
+            "PORT: integer",
+            "PORT:",
+            "PORT: int(5..=1)",
+            "PORT : int",
+            "PORT : /.*/",
+        ] {
+            let err = format!("{:#}", create(&["TOKEN", bad]).unwrap_err());
+            assert!(err.contains("invalid allowed_envs entry"), "{err}");
+            assert!(err.contains("PORT"), "{err}");
+        }
+    }
+
+    #[test]
     fn a_malformed_compose_is_reported_as_such() {
         // Not reachable today (the callers parse the compose first), but the
         // discard lookup must not turn "broken JSON" into "turn discard off".
@@ -1765,6 +1973,55 @@ mod tests {
 
             assert_eq!(manifest.swtpm, expected);
         }
+    }
+
+    #[test]
+    fn snp_provider_requires_real_snp_hardware() {
+        let mut request = test_vm_configuration();
+        request.compose_file = serde_json::json!({ "key_provider": "sev-snp" }).to_string();
+        let mut config = test_cvm_config();
+        config.platform = Some(crate::config::CvmPlatform::Tdx);
+        assert!(create_manifest_from_vm_config(request.clone(), &config)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a real AMD SEV-SNP platform"));
+        config.platform = Some(crate::config::CvmPlatform::AmdSevSnp);
+        assert!(create_manifest_from_vm_config(request.clone(), &config).is_ok());
+        request.no_tee = true;
+        assert!(create_manifest_from_vm_config(request.clone(), &config)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a real AMD SEV-SNP platform"));
+        request.no_tee = false;
+        config.tee_simulator = Some(dstack_types::TeeSimulatorConfig {
+            mock_attestation_seed: Some("11".repeat(32)),
+            ..Default::default()
+        });
+        request.simulated_tee = Some("dstack-amd-sev-snp".into());
+        assert!(create_manifest_from_vm_config(request, &config)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a real AMD SEV-SNP platform"));
+    }
+
+    #[test]
+    fn tdx_seal_provider_requires_real_tdx_hardware() {
+        let mut request = test_vm_configuration();
+        request.compose_file = serde_json::json!({ "key_provider": "tdx-seal" }).to_string();
+        let mut config = test_cvm_config();
+        config.platform = Some(crate::config::CvmPlatform::AmdSevSnp);
+        let error = "requires a real TDX platform";
+        assert!(create_manifest_from_vm_config(request.clone(), &config)
+            .unwrap_err()
+            .to_string()
+            .contains(error));
+        config.platform = Some(crate::config::CvmPlatform::Tdx);
+        assert!(create_manifest_from_vm_config(request.clone(), &config).is_ok());
+        request.no_tee = true;
+        assert!(create_manifest_from_vm_config(request, &config)
+            .unwrap_err()
+            .to_string()
+            .contains(error));
     }
 
     #[test]
@@ -2860,6 +3117,195 @@ mod tests {
             held
         );
         assert!(port_map_from_proto(&[port(8080), port(8081)], &pm_cfg, &held).is_err());
+    }
+
+    fn env_image_handler(dir: &std::path::Path) -> RpcHandler {
+        let mut config: crate::config::Config =
+            Figment::from(crate::config::load_config_figment(None))
+                .extract()
+                .unwrap();
+        config.run_path = dir.join("vms");
+        config.image.path = dir.join("images");
+        for (name, capability) in [
+            ("legacy", None),
+            ("unsupported", Some(false)),
+            ("sealed", Some(true)),
+        ] {
+            let image_dir = config.image.path.join(name);
+            fs::create_dir_all(&image_dir).unwrap();
+            fs::write(image_dir.join("kernel"), b"test kernel").unwrap();
+            fs::write(image_dir.join("initrd"), b"test initrd").unwrap();
+            let mut metadata = serde_json::json!({"kernel": "kernel", "initrd": "initrd"});
+            if let Some(capability) = capability {
+                metadata["sealed_env"] = capability.into();
+            }
+            fs::write(
+                image_dir.join("metadata.json"),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
+            .unwrap();
+        }
+        RpcHandler {
+            app: App::new(
+                config,
+                supervisor_client::SupervisorClient::new("http://127.0.0.1:0"),
+            ),
+        }
+    }
+
+    #[test]
+    fn env_image_validation_uses_the_effective_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = env_image_handler(tmp.path());
+        let work_dir = handler.app.work_dir("vm-test").unwrap();
+        for image in ["legacy", "unsupported", "sealed"] {
+            assert!(handler
+                .validate_env_image(&work_dir, image, b"", b"")
+                .is_ok());
+            assert!(handler
+                .validate_env_image(&work_dir, image, b"legacy", b"")
+                .is_ok());
+            assert_eq!(
+                handler
+                    .validate_env_image(&work_dir, image, b"", b"sealed")
+                    .is_ok(),
+                image == "sealed"
+            );
+        }
+        fs::create_dir_all(work_dir.shared_dir()).unwrap();
+        // Presence, including an empty file or dangling link, selects SealedEnv.
+        for dangling in [false, true] {
+            if dangling {
+                fs::remove_file(work_dir.sealed_env_path()).unwrap();
+                std::os::unix::fs::symlink("missing", work_dir.sealed_env_path()).unwrap();
+            } else {
+                fs::write(work_dir.sealed_env_path(), b"").unwrap();
+            }
+            for image in ["legacy", "unsupported", "sealed"] {
+                assert_eq!(
+                    handler
+                        .validate_env_image(&work_dir, image, b"", b"")
+                        .is_ok(),
+                    image == "sealed"
+                );
+                assert!(handler
+                    .validate_env_image(&work_dir, image, b"replacement", b"")
+                    .is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn incompatible_env_create_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = env_image_handler(tmp.path());
+        for image in ["legacy", "unsupported"] {
+            let err = RpcHandler {
+                app: handler.app.clone(),
+            }
+            .create_vm(VmConfiguration {
+                image: image.into(),
+                sealed_env: b"sealed".to_vec(),
+                ..test_vm_configuration()
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("does not support sealed_env"),
+                "{err:#}"
+            );
+            assert!(!handler.app.config.run_path.exists());
+        }
+    }
+
+    #[test]
+    fn new_vms_require_an_image_that_accepts_a_stored_seed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = env_image_handler(tmp.path());
+        let metadata = handler.app.config.image.path.join("legacy/metadata.json");
+        for (version, supported) in [
+            ("", false),
+            ("0.5.5", false),
+            ("0.5.6", true),
+            ("0.5.6.1", true),
+            ("0.6.8", true),
+        ] {
+            let info =
+                serde_json::json!({"kernel": "kernel", "initrd": "initrd", "version": version});
+            fs::write(&metadata, info.to_string()).unwrap();
+            assert_eq!(
+                handler.validate_new_vm_image("legacy").is_ok(),
+                supported,
+                "{version}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incompatible_env_update_and_resize_write_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = env_image_handler(tmp.path());
+        let mut manifest =
+            create_manifest_from_vm_config(test_vm_configuration(), &handler.app.config.cvm)
+                .unwrap();
+        let work_dir = handler.app.work_dir(&manifest.id).unwrap();
+        fs::create_dir_all(work_dir.shared_dir()).unwrap();
+        fs::write(work_dir.app_compose_path(), b"{}").unwrap();
+        fs::write(work_dir.sealed_env_path(), b"original sealed env").unwrap();
+        for (current, target, sealed) in [
+            ("legacy", None, b"new sealed".as_slice()),
+            ("sealed", Some("legacy"), b"".as_slice()),
+            ("sealed", Some("unsupported"), b"new sealed".as_slice()),
+        ] {
+            manifest.image = current.into();
+            work_dir.put_manifest(&manifest).unwrap();
+            let original = fs::read(work_dir.manifest_path()).unwrap();
+            let err = RpcHandler {
+                app: handler.app.clone(),
+            }
+            .update_vm(UpdateVmRequest {
+                id: manifest.id.clone(),
+                image: target.map(str::to_string),
+                sealed_env: sealed.to_vec(),
+                compose_file: r#"{"manifest_version":"2","name":"new","runner":"docker-compose"}"#
+                    .into(),
+                disk_size: Some(manifest.disk_size + 1),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("does not support sealed_env"),
+                "{err:#}"
+            );
+            assert_eq!(fs::read(work_dir.manifest_path()).unwrap(), original);
+            assert_eq!(fs::read(work_dir.app_compose_path()).unwrap(), b"{}");
+            assert_eq!(
+                fs::read(work_dir.sealed_env_path()).unwrap(),
+                b"original sealed env"
+            );
+            assert!(!work_dir.hda_path().exists());
+        }
+        manifest.image = "sealed".into();
+        work_dir.put_manifest(&manifest).unwrap();
+        let original = fs::read(work_dir.manifest_path()).unwrap();
+        let err = RpcHandler {
+            app: handler.app.clone(),
+        }
+        .resize_vm(ResizeVmRequest {
+            id: manifest.id.clone(),
+            image: Some("legacy".into()),
+            disk_size: Some(manifest.disk_size + 1),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("does not support sealed_env"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(work_dir.manifest_path()).unwrap(), original);
+        assert!(!work_dir.hda_path().exists());
     }
 
     #[tokio::test]

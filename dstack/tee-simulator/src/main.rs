@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    ffi::CString,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt as _},
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -12,7 +11,8 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use dstack_attest::{attestation::RootCaPaths, trust_anchors};
 use dstack_types::{TeeSimulatorConfig, TeeVariant};
-use fuser::{Filesystem, MountOption, Session};
+use fuser::{Config, Filesystem, MountOption, Session, SessionUnmounter};
+use nix::sys::signal::{SigSet, Signal};
 use tracing::info;
 
 mod nsm;
@@ -89,28 +89,49 @@ fn run_backend<B: TeeBackend>(
     B::prepare_mountpoint(mountpoint)?;
 
     let fs = B::create_filesystem(config)?;
-    let mut session = Session::new(
-        fs,
-        mountpoint,
-        &[
-            MountOption::FSName(format!("dstack-tee-simulator-{}", B::PLATFORM)),
-            MountOption::DefaultPermissions,
-            MountOption::NoSuid,
-            MountOption::NoDev,
-            MountOption::NoExec,
-        ],
-    )
-    .with_context(|| format!("failed to mount FUSE at {}", mountpoint.display()))?;
+    let mut options = Config::default();
+    options.mount_options = vec![
+        MountOption::FSName(format!("dstack-tee-simulator-{}", B::PLATFORM)),
+        MountOption::DefaultPermissions,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+        MountOption::NoExec,
+    ];
+    // Blocked before the mount exists and before any thread starts, so that only
+    // `unmount_on_signal` receives them.
+    let signals = SigSet::from_iter([Signal::SIGINT, Signal::SIGTERM]);
+    signals
+        .thread_block()
+        .context("failed to block SIGINT and SIGTERM")?;
+    let mut session = Session::new(fs, mountpoint, &options)
+        .with_context(|| format!("failed to mount FUSE at {}", mountpoint.display()))?;
 
     info!(
         platform = B::PLATFORM,
         mountpoint = %mountpoint.display(),
         "development TEE simulator ready"
     );
+    unmount_on_signal(signals, session.unmount_callable());
     sd_notify::notify(true, &[sd_notify::NotifyState::Ready])
         .context("failed to notify systemd")?;
     session.run().context("fuse session failed")?;
     Ok(())
+}
+
+/// Unmount before a signal ends the process: a FUSE mount outlives its server,
+/// and every access to it then fails.
+fn unmount_on_signal(signals: SigSet, mut unmounter: SessionUnmounter) {
+    std::thread::spawn(move || {
+        let unmounted = signals
+            .wait()
+            .map_err(Into::into)
+            .and_then(|_| unmounter.unmount());
+        if let Err(error) = &unmounted {
+            tracing::error!(?error, "failed to unmount");
+        }
+        // `Session::run` returns only after the last open file is closed.
+        std::process::exit(unmounted.is_err().into())
+    });
 }
 
 fn is_mounted(path: &Path) -> Result<bool> {
@@ -220,8 +241,8 @@ fn publish_trust_anchors(runtime_dir: &Path, config: &TeeSimulatorConfig) -> Res
 
     let root_ca = RootCaPaths {
         tdx: Some(tdx),
-        gcp_tpm: Some(tpm.clone()),
-        aws_nitro_tpm: Some(tpm),
+        gcp_tpm: Some(tpm),
+        aws_nitro_tpm: Some(nsm.clone()),
         aws_nitro_enclave: Some(nsm),
         sev_snp_milan: Some(sev_snp.clone()),
         sev_snp_genoa: Some(sev_snp.clone()),
@@ -269,22 +290,14 @@ fn simulate_dmi(
         let source = dmi_dir.join(name);
         let target = dmi_root.join(name);
         fs_err::write(&source, format!("{value}\n"))?;
-        let source = CString::new(source.as_os_str().as_bytes())?;
-        let target_c = CString::new(target.as_os_str().as_bytes())?;
-        let result = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target_c.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!("failed to simulate SeaBIOS DMI file {}", target.display())
-            });
-        }
+        nix::mount::mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .with_context(|| format!("failed to simulate SeaBIOS DMI file {}", target.display()))?;
     }
     Ok(())
 }

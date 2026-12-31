@@ -7,7 +7,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{anyhow, Context, Result};
 use app::App;
 use clap::{Args as ClapArgs, Parser, Subcommand};
-use config::{Config, NetdConfig};
+use config::{AuthConfig, Config, NetdConfig};
 use dstack_api_auth::{Authenticator, HttpAuthConfig, HttpAuthFairing};
 use guest_api_service::GuestApiHandler;
 use host_api_service::HostApiHandler;
@@ -34,6 +34,16 @@ mod netd;
 mod one_shot;
 mod openapi;
 mod vm_launcher;
+
+// Exercise the guest's actual HostApi wrapper against VMM storage in tests.
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "../../dstack-util/src/host_api.rs"]
+mod guest_host_api;
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "../../dstack-util/src/utils.rs"]
+mod utils;
 
 const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GIT_REV: &str = dstack_build_info::git_revision!();
@@ -323,6 +333,13 @@ async fn run_netd_command(config: &NetdConfig, command: &NetdCommand) -> Result<
     }
 }
 
+/// Whether credentials are configured that do nothing because the login is off.
+fn ignores_credentials(auth: &AuthConfig) -> bool {
+    let has_credentials = auth.tokens.iter().any(|token| !token.is_empty())
+        || !auth.htpasswd_file.as_os_str().is_empty();
+    !auth.enabled && has_credentials
+}
+
 #[rocket::main]
 async fn main() -> Result<()> {
     {
@@ -404,12 +421,7 @@ async fn main() -> Result<()> {
         Command::VmLauncher(_) => unreachable!("launcher mode handled before config loading"),
         Command::CheckConfig => {
             config.validate()?;
-            let _: rocket::listener::Endpoint = figment
-                .extract_inner("address")
-                .context("Invalid management API address")?;
-            let _: u16 = figment
-                .extract_inner("port")
-                .context("Invalid management API port")?;
+            config::management_endpoint(&figment)?;
             println!("configuration is valid");
             return Ok(());
         }
@@ -437,18 +449,11 @@ async fn main() -> Result<()> {
     // surface is exposed without authentication.
     let mut listen_tcp_public = false;
     let listen_address = {
-        // Use Rocket's Endpoint type to parse the address exactly as Rocket would,
-        // then override the port with the figment's port value (matching Rocket's behavior).
-        let endpoint: rocket::listener::Endpoint =
-            figment.extract_inner("address").unwrap_or_default();
-        match endpoint.tcp() {
-            Some(addr) => {
-                let port: u16 = figment.extract_inner("port").unwrap_or(addr.port());
-                listen_tcp_public = !addr.ip().is_loopback();
-                format!("{}:{port}", addr.ip())
-            }
-            None => endpoint.to_string(),
+        let endpoint = config::management_endpoint(&figment)?;
+        if let Some(addr) = endpoint.tcp() {
+            listen_tcp_public = !addr.ip().is_loopback();
         }
+        discovery::listen_address(&endpoint)
     };
     let _discovery_reg = match discovery::DiscoveryRegistration::register(
         &listen_address,
@@ -472,6 +477,12 @@ async fn main() -> Result<()> {
     };
     if config.auth.enabled && !config.auth.htpasswd_file.as_os_str().is_empty() {
         api_auth = api_auth.with_htpasswd_file(&config.auth.htpasswd_file)?;
+    }
+    if ignores_credentials(&config.auth) {
+        warn!(
+            "`[auth]` configures credentials, but with `enabled = false` they are ignored and the \
+             management API accepts requests without them. set `enabled = true` to require them."
+        );
     }
     if !config.auth.enabled && listen_tcp_public {
         warn!(
@@ -510,4 +521,26 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_ignored_only_beside_a_disabled_login() {
+        let ignores = |enabled, tokens: &[&str], htpasswd_file: &str| {
+            ignores_credentials(&AuthConfig {
+                enabled,
+                tokens: tokens.iter().map(|token| token.to_string()).collect(),
+                htpasswd_file: htpasswd_file.into(),
+            })
+        };
+        assert!(ignores(false, &["secret"], ""));
+        assert!(ignores(false, &[], "/etc/dstack/admin.htpasswd"));
+        // The shipped default, an empty token, and a login that is on.
+        assert!(!ignores(false, &[], ""));
+        assert!(!ignores(false, &[""], ""));
+        assert!(!ignores(true, &["secret"], "/etc/dstack/admin.htpasswd"));
+    }
 }

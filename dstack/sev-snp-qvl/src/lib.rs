@@ -9,13 +9,22 @@
 //! report_data binding, and invariant SNP policy checks. KMS/app authorization
 //! must still bind the verified measurement to app/config identity before
 //! production key release.
+//!
+//! For offline builds, including `wasm32-unknown-unknown`, disable the default
+//! `kds` feature and pass the certificate chain and CRL to
+//! [`QuoteVerifier::verify_with_collateral`].
 
-use std::time::Duration;
+use std::fmt;
 
-use anyhow::{anyhow, bail, Context, Result};
-use moka::sync::Cache;
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use sev::certs::snp::{builtin, ca, Certificate, Chain, Verifiable};
 use sev::firmware::{guest::AttestationReport, host::TcbVersion};
+use sev::parser::ByteParser;
+
+#[cfg(feature = "kds")]
+mod kds;
+#[cfg(feature = "kds")]
+pub use kds::AmdKdsClient;
 
 const ASK_CERT_GUID: [u8; 16] = [
     0x4a, 0xb7, 0xb3, 0x79, 0xbb, 0xac, 0x4f, 0xe4, 0xa0, 0x2f, 0x05, 0xae, 0xf3, 0x27, 0xc7, 0x82,
@@ -31,10 +40,56 @@ const CERT_TABLE_ENTRY_SIZE: usize = 24;
 /// crate decodes.
 const AMD_SNP_REPORT_LEN: usize = 1184;
 pub const AMD_KDS_DEFAULT_BASE_URL: &str = "https://kdsintf.amd.com/vcek/v1";
-const AMD_KDS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const AMD_KDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const AMD_KDS_CA_CACHE_CAPACITY: u64 = 16;
-const AMD_KDS_VCEK_CACHE_CAPACITY: u64 = 1024;
+
+/// Verification could not obtain its required AMD endorsement collateral.
+/// This is not evidence that a quote is cryptographically invalid.
+#[derive(Debug)]
+pub struct CollateralUnavailable(anyhow::Error);
+
+impl CollateralUnavailable {
+    /// AMD's KDS answered, but not with the collateral: an error page with status 200, say.
+    fn unusable(product: AmdSnpProduct, label: &str, err: anyhow::Error) -> Self {
+        let product = product.kds_name();
+        Self(err.context(format!("unusable amd sev-snp {product} {label}")))
+    }
+}
+
+impl fmt::Display for CollateralUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AMD endorsement collateral unavailable: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for CollateralUnavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// The signed report committed a different `report_data` than the verifier asked for.
+/// This depends only on the presented report, not on KDS/CRL collateral.
+#[derive(Debug)]
+pub struct ReportDataMismatch;
+
+impl fmt::Display for ReportDataMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("amd sev-snp report_data mismatch")
+    }
+}
+
+impl std::error::Error for ReportDataMismatch {}
+
+/// Whether `error` is an SNP `report_data` mismatch rather than a signature or
+/// collateral failure.
+pub fn report_data_mismatch(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ReportDataMismatch>())
+}
+
+pub fn collateral_unavailable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<CollateralUnavailable>())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AmdSnpProduct {
@@ -54,6 +109,58 @@ pub struct QuoteVerifier {
     genoa_ark_pem: Vec<u8>,
     turin_ark_pem: Vec<u8>,
     external_roots: [bool; 3],
+    tcb_requirements: Vec<AmdSnpTcbRequirement>,
+}
+
+/// A CPU as AMD's bulletins name the parts a fix applies to. A product family
+/// is too coarse: Milan and Milan-X differ only in stepping, and carry
+/// different microcode SVNs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AmdSnpCpuid {
+    pub family: u8,
+    pub model: u8,
+    pub stepping: u8,
+}
+
+impl AmdSnpCpuid {
+    /// From CPUID Fn0000_0001 EAX, as bulletins print it (`0x00A00F11`).
+    pub fn from_eax(eax: u32) -> Self {
+        Self {
+            family: ((eax >> 8 & 0xf) + (eax >> 20 & 0xff)) as u8,
+            model: ((eax >> 16 & 0xf) << 4 | eax >> 4 & 0xf) as u8,
+            stepping: (eax & 0xf) as u8,
+        }
+    }
+
+    /// `None` for a report v2, which predates the CPUID fields.
+    fn from_report(report: &AttestationReport) -> Option<Self> {
+        Some(Self {
+            family: report.cpuid_fam_id?,
+            model: report.cpuid_mod_id?,
+            stepping: report.cpuid_step?,
+        })
+    }
+}
+
+/// As a requirement names it: CPUID Fn0000_0001 EAX of an AMD CPU, whose base
+/// family is Fh.
+impl std::fmt::Display for AmdSnpCpuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [family, model, stepping] = [self.family, self.model, self.stepping].map(u32::from);
+        let eax = family.saturating_sub(0xf) << 20
+            | model >> 4 << 16
+            | 0xf << 8
+            | (model & 0xf) << 4
+            | stepping;
+        write!(f, "{eax:08x}")
+    }
+}
+
+/// The minimum TCB of one CPU: the highest SVNs AMD's bulletins require of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmdSnpTcbRequirement {
+    pub cpuid: AmdSnpCpuid,
+    pub min_tcb: AmdSnpTcbVersion,
 }
 
 impl QuoteVerifier {
@@ -63,6 +170,7 @@ impl QuoteVerifier {
             genoa_ark_pem,
             turin_ark_pem,
             external_roots: [true; 3],
+            tcb_requirements: Vec::new(),
         }
     }
 
@@ -72,7 +180,15 @@ impl QuoteVerifier {
             genoa_ark_pem: builtin::genoa::ARK.to_vec(),
             turin_ark_pem: builtin::turin::ARK.to_vec(),
             external_roots: [false; 3],
+            tcb_requirements: Vec::new(),
         }
+    }
+
+    /// Judge `tcb_status` against these requirements. It is empty for a CPU
+    /// without one.
+    pub fn with_tcb_requirements(mut self, requirements: Vec<AmdSnpTcbRequirement>) -> Self {
+        self.tcb_requirements = requirements;
+        self
     }
 
     /// Create a production verifier overriding one product-family ARK.
@@ -118,57 +234,67 @@ impl QuoteVerifier {
         }]
     }
 
+    /// Verify offline without checking revocation. Use [`Self::verify_with_collateral`]
+    /// to check the ASK against a caller-supplied CRL.
     pub fn verify(
         &self,
         report: &[u8],
         cert_chain: &[Vec<u8>],
         expected_report_data: &[u8; 64],
     ) -> Result<VerifiedAmdSnpReport> {
-        let (ask, vcek) = normalize_ask_vcek_certs(cert_chain)?;
-        let verified =
-            verify_amd_snp_attestation_with_certs_and_arks(report, ask, vcek, |product| {
-                (self.ark(product), self.uses_external_root(product))
-            })?;
-        if &verified.report_data != expected_report_data {
-            bail!("amd sev-snp report_data mismatch");
-        }
+        let (_, _, verified) = self.verify_supplied(report, cert_chain, expected_report_data)?;
         Ok(verified)
     }
 
-    pub async fn fetch_and_verify(
+    /// Verify offline with the ASK and VCEK (or a kernel certificate table)
+    /// and the product's DER-encoded CRL. Supply trusted Unix time in seconds
+    /// to check the CRL's validity window.
+    pub fn verify_with_collateral(
         &self,
-        kds_client: &AmdKdsClient,
+        report: &[u8],
+        cert_chain: &[Vec<u8>],
+        crl_der: &[u8],
+        expected_report_data: &[u8; 64],
+        now_secs: i64,
+    ) -> Result<VerifiedAmdSnpReport> {
+        let (product, ask, verified) =
+            self.verify_supplied(report, cert_chain, expected_report_data)?;
+        let now = x509_parser::time::ASN1Time::from_timestamp(now_secs)
+            .context("invalid CRL verification time")?;
+        self.check_crl(product, &ask, crl_der, now)?;
+        Ok(verified)
+    }
+
+    fn verify_supplied(
+        &self,
         report: &[u8],
         cert_chain: &[Vec<u8>],
         expected_report_data: &[u8; 64],
-    ) -> Result<VerifiedAmdSnpReport> {
-        if !cert_chain.is_empty() {
-            return self.verify(report, cert_chain, expected_report_data);
+    ) -> Result<(AmdSnpProduct, CertBytes, VerifiedAmdSnpReport)> {
+        let (ask, vcek) = normalize_ask_vcek_certs(cert_chain)?;
+        let (product, verified) = verify_amd_snp_attestation_with_certs_and_arks(
+            report,
+            ask.clone(),
+            vcek,
+            |product| (self.ark(product), self.uses_external_root(product)),
+            &self.tcb_requirements,
+        )?;
+        ensure_report_data(&verified, expected_report_data)?;
+        Ok((product, ask, verified))
+    }
+
+    fn check_crl(
+        &self,
+        product: AmdSnpProduct,
+        ask: &CertBytes,
+        crl_der: &[u8],
+        now: x509_parser::time::ASN1Time,
+    ) -> Result<()> {
+        match crl_revokes_ask(&self.ark(product), ask, crl_der, now) {
+            Ok(false) => Ok(()),
+            Ok(true) => bail!("amd sev-snp {} ASK is revoked", product.kds_name()),
+            Err(err) => Err(CollateralUnavailable::unusable(product, "crl", err).into()),
         }
-        let report_obj = decode_amd_snp_report(report)?;
-        let mut errors = Vec::new();
-        for product in amd_snp_product_candidates_for_report(&report_obj)? {
-            match kds_client
-                .fetch_collateral_for_product(product, &report_obj)
-                .await
-            {
-                Ok(collateral) => match verify_amd_snp_attestation_with_cert_chain(
-                    report,
-                    self.ark(product),
-                    collateral.ask,
-                    collateral.vcek,
-                    self.uses_external_root(product),
-                ) {
-                    Ok(verified) if &verified.report_data == expected_report_data => {
-                        return Ok(verified);
-                    }
-                    Ok(_) => bail!("amd sev-snp report_data mismatch"),
-                    Err(err) => errors.push(format!("{}: {err:#}", product.kds_name())),
-                },
-                Err(err) => errors.push(format!("{}: {err:#}", product.kds_name())),
-            }
-        }
-        bail!("amd sev-snp verification failed: {}", errors.join("; "))
     }
 }
 
@@ -209,11 +335,24 @@ impl From<TcbVersion> for AmdSnpTcbVersion {
     fn from(value: TcbVersion) -> Self {
         Self {
             fmc: value.fmc,
-            bootloader: value.bootloader,
+            bootloader: value.bootloader.unwrap_or_default(),
             tee: value.tee,
             snp: value.snp,
-            microcode: value.microcode,
+            microcode: value.microcode.unwrap_or_default(),
         }
+    }
+}
+
+impl AmdSnpTcbVersion {
+    /// Whether every SVN is at least the one in `min`.
+    fn meets(&self, min: &AmdSnpTcbVersion) -> bool {
+        self.bootloader >= min.bootloader
+            && self.tee >= min.tee
+            && self.snp >= min.snp
+            && self.microcode >= min.microcode
+            && min
+                .fmc
+                .is_none_or(|fmc| self.fmc.is_some_and(|own| own >= fmc))
     }
 }
 
@@ -235,26 +374,59 @@ impl AmdSnpTcbInfo {
         }
     }
 
-    pub fn tcb_status(&self) -> &'static str {
-        if self.current == self.reported
-            && self.committed == self.reported
-            && self.launch == self.reported
-        {
-            "UpToDate"
-        } else {
-            "OutOfDate"
-        }
+    /// Assess the reported, committed and launch TCBs against the requirements
+    /// for `cpuid`. The reported TCB is the one the VCEK certifies; the
+    /// committed one bounds firmware rollback; the launch one is what the guest
+    /// first ran under. `None` without a requirement for the CPU: there is
+    /// nothing to judge it against.
+    fn assess(
+        &self,
+        cpuid: AmdSnpCpuid,
+        requirements: &[AmdSnpTcbRequirement],
+    ) -> Option<&'static str> {
+        let mut requirements = requirements
+            .iter()
+            .filter(|requirement| requirement.cpuid == cpuid)
+            .peekable();
+        requirements.peek()?;
+        let up_to_date = requirements.all(|requirement| {
+            [self.reported, self.committed, self.launch]
+                .iter()
+                .all(|tcb| tcb.meets(&requirement.min_tcb))
+        });
+        Some(if up_to_date { "UpToDate" } else { "OutOfDate" })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAmdSnpReport {
+    /// `None` for a report v2, which predates the CPUID fields.
+    pub cpuid: Option<AmdSnpCpuid>,
     pub measurement: [u8; 48],
     pub report_data: [u8; 64],
     pub host_data: [u8; 32],
     pub chip_id: [u8; 64],
     pub tcb_info: AmdSnpTcbInfo,
-    pub advisory_ids: Vec<String>,
+    /// `UpToDate` or `OutOfDate` against the verifier's TCB requirements, or
+    /// empty when none is configured for the CPU.
+    pub tcb_status: String,
+}
+
+impl VerifiedAmdSnpReport {
+    /// The TCB status against `requirements`, or the verifier's own for a CPU
+    /// they do not list. Fails when neither lists it.
+    pub fn assess(&self, requirements: &[AmdSnpTcbRequirement]) -> Result<&'static str> {
+        let cpuid = self
+            .cpuid
+            .context("amd sev-snp report v2 does not name its CPU")?;
+        let own = ["UpToDate", "OutOfDate"]
+            .into_iter()
+            .find(|status| *status == self.tcb_status);
+        self.tcb_info
+            .assess(cpuid, requirements)
+            .or(own)
+            .with_context(|| format!("no minimum TCB is listed for CPUID {cpuid}"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,13 +437,13 @@ pub struct ParsedAmdSnpReport {
     pub chip_id: [u8; 64],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CertEncoding {
     Pem,
     Der,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CertBytes {
     bytes: Vec<u8>,
     encoding: CertEncoding,
@@ -281,130 +453,6 @@ pub struct AmdSnpAttestationInput<'a> {
     pub report: &'a [u8],
     pub ask_pem: &'a [u8],
     pub vcek_pem: &'a [u8],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AmdKdsCollateral {
-    ark: CertBytes,
-    ask: CertBytes,
-    vcek: CertBytes,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AmdKdsCaCacheKey {
-    product: AmdSnpProduct,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AmdKdsVcekCacheKey {
-    product: AmdSnpProduct,
-    chip_id: [u8; 64],
-    tcb: AmdSnpTcbVersion,
-}
-
-#[derive(Clone)]
-pub struct AmdKdsClient {
-    base_url: String,
-    http_client: reqwest::Client,
-    ca_cache: Cache<AmdKdsCaCacheKey, (CertBytes, CertBytes)>,
-    vcek_cache: Cache<AmdKdsVcekCacheKey, CertBytes>,
-}
-
-impl AmdKdsClient {
-    pub fn new() -> Result<Self> {
-        Self::with_base_url(AMD_KDS_DEFAULT_BASE_URL)
-    }
-
-    pub fn with_base_url(base_url: impl AsRef<str>) -> Result<Self> {
-        let base_url = normalize_amd_kds_base_url(base_url.as_ref())?;
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(AMD_KDS_CONNECT_TIMEOUT)
-            .timeout(AMD_KDS_REQUEST_TIMEOUT)
-            .build()
-            .context("failed to create amd sev-snp KDS HTTP client")?;
-        Ok(Self {
-            base_url,
-            http_client,
-            ca_cache: Cache::new(AMD_KDS_CA_CACHE_CAPACITY),
-            vcek_cache: Cache::new(AMD_KDS_VCEK_CACHE_CAPACITY),
-        })
-    }
-
-    async fn fetch_collateral_for_product(
-        &self,
-        product: AmdSnpProduct,
-        report: &AttestationReport,
-    ) -> Result<AmdKdsCollateral> {
-        let (ark, ask) = self.fetch_ca_chain(product).await?;
-        let mut chip_id = [0u8; 64];
-        chip_id.copy_from_slice(
-            report
-                .chip_id
-                .as_ref()
-                .get(..64)
-                .context("amd sev-snp chip_id too short")?,
-        );
-        let vcek = self
-            .fetch_vcek(product, &chip_id, report.reported_tcb.into())
-            .await?;
-        Ok(AmdKdsCollateral { ark, ask, vcek })
-    }
-
-    async fn fetch_ca_chain(&self, product: AmdSnpProduct) -> Result<(CertBytes, CertBytes)> {
-        let key = AmdKdsCaCacheKey { product };
-        if let Some(cached) = self.ca_cache.get(&key) {
-            return Ok(cached);
-        }
-
-        let url = join_amd_kds_url(
-            &self.base_url,
-            &format!("{}/cert_chain", product.kds_name()),
-        );
-        let chain = self.fetch_url(&url, "cert_chain").await?;
-        let (_fetched_ark, ask) = extract_ark_ask_from_amd_kds_cert_chain(&chain)?;
-        let collateral = (product.builtin_ark(), ask);
-        self.ca_cache.insert(key, collateral.clone());
-        Ok(collateral)
-    }
-
-    async fn fetch_vcek(
-        &self,
-        product: AmdSnpProduct,
-        chip_id: &[u8; 64],
-        tcb: AmdSnpTcbVersion,
-    ) -> Result<CertBytes> {
-        let key = AmdKdsVcekCacheKey {
-            product,
-            chip_id: *chip_id,
-            tcb,
-        };
-        if let Some(cached) = self.vcek_cache.get(&key) {
-            return Ok(cached);
-        }
-
-        let vcek_url = amd_kds_vcek_url_with_base(&self.base_url, product, chip_id, tcb)?;
-        let vcek = CertBytes {
-            bytes: self.fetch_url(&vcek_url, "vcek").await?,
-            encoding: CertEncoding::Der,
-        };
-        self.vcek_cache.insert(key, vcek.clone());
-        Ok(vcek)
-    }
-
-    async fn fetch_url(&self, url: &str, label: &str) -> Result<Vec<u8>> {
-        Ok(self
-            .http_client
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("failed to request amd sev-snp {label} from {url}"))?
-            .error_for_status()
-            .with_context(|| format!("amd sev-snp {label} request failed for {url}"))?
-            .bytes()
-            .await
-            .with_context(|| format!("failed to read amd sev-snp {label} response"))?
-            .to_vec())
-    }
 }
 
 pub fn verify_amd_snp_attestation(
@@ -424,14 +472,12 @@ pub fn verify_amd_snp_attestation(
 }
 
 /// Decode an attestation report, rejecting anything that is not report-sized
-/// first.
+/// first, and reports whose TCBs lack a bootloader or microcode SVN.
 ///
-/// `AttestationReport::from_bytes` indexes `bytes[0..4]` and, for a version it
-/// does not know, `bytes[392]`, without looking at the length: a report shorter
-/// than that aborts the process, because release builds are `panic = "abort"`
-/// (`dstack/Cargo.toml`). The report arrives in an unverified attestation blob,
-/// so the length has to be checked on every path that reaches this parser, not
-/// on the three that happened to.
+/// The report arrives in an unverified attestation blob, so the length is
+/// checked on every path that reaches this parser rather than trusting the
+/// parser to do it. Venice TCBs encode neither SVN, and `AmdSnpTcbVersion`
+/// and the VCEK binding rely on both.
 fn decode_amd_snp_report(report_bytes: &[u8]) -> Result<AttestationReport> {
     if report_bytes.len() != AMD_SNP_REPORT_LEN {
         bail!(
@@ -439,8 +485,20 @@ fn decode_amd_snp_report(report_bytes: &[u8]) -> Result<AttestationReport> {
             report_bytes.len()
         );
     }
-    AttestationReport::from_bytes(report_bytes)
-        .map_err(|err| anyhow!("failed to parse amd sev-snp report: {err}"))
+    let report = AttestationReport::from_bytes(report_bytes)
+        .map_err(|err| anyhow!("failed to parse amd sev-snp report: {err}"))?;
+    let tcbs = [
+        report.current_tcb,
+        report.reported_tcb,
+        report.committed_tcb,
+        report.launch_tcb,
+    ];
+    ensure!(
+        tcbs.iter()
+            .all(|tcb| tcb.bootloader.is_some() && tcb.microcode.is_some()),
+        "unsupported amd sev-snp report: TCB lacks a bootloader or microcode SVN"
+    );
+    Ok(report)
 }
 
 /// Decode an attestation report's fields without checking its authenticity.
@@ -501,9 +559,14 @@ fn verify_amd_snp_attestation_with_certs(
     ask_bytes: CertBytes,
     vcek_bytes: CertBytes,
 ) -> Result<VerifiedAmdSnpReport> {
-    verify_amd_snp_attestation_with_certs_and_arks(report_bytes, ask_bytes, vcek_bytes, |product| {
-        (product.builtin_ark(), false)
-    })
+    verify_amd_snp_attestation_with_certs_and_arks(
+        report_bytes,
+        ask_bytes,
+        vcek_bytes,
+        |product| (product.builtin_ark(), false),
+        &[],
+    )
+    .map(|(_, verified)| verified)
 }
 
 fn verify_amd_snp_attestation_with_certs_and_arks(
@@ -511,19 +574,22 @@ fn verify_amd_snp_attestation_with_certs_and_arks(
     ask_bytes: CertBytes,
     vcek_bytes: CertBytes,
     ark_for_product: impl Fn(AmdSnpProduct) -> (CertBytes, bool),
-) -> Result<VerifiedAmdSnpReport> {
+    tcb_requirements: &[AmdSnpTcbRequirement],
+) -> Result<(AmdSnpProduct, VerifiedAmdSnpReport)> {
     let report = decode_amd_snp_report(report_bytes)?;
     let mut errors = Vec::new();
     for product in amd_snp_product_candidates_for_report(&report)? {
         let (ark, external_root) = ark_for_product(product);
         match verify_amd_snp_attestation_with_cert_chain(
             report_bytes,
+            product,
             ark,
             ask_bytes.clone(),
             vcek_bytes.clone(),
             external_root,
+            tcb_requirements,
         ) {
-            Ok(verified) => return Ok(verified),
+            Ok(verified) => return Ok((product, verified)),
             Err(err) => errors.push(format!("{}: {err:#}", product.kds_name())),
         }
     }
@@ -535,10 +601,12 @@ fn verify_amd_snp_attestation_with_certs_and_arks(
 
 fn verify_amd_snp_attestation_with_cert_chain(
     report_bytes: &[u8],
+    product: AmdSnpProduct,
     ark_bytes: CertBytes,
     ask_bytes: CertBytes,
     vcek_bytes: CertBytes,
     external_root: bool,
+    tcb_requirements: &[AmdSnpTcbRequirement],
 ) -> Result<VerifiedAmdSnpReport> {
     let report = decode_amd_snp_report(report_bytes)?;
 
@@ -558,22 +626,106 @@ fn verify_amd_snp_attestation_with_cert_chain(
     (&vcek, &report).verify().map_err(|err| {
         anyhow::anyhow!("amd sev-snp report signature verification failed: {err:?}")
     })?;
+    verify_vcek_binds_report(&vcek, &report, product)?;
     validate_amd_snp_report_policy(&report)?;
 
     let parsed = parsed_amd_snp_report_from_report(&report)?;
+    let tcb_info = AmdSnpTcbInfo::from_report(&report);
+    let cpuid = AmdSnpCpuid::from_report(&report);
+    let tcb_status = cpuid
+        .and_then(|cpuid| tcb_info.assess(cpuid, tcb_requirements))
+        .unwrap_or_default()
+        .to_string();
 
     Ok(VerifiedAmdSnpReport {
+        cpuid,
         measurement: parsed.measurement,
         report_data: parsed.report_data,
         host_data: parsed.host_data,
         chip_id: parsed.chip_id,
-        tcb_info: AmdSnpTcbInfo::from_report(&report),
-        // AMD SEV-SNP attestation reports and VCEKs do not carry a direct
-        // advisory list. Keep this explicit and empty so downstream auth stays
-        // fail-closed if a future verifier adds advisories from revocation or
-        // external policy collateral.
-        advisory_ids: Vec::new(),
+        tcb_info,
+        tcb_status,
     })
+}
+
+/// The VCEK is derived per chip and per TCB, so its hwID and SPL extensions
+/// must match the report's CHIP_ID and REPORTED_TCB. Otherwise a VCEK key from
+/// one chip or an old TCB could sign a report claiming another chip or a newer
+/// TCB.
+fn verify_vcek_binds_report(
+    vcek: &Certificate,
+    report: &AttestationReport,
+    product: AmdSnpProduct,
+) -> Result<()> {
+    use x509_parser::der_parser::der::{parse_der_integer, parse_der_octetstring};
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    // Read the extensions from the certificate whose signature was verified.
+    let vcek_der = vcek
+        .to_der()
+        .map_err(|err| anyhow!("failed to encode VCEK: {err}"))?;
+    let (_, vcek) = X509Certificate::from_der(&vcek_der).context("failed to parse VCEK X.509")?;
+    let extension = |oid: &str| -> Result<&[u8]> {
+        let mut values = vcek
+            .extensions()
+            .iter()
+            .filter(|ext| ext.oid.to_id_string() == oid)
+            .map(|ext| ext.value);
+        match (values.next(), values.next()) {
+            (Some(value), None) => Ok(value),
+            (None, _) => bail!("VCEK is missing extension {oid}"),
+            _ => bail!("VCEK has duplicate extension {oid}"),
+        }
+    };
+    let spl = |oid: &str, name: &str| -> Result<u8> {
+        let parsed = parse_der_integer(extension(oid)?)
+            .ok()
+            .filter(|(rest, _)| rest.is_empty())
+            .and_then(|(_, value)| u8::try_from(value.as_u32().ok()?).ok());
+        parsed.with_context(|| format!("invalid VCEK {name} extension"))
+    };
+
+    if report.chip_id == [0; 64] {
+        bail!("amd sev-snp report masks CHIP_ID, so it cannot be bound to its VCEK");
+    }
+    // Turin VCEKs may carry only the first 8 bytes of CHIP_ID, as in the KDS
+    // URL. Older VCEKs store the raw hwID; newer ones wrap it in a DER OCTET
+    // STRING.
+    let hw_id_lens: &[usize] = match product {
+        AmdSnpProduct::Turin => &[8, 64],
+        AmdSnpProduct::Milan | AmdSnpProduct::Genoa => &[64],
+    };
+    let hw_id = match extension("1.3.6.1.4.1.3704.1.4")? {
+        raw if hw_id_lens.contains(&raw.len()) => raw,
+        der => match parse_der_octetstring(der) {
+            Ok(([], value)) => value.as_slice()?,
+            _ => bail!("invalid VCEK hwID extension"),
+        },
+    };
+    if !hw_id_lens.contains(&hw_id.len()) || report.chip_id[..hw_id.len()] != *hw_id {
+        bail!("VCEK hwID does not match the report chip_id");
+    }
+
+    let tcb = AmdSnpTcbVersion::from(report.reported_tcb);
+    let mut expected = vec![
+        ("1.3.6.1.4.1.3704.1.3.1", "blSPL", tcb.bootloader),
+        ("1.3.6.1.4.1.3704.1.3.2", "teeSPL", tcb.tee),
+        ("1.3.6.1.4.1.3704.1.3.3", "snpSPL", tcb.snp),
+        ("1.3.6.1.4.1.3704.1.3.8", "ucodeSPL", tcb.microcode),
+    ];
+    if product == AmdSnpProduct::Turin {
+        let fmc = tcb
+            .fmc
+            .context("amd sev-snp Turin report is missing reported FMC TCB")?;
+        expected.push(("1.3.6.1.4.1.3704.1.3.9", "fmcSPL", fmc));
+    }
+    for (oid, name, reported) in expected {
+        let certified = spl(oid, name)?;
+        if certified != reported {
+            bail!("VCEK {name} {certified} does not match the report reported_tcb {reported}");
+        }
+    }
+    Ok(())
 }
 
 fn verify_x509_chain(ark: &CertBytes, ask: &CertBytes, vcek: &CertBytes) -> Result<()> {
@@ -605,6 +757,22 @@ fn verify_certificate_signature(
     issuer_der: &[u8],
     certificate: &x509_parser::certificate::X509Certificate<'_>,
 ) -> Result<()> {
+    verify_signed_data(
+        issuer_der,
+        &certificate.signature_algorithm,
+        &certificate.tbs_certificate.signature,
+        certificate.tbs_certificate.as_ref(),
+        certificate.signature_value.data.as_ref(),
+    )
+}
+
+fn verify_signed_data(
+    issuer_der: &[u8],
+    signature_algorithm: &x509_parser::x509::AlgorithmIdentifier<'_>,
+    tbs_signature_algorithm: &x509_parser::x509::AlgorithmIdentifier<'_>,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<()> {
     use rustls_pki_types::CertificateDer;
     const RSA_PSS_OID: &str = "1.2.840.113549.1.1.10";
     const ECDSA_SHA384_OID: &str = "1.2.840.10045.4.3.3";
@@ -612,15 +780,15 @@ fn verify_certificate_signature(
     const MGF1_OID: &str = "1.2.840.113549.1.1.8";
 
     anyhow::ensure!(
-        certificate.signature_algorithm == certificate.tbs_certificate.signature,
-        "certificate signatureAlgorithm does not match TBSCertificate signature"
+        signature_algorithm == tbs_signature_algorithm,
+        "outer signatureAlgorithm does not match the signed one"
     );
-    let oid = certificate.signature_algorithm.algorithm.to_id_string();
+    let oid = signature_algorithm.algorithm.to_id_string();
     let algorithm = match oid.as_str() {
         RSA_PSS_OID => {
             use x509_parser::signature_algorithm::SignatureAlgorithm;
             let SignatureAlgorithm::RSASSA_PSS(params) =
-                SignatureAlgorithm::try_from(&certificate.signature_algorithm)
+                SignatureAlgorithm::try_from(signature_algorithm)
                     .context("invalid RSA-PSS signature parameters")?
             else {
                 bail!("invalid RSA-PSS signature parameters");
@@ -634,28 +802,75 @@ fn verify_certificate_signature(
                     && mask.hash.to_id_string() == SHA384_OID
                     && params.salt_length() == 48
                     && params.trailer_field() == 1,
-                "RSA-PSS certificate signature must use SHA-384, MGF1-SHA384, and a 48-byte salt"
+                "RSA-PSS signature must use SHA-384, MGF1-SHA384, and a 48-byte salt"
             );
             webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY
         }
         ECDSA_SHA384_OID => {
             anyhow::ensure!(
-                certificate.signature_algorithm.parameters.is_none(),
+                signature_algorithm.parameters.is_none(),
                 "ECDSA-SHA384 signature parameters must be absent"
             );
             webpki::ring::ECDSA_P384_SHA384
         }
-        _ => bail!("unsupported certificate signature algorithm: {oid}"),
+        _ => bail!("unsupported signature algorithm: {oid}"),
     };
     let issuer_der = CertificateDer::from(issuer_der);
     let issuer = webpki::EndEntityCert::try_from(&issuer_der)
         .context("failed to parse certificate issuer")?;
-    let message = certificate.tbs_certificate.as_ref();
-    let signature = certificate.signature_value.data.as_ref();
     issuer
         .verify_signature(algorithm, message, signature)
-        .context("invalid certificate signature")?;
+        .context("invalid signature")?;
     Ok(())
+}
+
+/// Whether the product CRL revokes the ASK. The CRL must be signed by the
+/// pinned ARK, current at `now` and carry no critical extension. AMD's CRL
+/// revokes ASKs; VCEKs are retired through TCB updates.
+fn crl_revokes_ask(
+    ark: &CertBytes,
+    ask: &CertBytes,
+    crl_der: &[u8],
+    now: x509_parser::time::ASN1Time,
+) -> Result<bool> {
+    use x509_parser::prelude::{CertificateRevocationList, FromDer, X509Certificate};
+
+    let ark_der = certificate_der(ark)?;
+    let ask_der = certificate_der(ask)?;
+    let (_, ark) = X509Certificate::from_der(&ark_der).context("failed to parse ARK X.509")?;
+    let (_, ask) = X509Certificate::from_der(&ask_der).context("failed to parse ASK X.509")?;
+    let (rest, crl) =
+        CertificateRevocationList::from_der(crl_der).context("failed to parse CRL")?;
+    anyhow::ensure!(rest.is_empty(), "trailing data after CRL");
+    anyhow::ensure!(
+        crl.issuer() == ark.subject(),
+        "CRL is not issued by the ARK"
+    );
+    verify_signed_data(
+        &ark_der,
+        &crl.signature_algorithm,
+        &crl.tbs_cert_list.signature,
+        crl.tbs_cert_list.as_ref(),
+        crl.signature_value.data.as_ref(),
+    )
+    .context("CRL signature verification failed")?;
+    let next_update = crl.next_update().context("CRL has no nextUpdate")?;
+    anyhow::ensure!(
+        crl.last_update() <= now && now < next_update,
+        "CRL is not current: valid from {} to {next_update}",
+        crl.last_update()
+    );
+    anyhow::ensure!(
+        !crl.extensions().iter().any(|ext| ext.critical)
+            && !crl
+                .iter_revoked_certificates()
+                .any(|revoked| revoked.extensions().iter().any(|ext| ext.critical)),
+        "CRL has a critical extension"
+    );
+    let revoked = crl
+        .iter_revoked_certificates()
+        .any(|revoked| revoked.serial() == &ask.tbs_certificate.serial);
+    Ok(revoked)
 }
 
 fn certificate_der(cert: &CertBytes) -> Result<Vec<u8>> {
@@ -674,26 +889,19 @@ pub fn verify_amd_snp_evidence(
 ) -> Result<VerifiedAmdSnpReport> {
     let (ask, vcek) = normalize_ask_vcek_certs(cert_chain)?;
     let verified = verify_amd_snp_attestation_with_certs(report, ask, vcek)?;
-    if &verified.report_data != expected_report_data {
-        bail!("amd sev-snp report_data mismatch");
-    }
+    ensure_report_data(&verified, expected_report_data)?;
     Ok(verified)
 }
 
-fn normalize_amd_kds_base_url(base_url: &str) -> Result<String> {
-    let base_url = base_url.trim().trim_end_matches('/').to_string();
-    if base_url.is_empty() {
-        bail!("amd sev-snp KDS base URL is empty");
-    }
-    Ok(base_url)
-}
-
-fn join_amd_kds_url(base_url: &str, path: &str) -> String {
-    format!(
-        "{}/{}",
-        base_url.trim().trim_end_matches('/'),
-        path.trim_start_matches('/')
-    )
+fn ensure_report_data(
+    verified: &VerifiedAmdSnpReport,
+    expected_report_data: &[u8; 64],
+) -> Result<()> {
+    ensure!(
+        &verified.report_data == expected_report_data,
+        ReportDataMismatch
+    );
+    Ok(())
 }
 
 fn amd_snp_product_candidates_for_report(report: &AttestationReport) -> Result<Vec<AmdSnpProduct>> {
@@ -715,7 +923,9 @@ fn amd_snp_product_candidates_for_report(report: &AttestationReport) -> Result<V
 fn amd_snp_product_from_report(report: &AttestationReport) -> Result<Option<AmdSnpProduct>> {
     match report.version {
         2 => return Ok(None),
-        3 => {}
+        // v5 (firmware 1.58+) adds the mitigation vectors; the fields used
+        // here are laid out as in v3.
+        3..=5 => {}
         version => bail!("unsupported amd sev-snp report version: {version}"),
     }
 
@@ -742,87 +952,6 @@ fn amd_snp_product_from_report(report: &AttestationReport) -> Result<Option<AmdS
     Ok(Some(product))
 }
 
-fn amd_kds_vcek_url_with_base(
-    base_url: &str,
-    product: AmdSnpProduct,
-    chip_id: &[u8; 64],
-    tcb: AmdSnpTcbVersion,
-) -> Result<String> {
-    let url = match product {
-        AmdSnpProduct::Turin => {
-            let fmc = tcb
-                .fmc
-                .context("amd sev-snp Turin VCEK request requires reported FMC TCB")?;
-            join_amd_kds_url(
-                base_url,
-                &format!(
-                    "{}/{}?fmcSPL={}&blSPL={}&teeSPL={}&snpSPL={}&ucodeSPL={}",
-                    product.kds_name(),
-                    hex::encode(&chip_id[..8]),
-                    fmc,
-                    tcb.bootloader,
-                    tcb.tee,
-                    tcb.snp,
-                    tcb.microcode
-                ),
-            )
-        }
-        AmdSnpProduct::Milan | AmdSnpProduct::Genoa => join_amd_kds_url(
-            base_url,
-            &format!(
-                "{}/{}?blSPL={}&teeSPL={}&snpSPL={}&ucodeSPL={}",
-                product.kds_name(),
-                hex::encode(chip_id),
-                tcb.bootloader,
-                tcb.tee,
-                tcb.snp,
-                tcb.microcode
-            ),
-        ),
-    };
-    Ok(url)
-}
-
-fn extract_ark_ask_from_amd_kds_cert_chain(chain: &[u8]) -> Result<(CertBytes, CertBytes)> {
-    let certs = extract_pem_certs(chain)?;
-    if certs.len() < 2 {
-        bail!("amd sev-snp cert_chain must contain ASK and ARK certificates");
-    }
-    Ok((
-        CertBytes {
-            bytes: certs[1].clone(),
-            encoding: CertEncoding::Pem,
-        },
-        CertBytes {
-            bytes: certs[0].clone(),
-            encoding: CertEncoding::Pem,
-        },
-    ))
-}
-
-fn extract_pem_certs(chain: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let chain = std::str::from_utf8(chain).context("amd sev-snp cert_chain is not utf-8 pem")?;
-    let begin = "-----BEGIN CERTIFICATE-----";
-    let end = "-----END CERTIFICATE-----";
-    let mut rest = chain;
-    let mut certs = Vec::new();
-    while let Some(start) = rest.find(begin) {
-        let after_start = &rest[start..];
-        let cert_end = after_start
-            .find(end)
-            .map(|idx| idx + end.len())
-            .context("amd sev-snp cert_chain has unterminated certificate")?;
-        let mut cert = after_start.as_bytes()[..cert_end].to_vec();
-        cert.push(b'\n');
-        certs.push(cert);
-        rest = &after_start[cert_end..];
-    }
-    if certs.is_empty() {
-        bail!("amd sev-snp cert_chain missing certificates");
-    }
-    Ok(certs)
-}
-
 fn parse_certificate(cert: &CertBytes, name: &str) -> Result<Certificate> {
     match cert.encoding {
         CertEncoding::Pem => Certificate::from_pem(&cert.bytes)
@@ -833,7 +962,7 @@ fn parse_certificate(cert: &CertBytes, name: &str) -> Result<Certificate> {
 }
 
 fn validate_amd_snp_report_policy(report: &AttestationReport) -> Result<()> {
-    if !matches!(report.version, 2 | 3) {
+    if !matches!(report.version, 2..=5) {
         bail!("unsupported amd sev-snp report version: {}", report.version);
     }
     if report.vmpl != 0 {
@@ -963,6 +1092,215 @@ fn parse_kernel_cert_table(auxblob: &[u8]) -> Result<Vec<([u8; 16], &[u8])>> {
 mod tests {
     use super::*;
 
+    mod vcek_binding {
+        use super::*;
+        use rcgen::{CertificateParams, CustomExtension, KeyPair, PKCS_ECDSA_P384_SHA384};
+
+        const CHIP_ID: [u8; 64] = [0xab; 64];
+
+        /// A DER INTEGER, as AMD encodes SPLs.
+        fn spl(value: u8) -> Vec<u8> {
+            match value {
+                0..0x80 => vec![0x02, 0x01, value],
+                _ => vec![0x02, 0x02, 0x00, value],
+            }
+        }
+
+        /// A VCEK with these (OID suffix, value) extensions under 1.3.6.1.4.1.3704.1.
+        fn vcek(extensions: &[(&[u64], Vec<u8>)]) -> Certificate {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            for (suffix, value) in extensions {
+                let oid = [&[1, 3, 6, 1, 4, 1, 3704, 1][..], suffix].concat();
+                params
+                    .custom_extensions
+                    .push(CustomExtension::from_oid_content(&oid, value.clone()));
+            }
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+            Certificate::from_der(params.self_signed(&key).unwrap().der()).unwrap()
+        }
+
+        fn turin_vcek(hw_id: Vec<u8>, fmc: Option<u8>) -> Certificate {
+            let mut extensions: Vec<(&[u64], Vec<u8>)> = vec![
+                (&[4], hw_id),
+                (&[3, 1], spl(1)),
+                (&[3, 2], spl(2)),
+                (&[3, 3], spl(3)),
+                (&[3, 8], spl(200)),
+            ];
+            extensions.extend(fmc.map(|fmc| (&[3, 9][..], spl(fmc))));
+            vcek(&extensions)
+        }
+
+        fn turin_report() -> AttestationReport {
+            let mut report = AttestationReport {
+                reported_tcb: TcbVersion {
+                    fmc: Some(5),
+                    bootloader: Some(1),
+                    tee: 2,
+                    snp: 3,
+                    microcode: Some(200),
+                },
+                ..Default::default()
+            };
+            report.chip_id = CHIP_ID;
+            report
+        }
+
+        fn check(vcek: &Certificate, report: &AttestationReport) -> String {
+            match verify_vcek_binds_report(vcek, report, AmdSnpProduct::Turin) {
+                Ok(()) => String::new(),
+                Err(err) => format!("{err:#}"),
+            }
+        }
+
+        #[test]
+        fn turin_accepts_an_8_or_64_byte_hw_id_in_either_encoding() {
+            let report = turin_report();
+            for hw_id in [
+                CHIP_ID[..8].to_vec(),
+                [&[0x04, 0x08][..], &CHIP_ID[..8]].concat(),
+                CHIP_ID.to_vec(),
+                [&[0x04, 0x40][..], &CHIP_ID].concat(),
+            ] {
+                assert_eq!(check(&turin_vcek(hw_id, Some(5)), &report), "");
+            }
+        }
+
+        #[test]
+        fn turin_rejects_a_mismatched_or_incomplete_vcek() {
+            let report = turin_report();
+            let other_chip = [0xcd; 8].to_vec();
+            for (vcek, expected) in [
+                (turin_vcek(other_chip, Some(5)), "hwID does not match"),
+                (
+                    turin_vcek(CHIP_ID[..4].to_vec(), Some(5)),
+                    "invalid VCEK hwID",
+                ),
+                (
+                    turin_vcek(CHIP_ID[..8].to_vec(), Some(6)),
+                    "fmcSPL 6 does not match",
+                ),
+                (
+                    turin_vcek(CHIP_ID[..8].to_vec(), None),
+                    "missing extension 1.3.6.1.4.1.3704.1.3.9",
+                ),
+                (vcek(&[(&[4], CHIP_ID[..8].to_vec())]), "missing extension"),
+            ] {
+                let err = check(&vcek, &report);
+                assert!(err.contains(expected), "{err}");
+            }
+
+            let mut masked = report;
+            masked.chip_id = [0; 64];
+            assert!(check(&turin_vcek(vec![0; 8], Some(5)), &masked).contains("masks CHIP_ID"));
+            let no_fmc = AttestationReport {
+                reported_tcb: TcbVersion {
+                    fmc: None,
+                    ..report.reported_tcb
+                },
+                ..report
+            };
+            let err = check(&turin_vcek(CHIP_ID[..8].to_vec(), Some(5)), &no_fmc);
+            assert!(err.contains("missing reported FMC"), "{err}");
+        }
+    }
+
+    mod crl {
+        use super::*;
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, IsCa,
+            KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SerialNumber,
+            PKCS_ECDSA_P384_SHA384,
+        };
+        use time::{Duration, OffsetDateTime};
+        use x509_parser::time::ASN1Time;
+
+        /// From https://kdsintf.amd.com/vcek/v1/Milan/crl, fetched 2026-11-18;
+        /// valid from 2026-10-27 to 2026-12-09.
+        const AMD_MILAN_CRL: &[u8] = include_bytes!("../testdata/amd-milan.crl");
+
+        fn pem(bytes: &[u8]) -> CertBytes {
+            CertBytes {
+                bytes: bytes.to_vec(),
+                encoding: CertEncoding::Pem,
+            }
+        }
+
+        fn at(timestamp: i64) -> ASN1Time {
+            ASN1Time::from_timestamp(timestamp).unwrap()
+        }
+
+        #[test]
+        fn amd_crl_verifies_against_the_builtin_ark() {
+            let ark = pem(builtin::milan::ARK);
+            let ask = pem(builtin::milan::ASK);
+            let current = at(1_794_000_000); // 2026-11-07
+            assert!(!crl_revokes_ask(&ark, &ask, AMD_MILAN_CRL, current).unwrap());
+
+            let expired = at(1_797_000_000); // 2026-12-11
+            let err = crl_revokes_ask(&ark, &ask, AMD_MILAN_CRL, expired).unwrap_err();
+            assert!(format!("{err:#}").contains("not current"), "{err:#}");
+
+            let genoa = pem(builtin::genoa::ARK);
+            let err = crl_revokes_ask(&genoa, &ask, AMD_MILAN_CRL, current).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("not issued by the ARK"),
+                "{err:#}"
+            );
+
+            let mut tampered = AMD_MILAN_CRL.to_vec();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 1;
+            let err = crl_revokes_ask(&ark, &ask, &tampered, current).unwrap_err();
+            assert!(format!("{err:#}").contains("signature"), "{err:#}");
+        }
+
+        #[test]
+        fn a_revoked_ask_is_rejected() {
+            let ca = |name: &str| {
+                let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+                params.distinguished_name.push(DnType::CommonName, name);
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+                params.serial_number = Some(SerialNumber::from(7));
+                (
+                    params,
+                    KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap(),
+                )
+            };
+            let (ark_params, ark_key) = ca("ARK");
+            let ark = ark_params.self_signed(&ark_key).unwrap();
+            let (ask_params, ask_key) = ca("ASK");
+            let ask = ask_params.signed_by(&ask_key, &ark, &ark_key).unwrap();
+            let now = OffsetDateTime::now_utc();
+            let crl = |revoked_certs| {
+                CertificateRevocationListParams {
+                    this_update: now - Duration::days(1),
+                    next_update: now + Duration::days(1),
+                    crl_number: SerialNumber::from(1),
+                    issuing_distribution_point: None,
+                    revoked_certs,
+                    key_identifier_method: KeyIdMethod::Sha256,
+                }
+                .signed_by(&ark, &ark_key)
+                .unwrap()
+                .der()
+                .to_vec()
+            };
+            let (ark, ask) = (pem(ark.pem().as_bytes()), pem(ask.pem().as_bytes()));
+            let now = ASN1Time::now();
+
+            assert!(!crl_revokes_ask(&ark, &ask, &crl(vec![]), now).unwrap());
+            let revoked = crl(vec![RevokedCertParams {
+                serial_number: SerialNumber::from(7),
+                revocation_time: OffsetDateTime::now_utc(),
+                reason_code: None,
+                invalidity_date: None,
+            }]);
+            assert!(crl_revokes_ask(&ark, &ask, &revoked, now).unwrap());
+        }
+    }
+
     fn tcb(bootloader: u8, tee: u8, snp: u8, microcode: u8) -> AmdSnpTcbVersion {
         AmdSnpTcbVersion {
             fmc: None,
@@ -974,56 +1312,74 @@ mod tests {
     }
 
     #[test]
-    fn tcb_status_is_up_to_date_only_when_all_reported_versions_match() {
-        let up_to_date = AmdSnpTcbInfo {
-            current: tcb(1, 2, 3, 4),
+    fn tcb_status_is_judged_against_the_requirements_of_the_cpu() {
+        let info = AmdSnpTcbInfo {
+            current: tcb(1, 2, 3, 5),
             reported: tcb(1, 2, 3, 4),
             committed: tcb(1, 2, 3, 4),
             launch: tcb(1, 2, 3, 4),
         };
-        assert_eq!(up_to_date.tcb_status(), "UpToDate");
+        // Milan and Milan-X, as AMD's bulletins print them.
+        let milan = AmdSnpCpuid::from_eax(0x00A0_0F11);
+        let milan_x = AmdSnpCpuid::from_eax(0x00A0_0F12);
+        assert_eq!((milan.family, milan.model, milan.stepping), (0x19, 0x01, 1));
+        assert_eq!(AmdSnpCpuid::from_eax(0x00AA_0F02).model, 0xa0);
+        for eax in [0x00A0_0F11, 0x00A0_0F12, 0x00AA_0F02, 0x00B0_0F21] {
+            assert_eq!(AmdSnpCpuid::from_eax(eax).to_string(), format!("{eax:08x}"));
+        }
+        let requirement = |cpuid, min_tcb| AmdSnpTcbRequirement { cpuid, min_tcb };
+        let met = requirement(milan, tcb(1, 2, 3, 4));
+        let unmet = requirement(milan, tcb(1, 2, 3, 5));
+        let other = requirement(milan_x, tcb(9, 9, 9, 9));
 
-        let stale_launch = AmdSnpTcbInfo {
+        let assess = |requirements: &[AmdSnpTcbRequirement]| info.assess(milan, requirements);
+        assert_eq!(assess(&[]), None);
+        assert_eq!(assess(std::slice::from_ref(&other)), None);
+        assert_eq!(assess(&[met.clone(), other]), Some("UpToDate"));
+        assert_eq!(assess(&[met.clone(), unmet]), Some("OutOfDate"));
+
+        let old_launch = AmdSnpTcbInfo {
             launch: tcb(1, 2, 3, 3),
-            ..up_to_date
+            ..info
         };
-        assert_eq!(stale_launch.tcb_status(), "OutOfDate");
+        assert_eq!(old_launch.assess(milan, &[met.clone()]), Some("OutOfDate"));
 
-        let stale_vcek_reported = AmdSnpTcbInfo {
-            reported: tcb(1, 2, 3, 3),
-            ..up_to_date
+        // Another list decides for the CPUs it names; the verifier's own
+        // verdict stands for the rest.
+        let report = |tcb_status: &str| VerifiedAmdSnpReport {
+            cpuid: Some(milan),
+            measurement: [0; 48],
+            report_data: [0; 64],
+            host_data: [0; 32],
+            chip_id: [0; 64],
+            tcb_info: info,
+            tcb_status: tcb_status.into(),
         };
-        assert_eq!(stale_vcek_reported.tcb_status(), "OutOfDate");
+        let unmet = requirement(milan, tcb(1, 2, 3, 5));
+        for (own, other, merged) in [
+            ("", None, None),
+            ("", Some(&met), Some("UpToDate")),
+            ("UpToDate", None, Some("UpToDate")),
+            ("UpToDate", Some(&met), Some("UpToDate")),
+            ("UpToDate", Some(&unmet), Some("OutOfDate")),
+            ("OutOfDate", Some(&met), Some("UpToDate")),
+            ("OutOfDate", None, Some("OutOfDate")),
+        ] {
+            let other = other.map(std::slice::from_ref).unwrap_or_default();
+            assert_eq!(report(own).assess(other).ok(), merged, "{own:?} {other:?}");
+        }
     }
 
-    /// `fetch_and_verify` takes the KDS branch whenever `cert_chain` is empty,
-    /// and that branch reached `AttestationReport::from_bytes` with whatever
-    /// the requester sent. `from_bytes` reads `bytes[0..4]` and, for an unknown
-    /// version, `bytes[392]`, unguarded — so an empty report is an abort, not a
-    /// rejected request. Both shapes come straight out of a `POST /verify`
-    /// body.
     #[test]
-    fn a_short_report_without_a_cert_chain_is_rejected_rather_than_parsed() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build a test runtime");
-        let verifier = QuoteVerifier::new_prod();
-        let kds = AmdKdsClient::new().expect("failed to build a KDS client");
-
-        // Empty: `&bytes[0..4]` is out of range.
-        // Four bytes of version 3: `bytes[392]` is out of range.
-        for report in [vec![], vec![0x03, 0x00, 0x00, 0x00], vec![0u8; 1183]] {
-            let err = runtime
-                .block_on(verifier.fetch_and_verify(&kds, &report, &[], &[0u8; 64]))
-                .expect_err("a short report must be rejected");
-            assert!(
-                err.to_string()
-                    .contains("invalid amd sev-snp report length"),
-                "unexpected error for a {}-byte report: {err:#}",
-                report.len()
-            );
-        }
+    fn fmc_is_required_only_when_the_minimum_sets_it() {
+        let with_fmc = |fmc| AmdSnpTcbVersion {
+            fmc,
+            ..tcb(1, 1, 1, 1)
+        };
+        assert!(with_fmc(None).meets(&with_fmc(None)));
+        assert!(with_fmc(Some(2)).meets(&with_fmc(Some(2))));
+        assert!(!with_fmc(Some(1)).meets(&with_fmc(Some(2))));
+        assert!(!with_fmc(None).meets(&with_fmc(Some(2))));
     }
 
     #[test]
@@ -1035,59 +1391,6 @@ mod tests {
             err.to_string()
                 .contains("cert_chain must contain either ASK and VCEK certificates or one kernel certificate table auxblob"),
             "unexpected error: {err:#}"
-        );
-    }
-
-    #[test]
-    fn amd_kds_vcek_url_binds_chip_id_and_reported_tcb() {
-        let chip_id = [0xab; 64];
-        let tcb = AmdSnpTcbVersion {
-            fmc: None,
-            bootloader: 1,
-            tee: 2,
-            snp: 3,
-            microcode: 4,
-        };
-
-        let url = amd_kds_vcek_url_with_base(
-            AMD_KDS_DEFAULT_BASE_URL,
-            AmdSnpProduct::Genoa,
-            &chip_id,
-            tcb,
-        )
-        .unwrap();
-
-        assert_eq!(
-            url,
-            format!(
-                "https://kdsintf.amd.com/vcek/v1/Genoa/{}?blSPL=1&teeSPL=2&snpSPL=3&ucodeSPL=4",
-                hex::encode(chip_id)
-            )
-        );
-    }
-
-    #[test]
-    fn amd_kds_vcek_url_for_turin_uses_short_chip_id_and_fmc() {
-        let chip_id = [0xab; 64];
-        let tcb = AmdSnpTcbVersion {
-            fmc: Some(5),
-            bootloader: 1,
-            tee: 2,
-            snp: 3,
-            microcode: 4,
-        };
-
-        let url = amd_kds_vcek_url_with_base(
-            AMD_KDS_DEFAULT_BASE_URL,
-            AmdSnpProduct::Turin,
-            &chip_id,
-            tcb,
-        )
-        .unwrap();
-
-        assert_eq!(
-            url,
-            "https://kdsintf.amd.com/vcek/v1/Turin/abababababababab?fmcSPL=5&blSPL=1&teeSPL=2&snpSPL=3&ucodeSPL=4"
         );
     }
 
@@ -1132,29 +1435,18 @@ mod tests {
     }
 
     #[test]
-    fn amd_kds_endpoint_joins_base_url_and_relative_path() {
-        assert_eq!(
-            join_amd_kds_url("https://mirror.example.com/vcek/v1/", "/Genoa/cert_chain"),
-            "https://mirror.example.com/vcek/v1/Genoa/cert_chain"
-        );
-    }
+    fn venice_report_without_bootloader_and_microcode_svns_is_rejected() {
+        let mut report = base_report();
+        report.version = 5;
+        report.cpuid_fam_id = Some(0x1a);
+        report.cpuid_mod_id = Some(0x50);
 
-    #[test]
-    fn amd_kds_cert_chain_extracts_ask_pem_and_ark_pem() {
-        let chain = b"-----BEGIN CERTIFICATE-----\nASK\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nARK\n-----END CERTIFICATE-----\n";
-
-        let (ark_cert, ask_cert) = extract_ark_ask_from_amd_kds_cert_chain(chain).unwrap();
-
-        assert_eq!(
-            ask_cert.bytes,
-            b"-----BEGIN CERTIFICATE-----\nASK\n-----END CERTIFICATE-----\n".to_vec()
+        let err = decode_amd_snp_report(&report.to_bytes().unwrap()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("lacks a bootloader or microcode SVN"),
+            "unexpected error: {err:#}"
         );
-        assert_eq!(ask_cert.encoding, CertEncoding::Pem);
-        assert_eq!(
-            ark_cert.bytes,
-            b"-----BEGIN CERTIFICATE-----\nARK\n-----END CERTIFICATE-----\n".to_vec()
-        );
-        assert_eq!(ark_cert.encoding, CertEncoding::Pem);
     }
 
     #[test]
@@ -1261,6 +1553,23 @@ mod tests {
         let report = base_report();
 
         validate_amd_snp_report_policy(&report).unwrap();
+    }
+
+    #[test]
+    fn report_v5_is_accepted_and_newer_versions_are_not() {
+        let mut report = base_report();
+        report.version = 5;
+        report.cpuid_fam_id = Some(0x1a);
+        report.cpuid_mod_id = Some(0x02);
+        validate_amd_snp_report_policy(&report).unwrap();
+        assert_eq!(
+            amd_snp_product_candidates_for_report(&report).unwrap(),
+            vec![AmdSnpProduct::Turin]
+        );
+
+        report.version = 6;
+        assert!(validate_amd_snp_report_policy(&report).is_err());
+        assert!(amd_snp_product_candidates_for_report(&report).is_err());
     }
 
     fn base_report() -> AttestationReport {

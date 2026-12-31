@@ -18,10 +18,11 @@ use anyhow::{Context, Result};
 use hex::encode as hex_encode;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
+use std::time::Duration;
 
 pub use dstack_sdk_types::dstack_v1::*;
 
-use crate::dstack_client_v0::{get_endpoint, http_post, unix_post, BaseClient, ClientKind};
+use crate::dstack_client_v0::{get_endpoint, http_post, timed, unix_post, BaseClient, ClientKind};
 
 /// Client for the v1 guest-agent surface. **This is the default client**, and
 /// what the unsuffixed [`crate::DstackClient`] names.
@@ -35,6 +36,8 @@ pub struct DstackClientV1 {
     base_url: String,
     endpoint: String,
     client: ClientKind,
+    /// Upper bound for one request; `None` (the default) waits indefinitely.
+    timeout: Option<Duration>,
 }
 
 impl BaseClient for DstackClientV1 {}
@@ -53,7 +56,18 @@ impl DstackClientV1 {
             base_url,
             endpoint,
             client,
+            timeout: None,
         }
+    }
+
+    /// Bound every request made by this client to `timeout`.
+    ///
+    /// Off by default, so existing callers keep their behaviour. The limit
+    /// covers the whole call, including connecting to the Unix socket, so pick
+    /// one that fits the slowest method you use (`AttestGpu`, `GetKey`).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     /// Send to `/v1/<method>`.
@@ -66,10 +80,13 @@ impl DstackClientV1 {
         payload: &S,
     ) -> Result<D> {
         let path = format!("/v1/{method}");
-        let body = match &self.client {
-            ClientKind::Http => http_post(&self.base_url, &path, payload).await?,
-            ClientKind::Unix => unix_post(&self.endpoint, &path, payload).await?,
-        };
+        let body = timed(self.timeout, &path, async {
+            match &self.client {
+                ClientKind::Http => http_post(&self.base_url, &path, payload).await,
+                ClientKind::Unix => unix_post(&self.endpoint, &path, payload).await,
+            }
+        })
+        .await?;
         serde_json::from_slice(&body).context("failed to parse the response")
     }
 
@@ -85,22 +102,27 @@ impl DstackClientV1 {
         Ok(serde_json::from_value::<IssueCertResponse>(response)?)
     }
 
-    /// Derive an application key from `(domain, algorithm)`.
-    ///
-    /// `domain` is a caller-chosen domain-separation string, not a DNS name and
-    /// not a path: derivation is flat, so `a/b` is unrelated to `a` and no key
-    /// derives another.
-    ///
-    /// `algorithm` is required and must be `secp256k1` or `ed25519`. v1 has no
-    /// default and no `k256` alias -- a typo is an error rather than a key of
-    /// the wrong type under a name the caller misread.
-    pub async fn get_key(&self, domain: &str, algorithm: &str) -> Result<GetKeyResponse> {
-        if algorithm.is_empty() {
+    /// Derive an application key from `(domain, algorithm)`, by default under
+    /// this CVM's current key epochs. See [`GetKeyConfig`].
+    pub async fn get_key(&self, config: GetKeyConfig) -> Result<GetKeyResponse> {
+        if config.algorithm.is_empty() {
             anyhow::bail!("algorithm is required, use `secp256k1` or `ed25519`")
         }
-        let data = json!({ "domain": domain, "algorithm": algorithm });
-        let response = self.send_rpc_request("GetKey", &data).await?;
-        Ok(serde_json::from_value::<GetKeyResponse>(response)?)
+        let (root_epoch, app_epoch) = (config.root_epoch, config.app_epoch);
+        let response: serde_json::Value = self.send_rpc_request("GetKey", &config).await?;
+        // An agent older than the epoch fields ignores the selectors and omits them.
+        let omitted =
+            |requested: Option<u32>, field| requested.is_some() && response.get(field).is_none();
+        if omitted(root_epoch, "root_epoch") || omitted(app_epoch, "app_epoch") {
+            anyhow::bail!("GetKey returned different epochs than requested");
+        }
+        let response = serde_json::from_value::<GetKeyResponse>(response)?;
+        if root_epoch.is_some_and(|epoch| epoch != response.root_epoch)
+            || app_epoch.is_some_and(|epoch| epoch != response.app_epoch)
+        {
+            anyhow::bail!("GetKey returned different epochs than requested");
+        }
+        Ok(response)
     }
 
     /// Produce a versioned attestation over `report_data`.

@@ -57,6 +57,46 @@ mod hex_vec {
     }
 }
 
+/// Configuration for a `GetKey` request.
+///
+/// ```
+/// # use dstack_sdk_types::dstack_v1::GetKeyConfig;
+/// let current = GetKeyConfig::builder()
+///     .domain("storage")
+///     .algorithm("secp256k1")
+///     .build();
+/// // The key from before a KMS key rotation, to migrate off it.
+/// let original = GetKeyConfig::builder()
+///     .domain("storage")
+///     .algorithm("secp256k1")
+///     .root_epoch(0)
+///     .app_epoch(0)
+///     .build();
+/// ```
+#[derive(Debug, Clone, bon::Builder, Serialize, Deserialize)]
+#[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
+#[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
+pub struct GetKeyConfig {
+    /// A caller-chosen domain-separation string, not a DNS name and not a
+    /// path: derivation is flat, so `a/b` is unrelated to `a` and no key
+    /// derives another.
+    #[builder(into)]
+    pub domain: String,
+    /// `secp256k1` or `ed25519`. There is no default and no `k256` alias -- a
+    /// typo is an error rather than a key of the wrong type under a name the
+    /// caller misread.
+    #[builder(into)]
+    pub algorithm: String,
+    /// KMS root key epoch to derive from; unset is the current one. Epoch 0 is
+    /// the original keys. Name an older epoch only to reach a key from before a
+    /// rotation, for example to migrate off it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_epoch: Option<u32>,
+    /// Application key epoch to derive from; unset is the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_epoch: Option<u32>,
+}
+
 /// Configuration for a certificate issuance request.
 #[derive(Debug, bon::Builder, Serialize, Deserialize)]
 #[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
@@ -125,6 +165,11 @@ pub struct GetKeyResponse {
     /// steps. Verifying is the relying party's job; this SDK does not do it.
     #[serde(with = "hex_vec")]
     pub signature_chain: Vec<Vec<u8>>,
+    /// KMS root key epoch the key was derived from.
+    #[serde(default)]
+    pub root_epoch: u32,
+    #[serde(default)]
+    pub app_epoch: u32,
 }
 
 /// The value an attestation binds to: bytes, and only bytes.
@@ -254,6 +299,10 @@ pub const FORMAT_ON_DEMAND: &str = "nvidia-nvattest-collect-evidence-json-v1";
 /// The evidence record nvattest wrote at boot.
 pub const FORMAT_BOOTTIME: &str = "nvidia-nvattest-boottime-json-v1";
 
+/// The boot record of a PPCIe launch: a JSON object whose `gpu_output` and
+/// `nvswitch_output` are hex-encoded nvattest outputs.
+pub const FORMAT_BOOTTIME_PPCIE: &str = "nvidia-nvattest-boottime-ppcie-json-v1";
+
 /// One vendor's evidence.
 ///
 /// Shared by `attest_gpu` and `attest`'s boot-time evidence so a consumer
@@ -297,7 +346,7 @@ pub struct InfoResponse {
     #[serde(with = "hex::serde")]
     pub compose_hash: Vec<u8>,
     /// The app-compose document, exactly as deployed. Empty on the external
-    /// surface unless the app set `public_tcbinfo`.
+    /// surface when the app set `public_tcbinfo` to false.
     #[serde(default)]
     pub app_compose: String,
     /// App instance ID
@@ -345,6 +394,8 @@ mod tests {
     #[test]
     fn signature_chain_round_trips_through_hex() {
         let response = GetKeyResponse {
+            root_epoch: 3,
+            app_epoch: 2,
             key: vec![0x01; 32],
             public_key: vec![0x02; 33],
             signature_chain: vec![vec![0xaa, 0xbb], vec![0xcc]],
@@ -387,7 +438,9 @@ mod tests {
 
     #[test]
     fn report_data_accepts_every_byte_shape_a_caller_holds() {
-        let owned = AttestConfig::builder().report_data(vec![0xaa, 0xbb]).build();
+        let owned = AttestConfig::builder()
+            .report_data(vec![0xaa, 0xbb])
+            .build();
         let array = AttestConfig::builder().report_data([0xaa, 0xbb]).build();
         let borrowed_array = AttestConfig::builder().report_data(b"\xaa\xbb").build();
         let slice = AttestConfig::builder()

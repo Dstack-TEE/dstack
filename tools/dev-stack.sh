@@ -4,15 +4,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Legacy all-in-one host development helper. It is retained outside both the
-# supported dstack CLI and the Yocto backend because it crosses host build,
+# supported dstack CLI and the OS backend because it crosses host build,
 # guest build, and deployment/configuration boundaries.
 TOOL_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(realpath "$TOOL_DIR/..")
 ACTION=$1
 
-YOCTO_DIR=$REPO_ROOT/os/yocto
 DSTACK_DIR=$REPO_ROOT/dstack
 CERTS_DIR=$(pwd)/certs
+KEYRING_DIR=$(pwd)/keyring
 IMAGES_DIR=$(pwd)/images
 RUN_DIR=$(pwd)/run
 RUST_BUILD_DIR=$(pwd)/rust-target
@@ -121,10 +121,13 @@ build_host() {
 # Step 2: build guest images
 build_guest() {
     echo "Building guest images"
-    if [ -z "$BBPATH" ]; then
-        source "$YOCTO_DIR/dev-setup" "$1"
-    fi
-    make -C "$YOCTO_DIR" dist DIST_DIR=$IMAGES_DIR BB_BUILD_DIR=${BBPATH}
+    local build_dir
+    build_dir=$(pwd)/guest-build
+    "$REPO_ROOT/os/mkosi/repro-build/repro-build.sh" -o "$build_dir"
+    mkdir -p "$IMAGES_DIR"
+    for flavor in ${FLAVORS:-prod}; do
+        cp -a "$build_dir/out/$flavor"/dstack*/ "$IMAGES_DIR/"
+    done
 }
 
 # Step 4: generate config files
@@ -158,20 +161,35 @@ build_cfg() {
     fi
 
     GATEWAY_WG_PUBKEY=$(echo $GATEWAY_WG_KEY | wg pubkey)
-    # kms
+    # kms: other KMS nodes onboard through the admin listener
+    if [ ! -f kms-admin-token ]; then
+        (umask 077 && openssl rand -hex 32 >kms-admin-token)
+    fi
     cat <<EOF >kms.toml
+[listeners.default]
 log_level = "info"
 
-[rpc]
-address = "127.0.0.1"
-port = $KMS_RPC_LISTEN_PORT
-
-[rpc.tls]
+[listeners.default.tls]
 key = "$CERTS_DIR/rpc.key"
 certs = "$CERTS_DIR/rpc.crt"
 
+[listeners.guest]
+address = "127.0.0.1"
+port = $KMS_RPC_LISTEN_PORT
+
+[listeners.admin]
+enabled = true
+address = "127.0.0.1"
+port = $(($BASE_PORT + 5))
+auth_token = "$(cat kms-admin-token)"
+
+[listeners.onboard]
+address = "127.0.0.1"
+port = $KMS_RPC_LISTEN_PORT
+
 [core]
 cert_dir = "$CERTS_DIR"
+keyring_dir = "$KEYRING_DIR"
 attest_rpc_cert = false
 enforce_self_authorization = false
 
@@ -182,25 +200,20 @@ enabled = $VMM_ENABLE_GPU
 type = "dev"
 
 [core.onboard]
-address = "127.0.0.1"
-port = $KMS_RPC_LISTEN_PORT
 auto_bootstrap_domain = "$KMS_DOMAIN"
-
-[core.image]
-verify = false
 EOF
 
     # dstack-gateway
     cat <<EOF >gateway.toml
-log_level = "info"
+[listeners.guest]
 address = "127.0.0.1"
 port = $GATEWAY_RPC_LISTEN_PORT
 
-[tls]
+[listeners.guest.tls]
 key = "$CERTS_DIR/gateway-rpc.key"
 certs = "$CERTS_DIR/gateway-rpc.cert"
 
-[tls.mutual]
+[listeners.guest.tls.mutual]
 ca_certs = "$CERTS_DIR/gateway-ca.cert"
 mandatory = false
 
@@ -261,6 +274,10 @@ kms_urls = ["https://$KMS_DOMAIN:$KMS_RPC_LISTEN_PORT"]
 gateway_urls = ["https://$GATEWAY_DOMAIN:$GATEWAY_RPC_LISTEN_PORT"]
 cid_start = $VMM_CID_POOL_START
 cid_pool_size = $VMM_CID_POOL_SIZE
+
+[cvm.guest_agent_api]
+anonymous_scopes = ["guest:dashboard", "guest:version", "guest:health", "guest:info"]
+
 [cvm.port_mapping]
 enabled = $VMM_PORT_MAPPING_ENABLED
 address = "127.0.0.1"
@@ -293,10 +310,15 @@ guest_os_release_url() {
 
     local MAJOR=$((10#${BASH_REMATCH[1]}))
     local MINOR=$((10#${BASH_REMATCH[2]}))
+    local PATCH=$((10#${BASH_REMATCH[3]}))
+    # 0.6.0 through 0.6.<this> were released under mkosi-os-v<version> tags.
+    local MKOSI_TAGGED_LAST_PATCH=7
     if (( MAJOR == 0 && MINOR < 6 )); then
         echo "https://github.com/Dstack-TEE/meta-dstack/releases/download/v$VERSION/$BASENAME.tar.gz"
+    elif (( MAJOR == 0 && MINOR == 6 && PATCH <= MKOSI_TAGGED_LAST_PATCH )); then
+        echo "https://github.com/Dstack-TEE/dstack/releases/download/mkosi-os-v$VERSION/$BASENAME.tar.gz"
     else
-        echo "https://github.com/Dstack-TEE/dstack/releases/download/guest-os-v$VERSION/$BASENAME.tar.gz"
+        echo "https://github.com/Dstack-TEE/dstack/releases/download/os-v$VERSION/$BASENAME.tar.gz"
     fi
 }
 
@@ -356,6 +378,7 @@ Build a specific guest flavor (default builds production): set the FLAVORS env v
   flavor      -> output image
   prod        -> dstack
   dev         -> dstack-dev
+  dev-debug   -> dstack-dev-debug (KASAN and lockdep kernel)
 
   Examples:
     $0 guest                     # build dstack (default)
@@ -369,7 +392,7 @@ host)
     build_host
     ;;
 image|guest)
-    build_guest $2
+    build_guest
     ;;
 cfg)
     require_config

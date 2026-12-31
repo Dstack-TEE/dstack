@@ -13,6 +13,7 @@ path = [
     "docs/**/*.md",
     "dstack/**/*.md",
     "examples/**/*.md",
+    "formal/**/*.md",
     "sdk/**/*.md",
     "tools/**/*.md",
     "os/README.md",
@@ -34,18 +35,17 @@ path = [
     "**/tsconfig.json",
     "**/tsconfig.node.json",
     "**/tsconfig.browser.json",
-    "dstack/kms/auth-eth-bun/.oxlintrc.json",
+    "dstack/kms/auth-eth/.oxlintrc.json",
     "dstack/kms/auth-eth/slither.config.json",
     "**/package-lock.json",
     "dstack/kms/auth-eth/.openzeppelin/unknown-2035.json",
-    "dstack/kms/auth-mock/.oxlintrc.json",
-    "dstack/kms/auth-simple/.oxlintrc.json",
-    "dstack/kms/auth-simple/auth-config.example.json",
     "tools/sca/examples/heartbeat/config.json",
     "tools/sca/examples/hello-c/config.json",
     "tools/sca/examples/heartbeat/rootfs/etc/heartbeat/interval",
     "sdk/simulator/*.json",
-    "sdk/go/go.sum",
+    "sdk/fixtures/sealed-env/*.json",
+    "sdk/tests/compose-hash-fixture.json",
+    "sdk/go/dstack/go.sum",
     "sdk/go/ratls/go.sum",
     "dstack/kms/dstack-app/builder/shared/builder-pinned-packages.txt",
     "dstack/kms/dstack-app/builder/shared/pinned-packages.txt",
@@ -72,6 +72,9 @@ path = [
     "dstack/**/.npmignore",
     "docs/**/.gitignore",
     "examples/**/.gitignore",
+    "formal/.gitignore",
+    "formal/lake-manifest.json",
+    "formal/lean-toolchain",
     "os/common/**/.gitignore",
     "os/image/**/.gitignore",
     "sdk/**/.gitignore",
@@ -96,6 +99,8 @@ path = [
     "dstack_Technical_Charter_Final_10-17-2025.pdf",
     "sdk/simulator/quote.hex",
     "sdk/simulator/attestation.bin",
+    "sdk/go/ratls/tdx-lite-v0-get-tls-key.pem",
+    "sdk/go/ratls/tdx-lite-v1-issue-cert.pem",
     "dstack/ra-tls/assets/tdx_quote",
     "dstack/cc-eventlog/samples/ccel.bin",
     "dstack/cc-eventlog/samples/tpm_eventlog.bin",
@@ -106,6 +111,12 @@ path = [
     "dstack/dstack-attest/tests/sev_snp_attestation.bin",
     "dstack/dstack-attest/tests/sev_snp_ask.pem",
     "dstack/dstack-attest/tests/sev_snp_vcek.pem",
+    "dstack/dstack-attest/tests/sev_snp_turin_v5_attestation.bin",
+    "dstack/dstack-attest/tests/sev_snp_turin_v5_ask.pem",
+    "dstack/dstack-attest/tests/sev_snp_turin_v5_vcek.pem",
+    "dstack/dstack-attest/tests/tdx_quote.bin",
+    "dstack/dstack-attest/tests/tdx_quote_collateral.json",
+    "dstack/sev-snp-qvl/testdata/amd-milan.crl",
     "dstack/nsm-attest/tests/nitro_attestation.bin",
     "dstack/nsm-qvl/tests/nitro_attestation.bin",
     "dstack/nsm-qvl/certs/AWS_NitroEnclaves_Root-G1.pem",
@@ -121,10 +132,23 @@ path = "os/spec/*.json"
 SPDX-FileCopyrightText = "Copyright (c) 2026 The Project Contributors"
 SPDX-License-Identifier = "Apache-2.0"
 
-# dstack-owned OS backend
+# Guest-OS inputs inherited from the former Yocto backend. Listed after the
+# os/common annotation above so their original attribution takes precedence.
 
 [[annotations]]
-path = "os/yocto/**"
+path = [
+    "os/common/containerd/**",
+    "os/common/initramfs/**",
+    "os/common/kernel/**",
+    "os/common/nvattest/**",
+    "os/common/nvidia-container-toolkit/**",
+    "os/common/ovmf/**",
+    "os/common/rootfs/chrony.conf",
+    "os/common/rootfs/tee-simulator/**",
+    "os/common/scripts/audit-aws-ec2-image-hardening.sh",
+    "os/common/sysbox/**",
+    "os/common/zfs/**",
+]
 SPDX-FileCopyrightText = "Copyright (c) Hashforest Technology LLC"
 SPDX-License-Identifier = "Apache-2.0"
 
@@ -138,7 +162,7 @@ path = "os/mkosi/**"
 SPDX-FileCopyrightText = "© 2026 Phala Network <dstack@phala.network>"
 SPDX-License-Identifier = "Apache-2.0"
 
-# Legacy cross-component tools kept outside the Yocto backend.
+# Legacy cross-component tools.
 
 [[annotations]]
 path = "tools/vm-runner/**"
@@ -193,11 +217,6 @@ SPDX-License-Identifier = "MIT OR Apache-2.0"
 precedence = "override"
 
 # Generated files
-
-[[annotations]]
-path = "dstack/kms/auth-eth/typechain-types/**"
-SPDX-FileCopyrightText = "NONE"
-SPDX-License-Identifier = "CC0-1.0"
 
 [[annotations]]
 path = "**/*.lock"

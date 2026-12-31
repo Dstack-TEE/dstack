@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use ra_tls::{attestation::AttestationVerifier, traits::CertExt};
+use ra_tls::attestation::AttestationVerifier;
 use rocket::listener::unix::UnixStream;
 use rocket::listener::{Connection, Listener};
 use rocket::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -34,7 +34,9 @@ use rocket::{
 use rocket_vsock_listener::VsockEndpoint;
 use tracing::warn;
 
-use crate::{encode_error, CallContext, RemoteEndpoint, RpcCall, UnixPeerCred};
+use crate::{
+    encode_error, CallContext, ClientAttestation, ClientCert, RemoteEndpoint, RpcCall, UnixPeerCred,
+};
 
 pub struct RpcResponse {
     is_json: bool,
@@ -235,13 +237,14 @@ macro_rules! declare_prpc_routes {
         // `method` is the percent-decoded route segment; the span prefixes every
         // event of the request, so it goes through `log_text` like the error text.
         #[rocket::post($path, data = "<data>")]
-        #[tracing::instrument(level = "INFO", skip_all, fields(id = next_req_id(), method = %$crate::log_text(&method)))]
+        #[tracing::instrument(level = "INFO", skip_all, fields(id = next_req_id(), method = %$crate::log_text(&method), remote = tracing::field::Empty))]
         async fn $post<'a: 'd, 'd>(
             state: &'a $crate::rocket_helper::deps::State<$state>,
             method: &'a str,
             rpc_request: $crate::rocket_helper::deps::RpcRequest<'a>,
             data: $crate::rocket_helper::deps::Data<'d>,
         ) -> $crate::rocket_helper::deps::RpcResponse {
+            rpc_request.record_remote();
             $crate::rocket_helper::deps::PrpcHandler::builder()
                 .state(&**state)
                 .request(rpc_request)
@@ -254,12 +257,13 @@ macro_rules! declare_prpc_routes {
         }
 
         #[rocket::get($path)]
-        #[tracing::instrument(level = "INFO", skip_all, fields(id = next_req_id(), method = %$crate::log_text(&method)))]
+        #[tracing::instrument(level = "INFO", skip_all, fields(id = next_req_id(), method = %$crate::log_text(&method), remote = tracing::field::Empty))]
         async fn $get(
             state: &$crate::rocket_helper::deps::State<$state>,
             method: &str,
             rpc_request: $crate::rocket_helper::deps::RpcRequest<'_>,
         ) -> $crate::rocket_helper::deps::RpcResponse {
+            rpc_request.record_remote();
             $crate::rocket_helper::deps::PrpcHandler::builder()
                 .state(&**state)
                 .request(rpc_request)
@@ -381,6 +385,15 @@ impl<'r> FromRequest<'r> for RpcRequest<'r> {
             json: request.method() == Method::Get || query_field_get_bool(request, "json"),
             is_get: request.method() == Method::Get,
         })
+    }
+}
+
+impl RpcRequest<'_> {
+    /// Record the TCP peer as `remote` on the current request span.
+    pub fn record_remote(&self) {
+        if let Some(addr) = self.remote_addr.and_then(|endpoint| endpoint.tcp()) {
+            tracing::Span::current().record("remote", tracing::field::display(addr));
+        }
     }
 }
 
@@ -527,43 +540,17 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         method_trim_prefix,
         data,
     } = args;
-    let method = method.trim_start_matches(method_trim_prefix.unwrap_or_default());
+    let method = method
+        .strip_prefix(method_trim_prefix.unwrap_or_default())
+        .unwrap_or(method);
     let is_json = request.wants_json();
-    let info = request
-        .certificate
-        .as_ref()
-        .map(|cert| -> Result<_> {
-            let app_id = RocketCertificate(cert).get_app_id()?;
-            let app_info = RocketCertificate(cert).get_app_info()?;
-            Ok((app_id, app_info))
-        })
-        .transpose()?;
-    let (remote_app_id, remote_app_info) = match info {
-        Some((app_id, app_info)) => (app_id, app_info),
-        None => (None, None),
-    };
-    let attestation = request
-        .certificate
-        .as_ref()
-        .map(|cert| ra_tls::attestation::from_der(cert.as_bytes()))
-        .transpose()?
-        .flatten();
-    let attestation = match (request.quote_verifier, attestation) {
-        (Some(quote_verifier), Some(attestation)) => {
-            let pubkey = request
-                .certificate
-                .context("certificate is missing")?
-                .public_key()
-                .raw
-                .to_vec();
-            let verified = attestation
-                .into_v1()
-                .verify_with_ra_pubkey(&pubkey, &quote_verifier.verifier)
-                .await
-                .context("invalid quote")?;
-            Some(verified)
-        }
-        _ => None,
+    let attestation = match (request.quote_verifier, request.certificate.as_ref()) {
+        (Some(quote_verifier), Some(cert)) => ClientAttestation::new(
+            cert.as_bytes().to_vec(),
+            cert.public_key().raw.to_vec(),
+            quote_verifier.verifier.clone(),
+        ),
+        _ => ClientAttestation::default(),
     };
     let payload = match data {
         Some(data) => {
@@ -581,8 +568,10 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         state,
         attestation,
         remote_endpoint: request.remote_addr.cloned().map(RemoteEndpoint::from),
-        remote_app_id,
-        remote_app_info,
+        client_cert: request
+            .certificate
+            .as_ref()
+            .map(|cert| ClientCert::new(cert.as_bytes().to_vec())),
     };
     let call = Call::construct(context).context("failed to construct call")?;
     let (status_code, output) = call
@@ -593,20 +582,6 @@ pub async fn handle_prpc_impl<S, Call: RpcCall<S>>(
         status: Status::new(status_code),
         body: output,
     })
-}
-
-struct RocketCertificate<'a>(&'a rocket::mtls::Certificate<'a>);
-
-impl CertExt for RocketCertificate<'_> {
-    fn get_extension_der(&self, oid: &[u64]) -> Result<Option<Vec<u8>>> {
-        let oid = x509_parser::der_parser::Oid::from(oid)
-            .ok()
-            .context("invalid oid")?;
-        let Some(ext) = self.0.extensions().iter().find(|ext| ext.oid == oid) else {
-            return Ok(None);
-        };
-        Ok(Some(ext.value.to_vec()))
-    }
 }
 
 #[cfg(all(feature = "rocket", feature = "openapi"))]

@@ -1,24 +1,23 @@
 # mkosi backend
 
-This is the default and recommended Debian/mkosi implementation of the dstack
-guest OS, and the backend used to build guest-OS releases. It replaces the
-deprecated Yocto backend under `../yocto/`; new images, features, and fixes
-belong here. Its acceptance target is functional parity with the Yocto image,
-not merely release archive compatibility. `parity.json` is the machine-checked
-inventory used by a build.
+This is the Debian/mkosi implementation of the dstack guest OS, and the backend
+used to build guest-OS releases. It replaced the former Yocto backend, and its
+acceptance target is functional parity with that image, not merely release
+archive compatibility. `parity.json` is the machine-checked inventory used by a
+build.
 
-The backend builds the same dstack services plus the pinned Yocto component
-set: Linux 6.18, NVIDIA 595.91.07 (open modules, userspace, firmware, Fabric
-Manager and NSCQ), nvattest 2026.06.09 with the OCSP-freshness patch, OpenZFS
-2.4.0, Sysbox 0.6.7, NVIDIA Container Toolkit, nerdctl, CNI plugins and
-stargz-snapshotter 0.18.2.
+The backend builds the dstack services plus a pinned component set: Linux 6.18,
+NVIDIA 595.91.07 (open modules, userspace, firmware, Fabric Manager and NSCQ),
+nvattest 2026.11.23 with the OCSP-freshness patch, OpenZFS 2.4.0, Sysbox 0.7.2,
+NVIDIA Container Toolkit, nerdctl, CNI plugins and stargz-snapshotter 0.19.1.
+Like the kernel's headers, the open modules' headers are in the image
+(`/usr/src/nvidia-595.91.07`), for building an out-of-tree module against the
+driver the image loads.
 
-The kernel tracks the same series as the deprecated Yocto backend
-(`PREFERRED_VERSION_linux-yocto` in `meta-dstack`), which `tests/acceptance.sh`
-enforces. That is what keeps the component set patch-free: ZFS 2.4.0 declares
-`Linux-Maximum: 6.18` and the NVIDIA 595.91.07 open modules build against this
-series unmodified, so neither carries an out-of-tree compatibility patch that
-production does not also carry.
+Staying on the 6.18 kernel series is what keeps the component set patch-free:
+ZFS 2.4.0 declares `Linux-Maximum: 6.18` and the NVIDIA 595.91.07 open modules
+build against this series unmodified, so neither carries an out-of-tree
+compatibility patch.
 
 ## Reproducibility model
 
@@ -37,11 +36,11 @@ the remaining inputs. `DSTACK_SKIP_RUST=1` exists only for rootfs/kernel
 development and does **not** produce a functional guest.
 
 The custom kernel starts from `x86_64_defconfig`, then applies the reviewed
-`kernel.config` fragment. This is the practical upstream equivalent of Yocto's
-`linux-yocto-tiny` plus explicit features: disabling arbitrary defconfig
-symbols without resolving Kconfig dependencies would be less auditable. Both
-the TDX DMA patch and the ACPI BadAML/SystemMemory sandbox patch are reused
-verbatim from `meta-dstack`; patch fuzz is forbidden. The final `.config` is
+`kernel.config` fragment: disabling arbitrary defconfig symbols without
+resolving Kconfig dependencies would be less auditable. The guest kernel
+patches, including the TDX DMA and ACPI BadAML/SystemMemory sandbox patches,
+live in `../common/kernel/patches/` and `components/kernel/patches/`; patch fuzz
+is forbidden. The final `.config` is
 checked before compilation.
 
 ## Build and acceptance
@@ -75,8 +74,22 @@ The native interface remains available when those host tools are present:
 # QEMU smoke-test the assembled UKI disk (host OVMF path is distro-specific)
 qemu-system-x86_64 -machine q35 -m 2G -nographic \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-  -drive if=virtio,format=raw,file=os/mkosi/build/out/prod/dstack-0.6.0/disk.raw
+  -drive if=virtio,format=raw,file=os/mkosi/build/out/prod/dstack-0.6.1/disk.raw
 ```
+
+Each flavor named in `FLAVORS` is defined by `flavors/<flavor>.env`, which must
+set every option. mkosi exports them to every build script, and scripts test
+these options, never the flavor name:
+
+| Option                 | Meaning                                                      |
+|------------------------|--------------------------------------------------------------|
+| `DSTACK_MKOSI_PROFILE` | profile under `mkosi.profiles/` to build                     |
+| `DSTACK_IMAGE_NAME`    | release directory and archive name, without the version      |
+| `DSTACK_IS_DEV`        | `is_dev` in `metadata.json`; `false` enables the prod checks |
+| `DSTACK_TEE_SIMULATOR` | build and install `dstack-tee-simulator`                     |
+| `DSTACK_STRIP_MODULES` | strip debug info from kernel modules                         |
+| `DSTACK_KERNEL_DEBUG`  | merge `kernel-debug.config` into the kernel configuration    |
+| `DSTACK_ZFS_MODULE`    | build the ZFS module; the ZFS tools are always built         |
 
 `image` reuses a component-output cache, which is what makes local iteration
 affordable. `--no-cache` forces the cold path; the release workflow and the
@@ -140,18 +153,18 @@ enabled, and two clean builds comparing byte-for-byte -- are verified by
 `repro-check` and by hand today; only the byte-for-byte comparison is
 automated, behind a manual workflow dispatch. The backend exports
 artifact-manifest schema v1 and delegates final assembly to
-`os/image/assemble.sh`, exactly like Yocto. Its output contains the same
-`dstack-<version>/` directory (`dstack-dev-<version>/` for the dev flavor,
-matching Yocto), bare-metal and UKI tarballs, partitioned combined
-squashfs/dm-verity image, metadata, measurements, checksums, kernel, initramfs,
-OVMF and UKI. Debian supplies the base userspace while the parity checker
-requires the Yocto-visible binaries, services, configuration, kernel modules
-and production/development separation before assembly is allowed to proceed.
+`os/image/assemble.sh`. Its output contains the `dstack-<version>/` directory
+(`dstack-dev-<version>/` for the dev flavor), bare-metal and UKI tarballs,
+partitioned combined squashfs/dm-verity image, metadata, measurements,
+checksums, kernel, initramfs, OVMF and UKI. Debian supplies the base userspace
+while the parity checker requires the dstack binaries, services,
+configuration, kernel modules and production/development separation before
+assembly is allowed to proceed.
 
-The firmware is not Debian's generic OVMF: `components/ovmf/ovmf-build.sh` builds the same
-EDK2 stable-202502 revision and `pre202505` TDX measurement layout selected by
-the Yocto recipe. A generic OVMF cannot be substituted because `dstack-mr`
-would produce invalid or unparseable TDX measurement material.
+The firmware is not Debian's generic OVMF: `components/ovmf/ovmf-build.sh`
+builds the EDK2 stable-202502 revision and `pre202505` TDX measurement layout
+pinned in `versions.env`. A generic OVMF cannot be substituted because
+`dstack-mr` would produce invalid or unparseable TDX measurement material.
 
 ## Native mkosi boundary
 
@@ -159,7 +172,7 @@ The distribution snapshot, build-only packages, guest packages, profiles,
 source mounts, source-date epoch, tools tree, package cleanup, file removal,
 systemd presets, tmpfiles, service masks and the build/postinstall/finalize/
 postoutput/clean lifecycle are mkosi-native. The native tar output is replaced
-in `mkosi.postoutput` by the identically named Yocto-compatible archive, so no
+in `mkosi.postoutput` by the identically named release archive, so no
 unrelated mkosi rootfs artifact escapes the staging directory.
 
 Only four project-specific mechanisms remain:
@@ -181,7 +194,7 @@ Only four project-specific mechanisms remain:
    not represented in the Git index and would otherwise change the rootfs.
 
 The tiny postinstall hook is also retained because mkosi's native `MachineId=`
-supports a UUID, `random`, or `uninitialized`, while the Yocto contract requires
+supports a UUID, `random`, or `uninitialized`, while the release contract requires
 an existing but empty `/etc/machine-id`. Rust and Go distributions are pinned by
 version and SHA-256 inside the mkosi build overlay because Debian trixie's Rust
 package is too old for this workspace; they never come from the host.

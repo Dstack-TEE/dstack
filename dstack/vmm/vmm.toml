@@ -43,8 +43,9 @@ cid_start = 1000
 cid_pool_size = 1000
 max_allocable_vcpu = 20
 max_allocable_memory_in_mb = 100_000 # MB
-# Enable QMP socket
-qmp_socket = false
+# Expose a QMP socket (qmp.sock in each VM work dir) for host-side runtime
+# operations such as live disk migration
+qmp_socket = true
 # The user to run the VM as. If empty, the VM will be run as the current user.
 # Unique namespace when multiple dstack-vmm instances share one host. When
 # empty, a stable value is derived from run_path. It is what netd records on
@@ -69,8 +70,19 @@ max_net_queues = 16
 use_mrconfigid = true
 
 # QEMU flags
+# The next two options describe this host's QEMU to KMS and verifiers; they do
+# not change QEMU. Unset, both follow the QEMU version. With a value that is not
+# true of this QEMU, every TDX VM of the host is refused. If you have set them,
+# check them again when you upgrade QEMU.
+#
+# Order in which QEMU adds and measures the firmware pages, for MRTD. The name
+# says the opposite of what the value means and is kept for compatibility: true
+# is the two-pass order of Canonical's TDX builds of QEMU 8.2 and 9.0, false the
+# single-pass order of QEMU 9.1 and later.
 #qemu_single_pass_add_pages = false
-#qemu_pic = true
+# Whether QEMU's ACPI tables report a PIC, which TDX turns off in any case: true
+# for Canonical's TDX builds of QEMU 8.2 and 9.0, false for QEMU 9.1 and later.
+#qemu_pic = false
 # Explicit QEMU version override. When unset, the version is read from the
 # binary at qemu_path before every VM start, and a VM whose version can be
 # neither read nor configured refuses to start.
@@ -136,7 +148,7 @@ disk_prealloc = "off"
 # QGS (Quote Generation Service) vsock port for kernel-level TSM support.
 # When set, QEMU will pass this port to tdx-guest for configfs-tsm quote generation.
 # The guest kernel will use this vsock port to communicate with the host QGS.
-# Default is None (disabled), common value is 4050.
+# Defaults to 4050; leaving it out does not turn it off.
 qgs_port = 4050
 
 # SMBIOS product information for cloud environment detection.
@@ -232,8 +244,8 @@ libvirt_uri = "qemu:///system"
 # only asked for "some filter". Left unset it follows [cvm.network_filter] in
 # this same file, which is the whole answer when netd and the VMM share one
 # vmm.toml. Set it explicitly when netd runs with a config that has no [cvm]
-# section, so the daemon holding the privilege never infers policy from a file
-# that does not state it.
+# section: with neither, mode is "none" and netd builds unfiltered TAPs for any
+# caller that asks.
 #[netd.network_filter]
 #mode = "libvirt"
 #filter = "clean-traffic"
@@ -300,9 +312,27 @@ allow_attach_all = true
 # immediately before QEMU attaches the device, using a VFIO PCI hot reset so
 # that no root privileges are needed. This clears stale GPU FSP/SPDM state
 # left by a VM that terminated during GPU firmware initialization.
-sanitize_on_attach = true
+sanitize_on_attach = false
 # Maximum time for all reset GPUs to become continuously VFIO-ready.
 sbr_timeout_ms = 10000
+
+# Access control for the guest agent's external listener (port 8090). Every
+# route needs a scope, granted by a signed Ed25519 JWT or by the anonymous list
+# below. This is an exposure choice, not a confidentiality one -- whether logs,
+# sysinfo and the app-compose document are served at all is still decided by the
+# measured public_logs / public_sysinfo / public_tcbinfo switches in
+# app-compose. See docs/guest-api-auth.md for what those do not cover.
+#
+# The list is whole, not additive, and there is no built-in anonymous default:
+# comment the whole block out to refuse anonymous callers entirely. The set
+# below is what an unconfigured 8090 used to serve -- the dashboard, and the
+# identity, version and health it publishes. Containers, logs, metrics and
+# app-key attestation need a token either way.
+[cvm.guest_agent_api]
+anonymous_scopes = ["guest:dashboard", "guest:version", "guest:health", "guest:info"]
+# [[cvm.guest_agent_api.external_issuers]]
+# name = "ops"
+# public_keys = ["<32-byte ed25519 public key, hex>"]
 
 [gateway]
 base_domain = "localhost"
@@ -327,6 +357,10 @@ auto_start = true
 ident = "dstack VMM"
 address = "vsock:2"
 port = 10000
+
+[host_api.limits]
+# Largest encrypted env a guest may store after re-encrypting it at boot.
+UpdateSealedEnv = "1MiB"
 
 [key_provider]
 enabled = true

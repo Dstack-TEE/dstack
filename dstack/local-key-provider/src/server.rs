@@ -50,7 +50,7 @@ impl Server {
                         .map_err(|_| {
                             ProviderError::InvalidRequest("request read timed out".into())
                         })??;
-                    let response = provider.provision(&request.quote).await?;
+                    let response = provider.provision(&request).await?;
                     timeout(IO_TIMEOUT, write_response(&mut socket, &response))
                         .await
                         .map_err(|_| {

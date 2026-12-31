@@ -150,8 +150,9 @@ register_kms_measurement() {
 }
 
 render_kms() {
-  local stage=$1 image_ref=$2 archive=$3 meta
-  meta=$(/suite/scripts/app_compose.py kms \
+  local stage=$1 image_ref=$2 archive=$3 meta legacy=()
+  [[ $stage == old ]] && legacy=(--legacy-config)
+  meta=$(/suite/scripts/app_compose.py kms "${legacy[@]}" \
     --name "dstack-e2e-kms-${stage}" \
     --image-ref "$image_ref" \
     --image-archive "$archive" \
@@ -777,8 +778,8 @@ upgrade_gateway_node() {
   local node=$1 id
   id=$(cat "$WORK_DIR/gateway${node}.vm_id")
   stop_vm "$id" "Gateway node $node"
-  "${VMM_CLI[@]}" update-app-compose "$id" "$WORK_DIR/gateway-latest.app-compose.json" >/dev/null
-  "${VMM_CLI[@]}" update "$id" --kms-url "$KMS_LATEST_URL" >/dev/null
+  "${VMM_CLI[@]}" update "$id" --compose "$WORK_DIR/gateway-latest.app-compose.json" \
+    --kms-url "$KMS_LATEST_URL" >/dev/null
   start_vm "$id" "gateway${node}-latest"
   wait_gateway "$node"
   wait_gateway_cert "$node"
@@ -1009,7 +1010,7 @@ phase_upgrade() {
     "$WORK_DIR/artifacts-access.log" || true)
   (( os_archive_gets >= 1 )) \
     || die "expected a verified v0.5.11 OS image archive download, saw ${os_archive_gets}"
-  if grep -E 'Image verification is disabled|self-authorization is disabled' \
+  if grep -F 'self-authorization is disabled' \
     "$WORK_DIR/kms-"*.vm.log; then
     die "KMS logs contain a forbidden disabled verification path"
   fi

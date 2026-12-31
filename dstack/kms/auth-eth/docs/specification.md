@@ -52,12 +52,12 @@ return-value spoofing are still possible — see §6.
 
 | Slot | Name | Type | Writable by | Notes |
 |---|---|---|---|---|
-| 0–3 | `kmsInfo` | `KmsInfo` (struct, 4 fields) | `setKmsInfo`, `setKmsQuote`, `setKmsEventlog` (owner) | |
+| 0–3 | `kmsInfo` | `KmsInfo` (struct, 4 fields) | `registerRootEpoch` (epoch 0), `activateRootEpoch` (owner) | Preserved for proxy upgrades and legacy readers; quote and event log are cleared on activation |
 | 4 | `gatewayAppId` | `string` | `setGatewayAppId` (owner) | Renamed from `tproxyAppId`; carries `@custom:oz-renamed-from` |
 | 5 | `registeredApps` | `mapping(address => bool)` | `registerApp` (anyone), `deployAndRegisterApp` (anyone) | Permissionless — see §6.1 |
-| 6 | `kmsAllowedAggregatedMrs` | `mapping(bytes32 => bool)` | `addKmsAggregatedMr`, `removeKmsAggregatedMr` (owner) | |
-| 7 | `kmsAllowedDeviceIds` | `mapping(bytes32 => bool)` | `addKmsDevice`, `removeKmsDevice` (owner) | |
-| 8 | `allowedOsImages` | `mapping(bytes32 => bool)` | `addOsImageHash`, `removeOsImageHash` (owner) | |
+| 6 | `kmsAllowedAggregatedMrs` | `mapping(bytes32 => bool)` | `addKmsAggregatedMrAtEpochs`, `removeKmsAggregatedMrAtEpochs` at epoch 0 (owner) | |
+| 7 | `kmsAllowedDeviceIds` | `mapping(bytes32 => bool)` | `addKmsDeviceAtEpochs`, `removeKmsDeviceAtEpochs` at epoch 0 (owner) | |
+| 8 | `allowedOsImages` | `mapping(bytes32 => bool)` | `addOsImageHashAtEpochs`, `removeOsImageHashAtEpochs` at epoch 0 (owner) | |
 | 9 | `appImplementation` | `address` | `setAppImplementation` (owner) | Used by `deployAndRegisterApp` |
 | 10 | `__gap[50]` | `uint256[50]` | (none — must always read zero) | Reserved |
 
@@ -69,11 +69,19 @@ Plus inherited storage in ERC-7201 namespaces: `OwnableUpgradeable`,
 
 | Slot | Name | Type | Writable by |
 |---|---|---|---|
-| 0 | `allowedComposeHashes` | `mapping(bytes32 => bool)` | `addComposeHash`, `removeComposeHash` (owner); 5/6-arg initializer |
-| 1 | `_upgradesDisabled` + `allowAnyDevice` (packed) | `bool` + `bool` | `disableUpgrades` (owner, monotonic); `setAllowAnyDevice` (owner); initializer |
-| 2 | `allowedDeviceIds` | `mapping(bytes32 => bool)` | `addDevice`, `removeDevice` (owner); initializer |
+| 0 | `allowedComposeHashes` | `mapping(bytes32 => bool)` | `addComposeHashAtEpoch(s)`, `removeComposeHashAtEpoch(s)` at epoch 0 (owner); 5/6-arg initializer |
+| 1 | `_upgradesDisabled` + `allowAnyDevice` (packed) | `bool` + `bool` | `disableUpgrades` (owner, monotonic); `setAllowAnyDevice` (owner, every app epoch); initializer |
+| 2 | `allowedDeviceIds` | `mapping(bytes32 => bool)` | `addDeviceAtEpoch(s)`, `removeDeviceAtEpoch(s)` at epoch 0 (owner); initializer |
 | 3 | `requireTcbUpToDate` | `bool` | `setRequireTcbUpToDate` (owner); 6-arg initializer only |
-| 4 | `__gap[49]` | `uint256[49]` | (none) |
+| 4 | `currentAppEpoch` | `uint256` | `advanceAppEpoch` (owner, by one) |
+| 5 | `_composeHashesByEpoch` | `mapping(uint256 => mapping(bytes32 => bool))` | compose hash setters at epochs ≥ 1 (owner) |
+| 6 | `_deviceIdsByEpoch` | `mapping(uint256 => mapping(bytes32 => bool))` | device setters at epochs ≥ 1 (owner) |
+| 7 | `_teeVariants` | `TeeVariantPolicy.Policy` | `setAllowAnyTeeVariant`, `setAllowedTeeVariants` (owner, every app epoch) |
+| 8 | `requireLaunchTicket` | `bool` | `setRequireLaunchTicket` (owner, every app epoch) |
+| 9–10 | `_launchTickets` | `EnumerableSet.Bytes32Set` | `addLaunchTicket`, `removeLaunchTicket` (owner) |
+| 11 | `_osImagesRestricted` | `bool` | `setAllowAnyOsImage` (owner, every app epoch); zero, so unrestricted, on fresh and upgraded proxies |
+| 12 | `_osImagesByEpoch` | `mapping(uint256 => mapping(bytes32 => bool))` | `addOsImageHashAtEpoch(s)`, `removeOsImageHashAtEpoch(s)` at any epoch, 0 included (owner) |
+| 13 | `__gap[40]` | `uint256[40]` | (none) |
 
 ## 3. Public surface — pre/post/frame
 
@@ -105,8 +113,9 @@ Signature: `deployAndRegisterApp(address initialOwner, bool disableUpgrades, boo
 - **pre**: `appImplementation != address(0)`; `initialOwner != address(0)`.
 - **post**:
   - `registeredApps[appId] == true`.
-  - `appId` is a freshly-deployed ERC1967 proxy whose implementation is
-    `appImplementation`.
+  - `appId` is the address `appImplementation.deployProxy()` returned: a
+    freshly-deployed ERC1967 proxy of `appImplementation` when that is a
+    `DstackApp` (an assumption on the owner-set implementation, see §5.2).
   - The proxy is initialized: `DstackApp(appId).owner() == initialOwner`;
     `DstackApp(appId).requireTcbUpToDate() == requireTcbUpToDate`;
     `DstackApp(appId).allowAnyDevice() == allowAnyDevice`;
@@ -125,7 +134,7 @@ Signature: `deployAndRegisterApp(address initialOwner, bool disableUpgrades, boo
 - Semantics: equivalent to the 6-arg overload with `requireTcbUpToDate = false`.
 - (verified: `DstackKmsSymbolicTest.check_DeployAndRegisterApp5Arg_DefaultsTcbToFalse`)
 
-### 3.5 `DstackKms.isAppAllowed(AppBootInfo b) external view returns (bool, string)`
+### 3.5 `DstackKms.isAppAllowed(AppInfo b) external view returns (bool, string)`
 
 Decision (in order):
 
@@ -147,7 +156,7 @@ Decision (in order):
   behavior of an adversarial registered app; those propagate to the
   outer call by EVM semantics (§5.1).
 
-### 3.6 `DstackKms.isKmsAllowed(AppBootInfo b) external view returns (bool, string)`
+### 3.6 `DstackKms.isKmsAllowed(AppInfo b) external view returns (bool, string)`
 
 Decision (in order):
 
@@ -167,9 +176,15 @@ Decision (in order):
 
 ### 3.7 Owner-only KMS mutations (uniform pattern)
 
-For each of `setKmsInfo`, `setKmsQuote`, `setKmsEventlog`, `setGatewayAppId`,
-`setAppImplementation`, `addKmsAggregatedMr`, `removeKmsAggregatedMr`,
-`addKmsDevice`, `removeKmsDevice`, `addOsImageHash`, `removeOsImageHash`:
+The legacy `setKmsInfo`, `setKmsQuote`, and `setKmsEventlog` entry points are
+removed: calls always revert, including before root epoch registration. Initial
+setup uses `registerRootEpoch`. On an upgraded proxy with existing legacy roots,
+epoch 0 must match the stored `kmsInfo` keys; the upgrade preserves that storage.
+
+For each of `setGatewayAppId`,
+`setAppImplementation`, and the `*AtEpochs` forms of
+`addKmsAggregatedMr`, `removeKmsAggregatedMr`, `addKmsDevice`, `removeKmsDevice`,
+`addOsImageHash`, `removeOsImageHash`:
 
 - **pre**: `msg.sender == owner()`.
 - **frame**: every storage cell except the one mapped to the operation.
@@ -195,15 +210,37 @@ For each of `setKmsInfo`, `setKmsQuote`, `setKmsEventlog`, `setGatewayAppId`,
 - (verified: `DstackAppSymbolicTest.check_Initialize5Arg_DefaultsTcbToFalse`,
   `check_Initialize6Arg_HonorsTcbFlag`)
 
-### 3.9 `DstackApp.isAppAllowed(AppBootInfo b) external view returns (bool, string)`
+### 3.9 `DstackApp.isAppAllowed(AppInfo b)` and `DstackApp.authorizeApp(AuthorizationRequest r)`
 
-Decision (in order, all evaluated under `b.appId == address(this)` by convention):
+`isAppAllowed` returns `(false, "App epoch requires epoch-aware authorization")`
+once `currentAppEpoch != 0`; otherwise it decides at app epoch 0, with no launch
+ticket, admitting the TEE variant only if `allowAnyTeeVariant()`.
+`authorizeApp` returns `"Invalid authorization operation"` for a non-app
+operation; otherwise it decides at the requested app epoch, or the current one,
+admitting the TEE variant by the app's platform policy.
 
-1. If `requireTcbUpToDate && keccak256(bytes(b.tcbStatus)) != keccak256(bytes("UpToDate"))` →
+Decision at app epoch `e` (in order, all evaluated under `b.appId == address(this)` by convention):
+
+1. If `requireLaunchTicket` and the launch ticket hash is not listed →
+   `(false, "Invalid launch ticket")`.
+2. If `e > currentAppEpoch` → `(false, "Requested app epoch is not active")`.
+3. If `requireTcbUpToDate && keccak256(bytes(b.tcbStatus)) != keccak256(bytes("UpToDate"))` →
    `(false, "TCB status is not up to date")`.
-2. If `!allowedComposeHashes[b.composeHash]` → `(false, "Compose hash not allowed")`.
-3. If `!allowAnyDevice && !allowedDeviceIds[b.deviceId]` → `(false, "Device not allowed")`.
-4. Otherwise `(true, "")`.
+4. If `!allowedComposeHashesAtEpoch(e, b.composeHash)` → `(false, "Compose hash not allowed")`.
+5. If `!allowAnyDevice && !allowedDeviceIdsAtEpoch(e, b.deviceId)` → `(false, "Device not allowed")`.
+6. If `!allowAnyOsImage() && !allowedOsImagesAtEpoch(e, b.osImageHash)` →
+   `(false, "OS image not allowed by app")`.
+7. If the TEE variant is not admitted → `(false, "TEE variant not allowed")`.
+8. Otherwise `(true, "")`.
+
+Step 6 only narrows the KMS OS image allowlist: `DstackKms` checks its own
+allowlist before it consults the app (§3.5), so an image the app lists but the
+KMS does not is still refused. While `allowAnyOsImage()` holds, which is the
+default for fresh proxies and for proxies upgraded from earlier releases, step 6
+never fires and the decision is that of the release before it.
+(verified: `DstackAppEpochSymbolicTest.check_OsImagePolicy_NarrowsDecision`,
+`check_UpgradeFromV067_KeepsDecisions`,
+`DstackKmsEpochSymbolicTest.check_AuthorizeApp_AppOsImagesOnlyNarrowKms`)
 
 The TCB compare uses `keccak256` for byte-exact string equality. Under the
 keccak collision-resistance assumption, the accept set is exactly `{"UpToDate"}`
@@ -231,8 +268,10 @@ byte sequence — no case variations, no trailing nulls, no whitespace.
 
 ### 3.11 Owner-only App mutations
 
-For each of `addComposeHash`, `removeComposeHash`, `addDevice`, `removeDevice`,
-`setAllowAnyDevice`, `setRequireTcbUpToDate`, `disableUpgrades`:
+For each of the `*AtEpoch` and `*AtEpochs` forms of `addComposeHash`,
+`removeComposeHash`, `addDevice`, `removeDevice`, `addOsImageHash` and
+`removeOsImageHash`, and for `setAllowAnyDevice`, `setAllowAnyOsImage`,
+`setRequireTcbUpToDate` and `disableUpgrades`:
 
 - **pre**: `msg.sender == owner()`.
 - **frame**: every storage cell except the one mapped to the operation.
@@ -288,14 +327,19 @@ KMS calls `IAppAuth(b.appId).isAppAllowed(b)` after confirming
 
 ### 5.2 KMS ↔ Proxy (factory deploy)
 
-`deployAndRegisterApp` calls `new ERC1967Proxy(appImplementation, initData)`.
-The proxy constructor delegatecalls into the implementation's initialize
-function. Assumptions:
+`deployAndRegisterApp` calls `DstackApp(appImplementation).deployProxy()`,
+which runs `new ERC1967Proxy(address(this), "")` and refuses to run through a
+proxy, then calls `initialize` on the new proxy itself, so the app's initial
+`PolicyChanged` events name the KMS as `actor`. Assumptions:
 
-- The constructor runs `initialize` exactly once on the new proxy.
+- `deployProxy` returns a new, uninitialized proxy, and `initialize` runs
+  exactly once on it, in the same transaction.
 - `appImplementation` is a contract conforming to `DstackApp`'s storage
-  layout. Setting it to anything else is the owner's prerogative; the
-  spec does not constrain it beyond non-zero.
+  layout and exposing `deployProxy`. Setting it to anything else is the
+  owner's prerogative; the spec does not constrain it beyond non-zero. Such
+  an implementation could reenter the KMS from `deployProxy` or
+  `initialize`, or return an existing contract, which the KMS would then
+  register.
 
 ### 5.3 App ↔ Proxy (upgrade authorization)
 
@@ -403,7 +447,7 @@ formal audit:
    apps have been deployed via the factory, the older proxies stay on
    the older impl. Is that intended (versioning) or should the KMS
    track which impl was current at deploy time?
-3. **Removing an OS image.** `removeOsImageHash` does not retroactively
+3. **Removing an OS image.** `removeOsImageHashAtEpochs` does not retroactively
    un-authorize already-running apps that booted under that image. Is
    that intended (revocation requires explicit downstream action) or
    should the spec require it?

@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cert_client::CertRequestClient;
+use cert_client::{kms_failure_kind, CertRequestClient};
 use dstack_attest::default_verifier;
 use dstack_guest_agent_rpc::v0::{
     dstack_guest_server::{DstackGuestRpc, DstackGuestServer},
@@ -24,12 +25,10 @@ use ed25519_dalek::{Signer as Ed25519Signer, SigningKey as Ed25519SigningKey, Ve
 use fs_err as fs;
 use k256::ecdsa::SigningKey;
 use or_panic::ResultOrPanic;
-use ra_rpc::{CallContext, RpcCall};
+use ra_rpc::{CallContext, ResultExt as _, RpcCall};
 use ra_tls::{
     api_v1::sign_recoverable_keccak256,
-    attestation::{
-        QuoteContentType, TdxAttestationExt, VersionedAttestation, DEFAULT_HASH_ALGORITHM,
-    },
+    attestation::{QuoteContentType, VersionedAttestation, DEFAULT_HASH_ALGORITHM},
     cert::{CertConfigV2, CertSigningRequestV2, Csr},
     kdf::{derive_key, derive_p256_key_pair_from_bytes},
 };
@@ -40,7 +39,7 @@ use serde_json::json;
 use tracing::error;
 
 use crate::{
-    backend::{PlatformBackend, RealPlatform},
+    backend::{PlatformBackend, RealPlatform, TcbInfo},
     config::Config,
 };
 
@@ -60,6 +59,13 @@ const IDENTITY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Same floor as [`IDENTITY_RETRY_INTERVAL`], for the demo-cert request that
 /// every `Info` may start: a quote plus an RA-TLS round trip to the KMS.
 const DEMO_CERT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a caller may wait for the attestation queue.
+///
+/// Callers keep running after their client disconnects, so without a bound a
+/// slow platform lets abandoned requests take every quote slot from live ones.
+/// A timeout counts as a failure for the identity and demo-cert throttles.
+const ATTEST_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Decode the immutable identity fields out of a boot attestation.
 ///
@@ -92,14 +98,43 @@ pub struct AppState {
     inner: Arc<AppStateInner>,
 }
 
+/// The app root key of one KMS root epoch, with its KMS signature.
+#[derive(Clone)]
+pub(crate) struct AppRoot {
+    pub epoch: u32,
+    pub app_epoch: u32,
+    pub k256_key: Vec<u8>,
+    pub signing_key: SigningKey,
+    pub kms_signature: Vec<u8>,
+}
+
+impl AppRoot {
+    fn new(epoch: u32, app_epoch: u32, k256_key: Vec<u8>, kms_signature: Vec<u8>) -> Result<Self> {
+        let signing_key = SigningKey::from_slice(&k256_key)
+            .context("the app root k256 key is not a valid secp256k1 scalar")?;
+        Ok(Self {
+            epoch,
+            app_epoch,
+            k256_key,
+            signing_key,
+            kms_signature,
+        })
+    }
+}
+
 struct AppStateInner {
     config: Config,
     keys: AppKeys,
     vm_config: String,
     cert_client: CertRequestClient,
+    /// Successfully fetched roots of earlier epochs. The lock is not held
+    /// while fetching, so concurrent first requests for one epoch may each ask
+    /// the KMS; the first result is kept. Failures are not cached, so a refused
+    /// epoch is asked for again on every call.
+    historical_roots: tokio::sync::Mutex<HashMap<(u32, u32), AppRoot>>,
     demo_cert: tokio::sync::OnceCell<String>,
-    /// When the last demo-cert request failed; held while one is running.
-    demo_cert_last_failure: tokio::sync::Mutex<Option<Instant>>,
+    /// Backoff state for the background demo-cert request; held while one is running.
+    demo_cert_backoff: tokio::sync::Mutex<DemoCertBackoff>,
     platform: Arc<dyn PlatformBackend>,
     /// Present only when the app opted into health gating; see `health`.
     health: Option<Arc<crate::health::HealthMonitor>>,
@@ -123,6 +158,8 @@ struct AppStateInner {
     /// VM is running.
     cloud_vendor: String,
     cloud_product: String,
+    /// Access control for the external listener. See `api_auth`.
+    api_auth: crate::api_auth::GuestApiAuth,
 }
 
 /// The identity fields v1 `Info` reports, decoded once.
@@ -144,6 +181,32 @@ pub(crate) struct AppIdentity {
     pub(crate) key_provider_info: String,
 }
 
+/// Throttles the background demo-cert request: doubles up to the KMS failure
+/// cap on deterministic rejections, otherwise waits [`DEMO_CERT_RETRY_INTERVAL`].
+#[derive(Default)]
+struct DemoCertBackoff {
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+impl DemoCertBackoff {
+    fn is_cooling_down(&self) -> bool {
+        self.retry_at.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_failure(&mut self, err: &anyhow::Error) {
+        let delay = match kms_failure_kind(err) {
+            Some(kind) => {
+                let delay = self.delay.max(DEMO_CERT_RETRY_INTERVAL).min(kind.cap());
+                self.delay = delay.saturating_mul(2);
+                delay
+            }
+            None => DEMO_CERT_RETRY_INTERVAL,
+        };
+        self.retry_at = Some(Instant::now() + delay);
+    }
+}
+
 impl AppStateInner {
     /// Run a platform call on the blocking pool, one at a time.
     ///
@@ -151,13 +214,18 @@ impl AppStateInner {
     /// running one on the executor stalls every connection the agent serves,
     /// including the systemd watchdog heartbeat. Callers queue here rather than
     /// on `dstack-attest`'s quote lock, so a flood of requests holds no threads.
-    /// The guard moves into the task, so a cancelled caller cannot let the
-    /// next call in while its own is still running.
+    /// The wait is bounded by [`ATTEST_QUEUE_TIMEOUT`]. The guard moves into
+    /// the task, so a cancelled caller cannot let the next call in while its
+    /// own is still running.
     async fn attest<T: Send + 'static>(
         &self,
         work: impl FnOnce(&dyn PlatformBackend) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let guard = self.attest_lock.clone().lock_owned().await;
+        let guard =
+            tokio::time::timeout(ATTEST_QUEUE_TIMEOUT, self.attest_lock.clone().lock_owned())
+                .await
+                .context("the attestation queue is busy, retry later")
+                .with_code(503)?;
         let platform = self.platform.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
@@ -165,6 +233,23 @@ impl AppStateInner {
         })
         .await
         .context("the attestation task panicked")?
+    }
+
+    /// The TCB info for legacy `Info`, read without a quote where the platform
+    /// allows, so `Info` does not queue behind quote callers.
+    async fn tcb_info(&self) -> Result<TcbInfo> {
+        let platform = self.platform.clone();
+        let local = tokio::task::spawn_blocking(move || platform.local_tcb_info())
+            .await
+            .context("the TCB info task panicked")??;
+        match local {
+            Some(tcb) => Ok(tcb),
+            None => Ok(self
+                .attest(|platform| platform.attestation_for_info())
+                .await?
+                .into_v1()
+                .into()),
+        }
     }
 
     async fn issue_cert(
@@ -229,19 +314,17 @@ impl AppState {
         }
         let state = self.inner.clone();
         tokio::spawn(async move {
-            let Ok(mut last_failure) = state.demo_cert_last_failure.try_lock() else {
+            let Ok(mut backoff) = state.demo_cert_backoff.try_lock() else {
                 return;
             };
-            if state.demo_cert.initialized()
-                || last_failure.is_some_and(|t| t.elapsed() < DEMO_CERT_RETRY_INTERVAL)
-            {
+            if state.demo_cert.initialized() || backoff.is_cooling_down() {
                 return;
             }
             match state.request_demo_cert().await {
                 Ok(demo_cert) => _ = state.demo_cert.set(demo_cert),
                 Err(e) => {
                     error!("failed to request demo cert: {e:?}");
-                    *last_failure = Some(Instant::now());
+                    backoff.record_failure(&e);
                 }
             }
         });
@@ -258,11 +341,11 @@ impl AppState {
                 .context("Failed to parse VM config")?;
         let collateral_urls = sys_config.collateral_urls();
         let gpu_attestor = crate::gpu_attest::GpuAttestor::new();
-        let vm_config = sys_config.vm_config;
+        let vm_config = sys_config.vm_config.clone();
         // Same trust anchor decision as dstack-util: never host-supplied, and
         // development roots only when this guest published them itself.
         let verifier = Arc::new(default_verifier(&collateral_urls)?);
-        let cert_client = CertRequestClient::create(&keys, verifier, vm_config.clone())
+        let cert_client = CertRequestClient::create(&keys, verifier, &sys_config)
             .await
             .context("Failed to create cert signer")?;
         // Only run the refresh loop when the app asked the gateway to gate on
@@ -279,6 +362,11 @@ impl AppState {
                     config.app_compose.runner.clone(),
                 )
             });
+        // A bad `guest_agent_api` block is a boot error: an unknown scope name
+        // would otherwise silently grant nothing.
+        let api_auth =
+            crate::api_auth::GuestApiAuth::new(sys_config.guest_agent_api.as_ref(), &keys.k256_key)
+                .context("failed to set up guest API access control")?;
         // Parsed once, and non-fatally: an unusable app root key is reported by
         // the RPCs that need one, not by refusing to start.
         let app_root_signing_key = match SigningKey::from_slice(&keys.k256_key) {
@@ -293,8 +381,9 @@ impl AppState {
                 config,
                 keys,
                 cert_client,
+                historical_roots: Default::default(),
                 demo_cert: Default::default(),
-                demo_cert_last_failure: Default::default(),
+                demo_cert_backoff: Default::default(),
                 vm_config,
                 platform,
                 health,
@@ -305,6 +394,7 @@ impl AppState {
                 attest_lock: Arc::default(),
                 cloud_vendor: read_dmi_file("sys_vendor"),
                 cloud_product: read_dmi_file("product_name"),
+                api_auth,
             }),
         };
         // Decode identity now so no request has to. Non-fatal: a platform that
@@ -325,6 +415,11 @@ impl AppState {
 
     pub fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    /// Access control for the external listener.
+    pub(crate) fn api_auth(&self) -> &crate::api_auth::GuestApiAuth {
+        &self.inner.api_auth
     }
 
     pub(crate) fn health(&self) -> Option<&crate::health::HealthMonitor> {
@@ -362,6 +457,81 @@ impl AppState {
             anyhow::bail!("the app root k256 key is not a valid secp256k1 scalar");
         };
         Ok(key)
+    }
+
+    /// KMS root epoch of the app keys this agent serves.
+    pub(crate) fn root_epoch(&self) -> u32 {
+        self.inner.keys.root_epoch()
+    }
+
+    /// The app root key and its KMS signature of `root_epoch`; the current
+    /// ones when unset. An older epoch is requested from the KMS once and kept
+    /// in memory.
+    pub(crate) async fn app_root(
+        &self,
+        root_epoch: Option<u32>,
+        app_epoch: Option<u32>,
+    ) -> Result<AppRoot> {
+        let current = self.root_epoch();
+        let epoch = root_epoch.unwrap_or(current);
+        let current_app = self.inner.keys.app_epoch();
+        let app_epoch = app_epoch.unwrap_or(current_app);
+        if app_epoch > current_app {
+            anyhow::bail!("app epoch {app_epoch} is newer than current {current_app}");
+        }
+        if epoch == current && app_epoch == current_app {
+            return Ok(AppRoot {
+                epoch,
+                app_epoch,
+                k256_key: self.app_root_k256_key().to_vec(),
+                signing_key: self.app_root_signing_key()?.clone(),
+                kms_signature: self.kms_k256_signature().to_vec(),
+            });
+        }
+        if epoch > current {
+            anyhow::bail!("root epoch {epoch} is newer than the current one, {current}");
+        }
+        self.historical_root(epoch, app_epoch).await
+    }
+
+    pub(crate) async fn historical_root(&self, epoch: u32, app_epoch: u32) -> Result<AppRoot> {
+        if let Some(root) = self
+            .inner
+            .historical_roots
+            .lock()
+            .await
+            .get(&(epoch, app_epoch))
+            .cloned()
+        {
+            return Ok(root);
+        }
+        let keys = self
+            .inner
+            .cert_client
+            .get_app_key(Some(epoch), Some(app_epoch))
+            .await
+            .with_context(|| format!("failed to fetch the app keys of root epoch {epoch}"))?;
+        let root = AppRoot::new(epoch, app_epoch, keys.k256_key, keys.k256_signature)?;
+        let mut roots = self.inner.historical_roots.lock().await;
+        Ok(roots
+            .entry((epoch, app_epoch))
+            .or_insert_with(|| root.clone())
+            .clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_historical_root(
+        &self,
+        epoch: u32,
+        k256_key: Vec<u8>,
+        kms_signature: Vec<u8>,
+    ) {
+        let root = AppRoot::new(epoch, 0, k256_key, kms_signature).unwrap();
+        self.inner
+            .historical_roots
+            .lock()
+            .await
+            .insert((epoch, 0), root);
     }
 
     /// The KMS root key's signature over the app root public key: the second
@@ -548,32 +718,19 @@ pub async fn get_info(state: &AppState, external: bool) -> Result<AppInfo> {
     let (tcb_info, vm_config) = if hide_tcb_info {
         Default::default()
     } else {
-        let attestation = state
-            .inner
-            .attest(|platform| platform.attestation_for_info())
-            .await?
-            .into_v1();
-        let td_report = match attestation.td10_report() {
-            Some(report) => json!({
-                "mrtd": hex::encode(report.mr_td),
-                "rtmr0": hex::encode(report.rt_mr0),
-                "rtmr1": hex::encode(report.rt_mr1),
-                "rtmr2": hex::encode(report.rt_mr2),
-                "rtmr3": hex::encode(report.rt_mr3),
-            }),
-            None => json!({}),
-        };
+        let tcb = state.inner.tcb_info().await?;
+        let mr = tcb.measurements.as_ref();
         let tcb_info = serde_json::to_string_pretty(&json!({
-            "mrtd": td_report["mrtd"],
-            "rtmr0": td_report["rtmr0"],
-            "rtmr1": td_report["rtmr1"],
-            "rtmr2": td_report["rtmr2"],
-            "rtmr3": td_report["rtmr3"],
+            "mrtd": mr.map(|m| hex::encode(m.mrtd)),
+            "rtmr0": mr.map(|m| hex::encode(m.rtmrs[0])),
+            "rtmr1": mr.map(|m| hex::encode(m.rtmrs[1])),
+            "rtmr2": mr.map(|m| hex::encode(m.rtmrs[2])),
+            "rtmr3": mr.map(|m| hex::encode(m.rtmrs[3])),
             "mr_aggregated": hex::encode(&identity.mr_aggregated),
             "os_image_hash": hex::encode(&identity.os_image_hash),
             "compose_hash": hex::encode(&identity.compose_hash),
             "device_id": hex::encode(&identity.device_id),
-            "event_log": attestation.tdx_event_log().unwrap_or_default(),
+            "event_log": tcb.event_log,
             "app_compose": state.config().app_compose.raw,
         }))
         .unwrap_or_default();
@@ -643,7 +800,11 @@ impl DstackGuestRpc for InternalRpcHandler {
     }
 
     async fn get_key(self, request: GetKeyArgs) -> Result<GetKeyResponse> {
-        let k256_app_key = &self.state.inner.keys.k256_key;
+        let root = self
+            .state
+            .app_root(request.root_epoch, request.app_epoch)
+            .await?;
+        let k256_app_key = &root.k256_key;
 
         let algorithm = normalize_algorithm(&request.algorithm);
         let (key, pubkey_hex) = match algorithm {
@@ -672,16 +833,16 @@ impl DstackGuestRpc for InternalRpcHandler {
         };
 
         let msg_to_sign = format!("{}:{}", request.purpose, pubkey_hex);
-        let app_signing_key =
-            SigningKey::from_slice(k256_app_key).context("Failed to parse app k256 key")?;
         // The shared 65-byte `r || s || v` envelope. Byte-identical to the copy
         // this replaced -- `get_key_pins_the_frozen_chain_link` is the vector
         // that says so, and it exists for exactly this de-duplication.
-        let signature = sign_recoverable_keccak256(&app_signing_key, msg_to_sign.as_bytes())?;
+        let signature = sign_recoverable_keccak256(&root.signing_key, msg_to_sign.as_bytes())?;
 
         Ok(GetKeyResponse {
             key,
-            signature_chain: vec![signature, self.state.inner.keys.k256_signature.clone()],
+            signature_chain: vec![signature, root.kms_signature],
+            root_epoch: root.epoch,
+            app_epoch: root.app_epoch,
         })
     }
 
@@ -716,6 +877,7 @@ impl DstackGuestRpc for InternalRpcHandler {
                 path: "vms".to_string(),
                 purpose: "signing".to_string(),
                 algorithm: key_algorithm.to_string(),
+                ..Default::default()
             })
             .await?;
         let (signature, public_key) = match algorithm {
@@ -1031,6 +1193,7 @@ impl ExternalRpcHandler {
             path: "vms".to_string(),
             purpose: "signing".to_string(),
             algorithm: key_algorithm.to_string(),
+            ..Default::default()
         })
         .await?;
 
@@ -1096,12 +1259,20 @@ pub(crate) mod tests {
         Signature as Ed25519Signature, Verifier, VerifyingKey as Ed25519VerifyingKey,
     };
     use k256::ecdsa::{Signature as K256Signature, VerifyingKey};
-    use ra_tls::attestation::{AttestationV1, PlatformEvidence, VersionedAttestation};
+    use ra_tls::attestation::{
+        AttestationV1, PlatformEvidence, TdxAttestationExt, VersionedAttestation,
+    };
     use sha2::{Digest as _, Sha256};
     use std::collections::HashSet;
     use std::convert::TryFrom;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    pub(crate) const DUMMY_K256_KEY: [u8; 32] = [
+        0x1A, 0x2B, 0x3C, 0x4D, 0x5E, 0x6F, 0x7A, 0x8B, 0x9C, 0x0D, 0x1E, 0x2F, 0x3A, 0x4B, 0x5C,
+        0x6D, 0x7E, 0x8F, 0x9A, 0x0B, 0x1C, 0x2D, 0x3E, 0x4F, 0x5A, 0x6B, 0x7C, 0x8D, 0x9E, 0x0F,
+        0x1A, 0x2B,
+    ];
 
     fn extract_pubkey_from_report_data(report_data: &[u8], prefix: &str) -> Result<Vec<u8>> {
         let end = report_data
@@ -1133,8 +1304,50 @@ pub(crate) mod tests {
             .expect("certificate carries an attestation")
     }
 
+    pub(crate) const HISTORICAL_K256_KEY: [u8; 32] = [0x11; 32];
+
     pub(crate) async fn setup_test_state() -> (AppState, tempfile::NamedTempFile) {
         setup_test_state_with_platform(None).await
+    }
+
+    #[tokio::test]
+    async fn app_root_selectors_and_cache_keep_epochs_independent() {
+        let (mut state, _guard) = setup_test_state().await;
+        Arc::get_mut(&mut state.inner).unwrap().keys.key_provider = KeyProvider::Kms {
+            url: "https://unused.invalid".into(),
+            pubkey: vec![],
+            root_epoch: 2,
+            app_epoch: 2,
+        };
+        for (root, app, byte) in [
+            (2, 0, 0x11),
+            (0, 2, 0x22),
+            (0, 0, 0x33),
+            // Newer epochs must be refused even with their roots at hand.
+            (3, 2, 0x44),
+            (2, 3, 0x55),
+        ] {
+            state.inner.historical_roots.lock().await.insert(
+                (root, app),
+                AppRoot::new(root, app, vec![byte; 32], vec![]).unwrap(),
+            );
+        }
+        let current = state.app_root(None, None).await.unwrap();
+        assert_eq!((current.epoch, current.app_epoch), (2, 2));
+        for (root, app, byte) in [
+            (None, Some(0), 0x11),
+            (Some(0), None, 0x22),
+            (Some(0), Some(0), 0x33),
+        ] {
+            let key = state.app_root(root, app).await.unwrap();
+            assert_eq!(
+                (key.epoch, key.app_epoch),
+                (root.unwrap_or(2), app.unwrap_or(2))
+            );
+            assert_eq!(key.k256_key, vec![byte; 32]);
+        }
+        assert!(state.app_root(Some(3), None).await.is_err());
+        assert!(state.app_root(None, Some(3)).await.is_err());
     }
 
     /// How many times the fixture platform was asked to attest for `Info`, and
@@ -1329,15 +1542,10 @@ pNs85uhOZE8z2jr8Pg==
 -----END CERTIFICATE-----
 "#;
 
-        const DUMMY_K256_KEY: [u8; 32] = [
-            0x1A, 0x2B, 0x3C, 0x4D, 0x5E, 0x6F, 0x7A, 0x8B, 0x9C, 0x0D, 0x1E, 0x2F, 0x3A, 0x4B,
-            0x5C, 0x6D, 0x7E, 0x8F, 0x9A, 0x0B, 0x1C, 0x2D, 0x3E, 0x4F, 0x5A, 0x6B, 0x7C, 0x8D,
-            0x9E, 0x0F, 0x1A, 0x2B,
-        ];
-
         let dummy_keys = AppKeys {
             disk_crypt_key: Vec::new(),
             env_crypt_key: Vec::new(),
+            sealed_env_key: Vec::new(),
             k256_key: DUMMY_K256_KEY.to_vec(),
             k256_signature: Vec::new(),
             gateway_app_id: String::new(),
@@ -1348,7 +1556,8 @@ pNs85uhOZE8z2jr8Pg==
         };
 
         let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
-        let dummy_cert_client = CertRequestClient::create(&dummy_keys, verifier, String::new())
+        let sys_config = serde_json::from_value(serde_json::json!({ "vm_config": "" })).unwrap();
+        let dummy_cert_client = CertRequestClient::create(&dummy_keys, verifier, &sys_config)
             .await
             .expect("Failed to create CertRequestClient");
 
@@ -1365,6 +1574,14 @@ pNs85uhOZE8z2jr8Pg==
         }
 
         impl PlatformBackend for TestSimulatorPlatform {
+            fn local_tcb_info(&self) -> Result<Option<TcbInfo>> {
+                let attestation = self.attestation.clone().into_v1();
+                if !matches!(attestation.platform, PlatformEvidence::Tdx { .. }) {
+                    return Ok(None);
+                }
+                Ok(Some(attestation.into()))
+            }
+
             fn attestation_for_info(&self) -> Result<VersionedAttestation> {
                 self.probe.calls.fetch_add(1, Ordering::Relaxed);
                 if self.probe.failing.load(Ordering::Relaxed) {
@@ -1429,8 +1646,9 @@ pNs85uhOZE8z2jr8Pg==
             keys: dummy_keys,
             vm_config: String::new(),
             cert_client: dummy_cert_client,
+            historical_roots: Default::default(),
             demo_cert: Default::default(),
-            demo_cert_last_failure: Default::default(),
+            demo_cert_backoff: Default::default(),
             platform: Arc::new(TestSimulatorPlatform {
                 attestation: {
                     let fixture = VersionedAttestation::from_bytes(
@@ -1463,6 +1681,7 @@ pNs85uhOZE8z2jr8Pg==
             // against v0 `get_info` compares like with like.
             cloud_vendor: read_dmi_file("sys_vendor"),
             cloud_product: read_dmi_file("product_name"),
+            api_auth: crate::api_auth::GuestApiAuth::new(None, &DUMMY_K256_KEY).unwrap(),
         };
 
         (
@@ -1729,6 +1948,7 @@ pNs85uhOZE8z2jr8Pg==
                 path: "test".to_string(),
                 purpose: "signing".to_string(),
                 algorithm: "secp256k1".to_string(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1736,6 +1956,28 @@ pNs85uhOZE8z2jr8Pg==
             hex::encode(&response.signature_chain[0]),
             "c8a3dcf06c4e95bd78a5d7a1c8fcff171fc5848cfae804c6fc11bda4dc5d4062379995390843827444992c4c0e4bac70f0f878e01b9fc8b98cd7126fe5a3876b01"
         );
+    }
+
+    #[tokio::test]
+    async fn get_key_selects_the_epochs() {
+        let (state, _guard) = setup_test_state().await;
+        let get_key = |root_epoch, app_epoch| {
+            InternalRpcHandler::new(state.clone()).get_key(GetKeyArgs {
+                path: "test".to_string(),
+                purpose: "signing".to_string(),
+                root_epoch,
+                app_epoch,
+                ..Default::default()
+            })
+        };
+
+        let current = get_key(None, None).await.unwrap();
+        assert_eq!((current.root_epoch, current.app_epoch), (0, 0));
+        let selected = get_key(Some(0), Some(0)).await.unwrap();
+        assert_eq!(selected.key, current.key);
+        assert_eq!(selected.signature_chain, current.signature_chain);
+        assert!(get_key(Some(1), None).await.is_err());
+        assert!(get_key(None, Some(1)).await.is_err());
     }
 
     #[test]
@@ -1761,11 +2003,13 @@ pNs85uhOZE8z2jr8Pg==
             path: "test".to_string(),
             purpose: "signing".to_string(),
             algorithm: "k256".to_string(),
+            ..Default::default()
         };
         let req_secp = GetKeyArgs {
             path: "test".to_string(),
             purpose: "signing".to_string(),
             algorithm: "secp256k1".to_string(),
+            ..Default::default()
         };
 
         let resp_k256 = handler_k256.get_key(req_k256).await.unwrap();
@@ -1784,6 +2028,7 @@ pNs85uhOZE8z2jr8Pg==
             path: "test".to_string(),
             purpose: "signing".to_string(),
             algorithm: "secp256k1_prehashed".to_string(),
+            ..Default::default()
         };
 
         let result = handler.get_key(request).await;
@@ -1800,6 +2045,7 @@ pNs85uhOZE8z2jr8Pg==
             path: "test".to_string(),
             purpose: "signing".to_string(),
             algorithm: "ed25519".to_string(),
+            ..Default::default()
         };
 
         let response = handler.get_key(request).await.unwrap();
@@ -1821,11 +2067,13 @@ pNs85uhOZE8z2jr8Pg==
             path: "test".to_string(),
             purpose: "signing".to_string(),
             algorithm: "".to_string(),
+            ..Default::default()
         };
         let req_secp = GetKeyArgs {
             path: "test".to_string(),
             purpose: "signing".to_string(),
             algorithm: "secp256k1".to_string(),
+            ..Default::default()
         };
 
         let resp_default = handler_default.get_key(req_default).await.unwrap();
@@ -1862,6 +2110,7 @@ pNs85uhOZE8z2jr8Pg==
             path: "test".to_string(),
             purpose: "signing".to_string(),
             algorithm: "rsa".to_string(),
+            ..Default::default()
         };
 
         let result = handler.get_key(request).await;
@@ -2080,6 +2329,84 @@ pNs85uhOZE8z2jr8Pg==
         quote.await.unwrap().unwrap();
     }
 
+    /// Legacy `Info` reads the TCB info without a quote, so it answers while a
+    /// quote holds the queue, with the same document the quote would give.
+    #[tokio::test]
+    async fn legacy_info_does_not_queue_behind_a_quote() {
+        let probe = Arc::new(InfoAttestationProbe::default());
+        let (state, _guard) = setup_test_state_with_probe(probe.clone()).await;
+        let identity = state.identity().await.unwrap();
+        state.inner.demo_cert.set(String::new()).unwrap();
+        let (entered_rx, release_tx) = probe.arm_gate();
+        let quote = tokio::spawn({
+            let state = state.clone();
+            async move { state.quote_response([0; 64]).await }
+        });
+        entered_rx.await.unwrap();
+
+        let info = tokio::time::timeout(Duration::from_secs(2), get_info(&state, false))
+            .await
+            .expect("Info answers while the quote is held")
+            .unwrap();
+        let attestation = state
+            .inner
+            .platform
+            .attestation_for_info()
+            .unwrap()
+            .into_v1();
+        let report = attestation.td10_report().unwrap();
+        let expected = json!({
+            "mrtd": hex::encode(report.mr_td),
+            "rtmr0": hex::encode(report.rt_mr0),
+            "rtmr1": hex::encode(report.rt_mr1),
+            "rtmr2": hex::encode(report.rt_mr2),
+            "rtmr3": hex::encode(report.rt_mr3),
+            "mr_aggregated": hex::encode(&identity.mr_aggregated),
+            "os_image_hash": hex::encode(&identity.os_image_hash),
+            "compose_hash": hex::encode(&identity.compose_hash),
+            "device_id": hex::encode(&identity.device_id),
+            "event_log": attestation.tdx_event_log().unwrap(),
+            "app_compose": state.config().app_compose.raw,
+        });
+        assert_eq!(
+            info.tcb_info,
+            serde_json::to_string_pretty(&expected).unwrap()
+        );
+
+        release_tx.send(()).unwrap();
+        quote.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_platform_call_gives_up_on_a_held_queue_with_503() {
+        let (state, _guard) = setup_test_state_with_probe(Arc::default()).await;
+        let held = state.inner.attest_lock.lock().await;
+
+        let err = state
+            .quote_response([0; 64])
+            .await
+            .expect_err("the queue is held");
+        assert_eq!(ra_rpc::code_of(&err), Some(503));
+
+        drop(held);
+        state.quote_response([0; 64]).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identity_callers_wait_at_most_one_queue_timeout() {
+        let probe = Arc::new(InfoAttestationProbe::default());
+        let (state, _guard) = setup_test_state_with_probe(probe.clone()).await;
+        let _held = state.inner.attest_lock.lock().await;
+
+        let start = tokio::time::Instant::now();
+        let (first, second) = tokio::join!(state.identity(), state.identity());
+        assert_eq!(start.elapsed(), ATTEST_QUEUE_TIMEOUT);
+        assert_eq!(ra_rpc::code_of(&first.unwrap_err()), Some(503));
+        let throttled = second.unwrap_err().to_string();
+        assert!(throttled.contains("next attempt"), "{throttled}");
+        assert_eq!(probe.calls(), 0);
+    }
+
     /// A failed decode must be as cheap to repeat as a cached success is.
     /// `identity()` is reached from the anonymous `/prpc/v1/Info`, and each
     /// attempt is a hardware quote plus an RTMR replay under the global quote
@@ -2174,7 +2501,7 @@ pNs85uhOZE8z2jr8Pg==
             get_info(&state, true).await.expect("Info answers");
         }
         release_tx.send(()).unwrap();
-        while state.inner.demo_cert_last_failure.lock().await.is_none() {
+        while !state.inner.demo_cert_backoff.lock().await.is_cooling_down() {
             tokio::task::yield_now().await;
         }
         for _ in 0..8 {
@@ -2182,5 +2509,29 @@ pNs85uhOZE8z2jr8Pg==
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(probe.cert_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn demo_cert_backoff_cools_down_other_failures() {
+        let mut backoff = DemoCertBackoff::default();
+        assert!(!backoff.is_cooling_down());
+        backoff.record_failure(&anyhow::anyhow!("transient failure"));
+        assert!(backoff.is_cooling_down());
+    }
+
+    #[test]
+    fn demo_cert_backoff_doubles_on_kms_rejections_up_to_the_cap() {
+        let rejected =
+            cert_client::tag_kms_sign_cert_error(anyhow::Error::new(ra_rpc::RpcStatusError {
+                status: ra_rpc::CODE_FORBIDDEN,
+            }));
+        let mut backoff = DemoCertBackoff::default();
+        let mut waits = vec![];
+        for _ in 0..5 {
+            let before = Instant::now();
+            backoff.record_failure(&rejected);
+            waits.push((backoff.retry_at.unwrap() - before).as_secs());
+        }
+        assert_eq!(waits, [30, 60, 120, 180, 180]);
     }
 }

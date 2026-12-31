@@ -67,11 +67,14 @@ jobs:
     # and a 20s cluster-sync settle, so it is minutes rather than seconds.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.92.0
+        uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: 1.92.0
           # run-e2e.sh builds a static gateway so the image can be alpine.
           targets: x86_64-unknown-linux-musl
 
@@ -91,7 +94,7 @@ jobs:
           docker compose version
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -139,7 +142,7 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gateway-e2e-logs
           path: /tmp/gateway-e2e-logs/

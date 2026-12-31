@@ -54,15 +54,15 @@ ln -sfn libnvidia-container-go.so.1.18.1 "$STAGE/usr/lib/x86_64-linux-gnu/libnvi
 
 nct="$BUILD_DIR/nvidia-container-toolkit"
 checkout https://github.com/NVIDIA/nvidia-container-toolkit.git "$NVIDIA_CONTAINER_TOOLKIT_REVISION" "$nct"
-# The pinned revision already contains the Yocto patch semantically, split by
-# platform; fail if the required Linux linker flags ever disappear.
+# The pinned revision already carries the cgo export-dynamic linker flag, split
+# by platform; fail if the required Linux linker flags ever disappear.
 grep -q '#cgo linux LDFLAGS: -Wl,--export-dynamic' "$nct/internal/cuda/cuda.go"
 make -C "$nct" -j"${JOBS:-$(nproc)}" cmds
 for bin in nvidia-container-runtime nvidia-container-runtime.cdi \
  nvidia-container-runtime-hook nvidia-container-runtime.legacy nvidia-ctk \
  nvidia-cdi-hook; do install -m0755 "$nct/$bin" "$STAGE/usr/bin/"; done
 ln -sfn nvidia-container-runtime-hook "$STAGE/usr/bin/nvidia-container-toolkit"
-install -Dm0644 "$ROOT/os/yocto/layers/meta-nvidia/recipes-graphics/nvidia-container-toolkit/files/config.toml" \
+install -Dm0644 "$ROOT/os/common/nvidia-container-toolkit/config.toml" \
   "$STAGE/etc/nvidia-container-runtime/config.toml"
 
 nerd="$BUILD_DIR/downloads/nerdctl-$NERDCTL_VERSION.tar.gz"
@@ -77,8 +77,8 @@ fetch_sha256 "https://github.com/containerd/stargz-snapshotter/releases/download
 tar -xOf "$stargz" containerd-stargz-grpc > "$STAGE/usr/bin/containerd-stargz-grpc"
 tar -xOf "$stargz" ctr-remote > "$STAGE/usr/bin/ctr-remote"
 chmod 0755 "$STAGE/usr/bin/containerd-stargz-grpc" "$STAGE/usr/bin/ctr-remote"
-install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-containers/stargz-snapshotter/files/containerd-stargz-grpc.service" \
+install -Dm0644 "$ROOT/os/common/containerd/containerd-stargz-grpc.service" \
   "$STAGE/usr/lib/systemd/system/containerd-stargz-grpc.service"
-install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-containers/containerd-config/files/config.toml" \
+install -Dm0644 "$ROOT/os/common/containerd/config.toml" \
   "$STAGE/etc/containerd/config.toml"
 find "$STAGE" -print0 | xargs -0r touch -h -d "@${SOURCE_DATE_EPOCH:?}"

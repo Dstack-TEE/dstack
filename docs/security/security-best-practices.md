@@ -52,6 +52,8 @@ Because `launch_token_hash` is public, a guessable token can be recovered offlin
 
 Also understand the protection boundary of this mechanism: the guest verifies the token before any keys are provisioned, which means the token must reach the guest through `user_config` — a channel the host can read. The requirement therefore stops parties who only know the public app-compose.json from launching the app, but once a host has hosted a deployment it learns the token and can later relaunch instances of that compose with substituted encrypted envs. Mitigations: generate a fresh token per deployment and remove stale compose hashes from the on-chain whitelist; if the token must stay secret from the host, use the app-layer `APP_LAUNCH_TOKEN` encrypted-env pattern above instead (its check necessarily runs after key provisioning).
 
+A KMS-level launch ticket closes that gap for apps governed by `DstackApp`: the contract owner requires a ticket (`setRequireLaunchTicket`) and allows the hashes of the tickets they issue (`addLaunchTicket`), and the KMS refuses keys and certificates to a CVM without an allowed ticket. The check runs in the KMS, so it does not depend on the guest OS, and a ticket is revoked on chain without changing the compose hash. It is orthogonal to `requirements.launch_token_hash`. The host still holds the ticket, so issue one per deployment and remove it when the host stops serving the app. See [launch tickets](../../dstack/kms/README.md#launch-tickets) and [vmm-cli](../vmm-cli-user-guide.md#launch-tickets).
+
 If you use dstack-vmm's built-in UI, the prelaunch script has already been automatically filled in for you:
 
 ![Prelaunch Script](../assets/prelaunch-script.png)
@@ -111,7 +113,7 @@ Development settings are intentionally easy to audit, but they are not productio
 - The KMS contract pins a concrete gateway app id. Do not use `gateway_app_id = "any"` for production traffic.
 - TEE quotes are evaluated by deployment policy, including TCB status and expected OS/application measurements.
 
-The KMS TLS listener verifies client certificates by the attestation they carry rather than by an issuer CA, so it needs no `rpc.tls.mutual` section. It still accepts connections without a client certificate, because bootstrap and public metadata endpoints must be reachable before a client has an RA-TLS certificate. `GetTempCaCert` remains in use by guests and by KMS-to-KMS onboarding, which still mint their client certificates from that CA; it returns temp CA private material, so treat it as bootstrap-sensitive.
+The KMS TLS listener verifies client certificates by the attestation they carry rather than by an issuer CA, so it needs no `listeners.default.tls.mutual` section. It still accepts connections without a client certificate, because bootstrap and public metadata endpoints must be reachable before a client has an RA-TLS certificate. Guests and onboarding clients use self-issued certificates. The temporary-CA RPC remains available for old OS images and tokenless legacy onboarding; its public key material authenticates no caller.
 
 App key release and KMS key handover still require verified caller attestation from the RA-TLS client certificate. Certificate signing verifies the CSR signature and embedded attestation before signing.
 
@@ -120,8 +122,8 @@ App key release and KMS key handover still require verified caller attestation f
 The VMM, gateway, and KMS management surfaces must have authentication enabled in production:
 
 - VMM: set `[auth] enabled = true` with `tokens` (or `htpasswd_file`) — this guards the entire VMM HTTP/pRPC/UI surface. Never bind to a non-localhost address without it. Clients send `Authorization: Bearer <token>` or `X-Admin-Token`.
-- Gateway: set `[core.admin] admin_token` (or `htpasswd_file`) and keep `insecure_no_auth = false`. Clients send `Authorization: Bearer <token>` or `X-Admin-Token`.
-- KMS: enable `[core.admin]` with an `auth_token` (or `htpasswd_file`); the admin RPCs are served on a dedicated listener and clients send `Authorization: Bearer <token>` or `X-Admin-Token`. Enabled with no credential denies all admin RPCs (fail-closed).
+- Gateway: set `[listeners.admin] auth_token` (or `htpasswd_file`) and keep `insecure_no_auth = false`. Clients send `Authorization: Bearer <token>` or `X-Admin-Token`.
+- KMS: enable `[listeners.admin]` with an `auth_token` (or `htpasswd_file`); the admin RPCs are served on that dedicated listener and clients send `Authorization: Bearer <token>` or `X-Admin-Token`. Enabled with no credential denies all admin RPCs (fail-closed).
 
 All three share the same HTTP authenticator: bcrypt-only htpasswd (via `htpasswd -B`), constant-time token comparison, and fail-closed behavior.
 
@@ -129,11 +131,11 @@ The VMM RPC is a management interface for trusted operators and front-end servic
 
 ## Keep private material owner-only
 
-Secret-bearing files should be owner-only (`0600`) wherever possible, including app keys, decrypted env files, KMS root keys, gateway WireGuard/TLS keys, and ACME credentials. Preserve restrictive permissions when copying volumes, backing up `/etc/kms/certs`, or moving gateway and certbot state between hosts. Public issue [#606](https://github.com/Dstack-TEE/dstack/issues/606) tracks the remaining low-cost hardening work in dstack-managed file writes.
+Secret-bearing files should be owner-only (`0600`) wherever possible, including app keys, decrypted env files, KMS root keys, gateway WireGuard/TLS keys, and ACME credentials. Preserve restrictive permissions when copying volumes, backing up the KMS `keyring_dir`, or moving gateway and certbot state between hosts. Public issue [#606](https://github.com/Dstack-TEE/dstack/issues/606) tracks the remaining low-cost hardening work in dstack-managed file writes.
 
-## docker logs is public available by default
+## Don't serve docker logs unless you need to
 
-Similarly, to facilitate App observability, docker logs are public by default. You can disable exposing docker logs by setting public_logs=false.
+With public_logs=true, the guest agent serves docker logs to every caller that holds the `guest:logs` scope; see [guest-api-auth.md](../guest-api-auth.md). The field defaults to false, but the VMM web UI, `dstack-cloud` and `dstack deploy` turn it on. Turn it off in the web UI's form or in the `app.json` of `dstack-cloud`. `dstack deploy` has no option for it, so use the web UI or `vmm-cli.py` if docker logs must stay private.
 Example app-compose.json:
 
 ```json
@@ -146,7 +148,7 @@ Example app-compose.json:
 
 ## Don't expose unexpected ports
 
-In dstack CVM, dstack-guest-agent listens on port 8090, allowing public access to basic CVM information.
+In dstack CVM, dstack-guest-agent listens on port 8090. It is not anonymous by default; see [guest-api-auth.md](../guest-api-auth.md) for what the host can grant anonymously.
 
 In docker-compose.yaml, all declared ports will be exposed to the public internet. Do not expose unnecessary ports.
 
@@ -196,10 +198,16 @@ code originated the event name: privileged code inside the CVM can append
 additional measured events after boot.
 
 Policies that trust a named V2 event must therefore also validate ordering and
-the boot boundary. In particular, select the expected claim before
-`boot-mr-done`/`system-ready`, reject duplicate trusted claim names, and replay
-the complete quoted chain. Never accept an arbitrary later event solely because
-its digest matches its supplied pre-image.
+the boot boundary. In particular, replay the complete quoted chain and select
+the expected claim before `system-ready`. Never accept an arbitrary later event
+solely because its digest matches its supplied pre-image.
+
+Before `system-ready`, the guest emits every
+[event name](../tutorials/attestation-verification.md#expected-rtmr3-events) at
+most once, so reject a log that repeats one there. The exception is
+`init-script-hash`, which occurs once per init script: compare the whole list, in
+order. dstack's decoder, which `dstack-verifier` uses, does not make this check
+for you. It takes the first event of a name and refuses only a second `app-epoch`.
 
 V2 is a coordinated upgrade. Upgrade every KMS, gateway, verifier, and other
 relying party before enabling `event_log_version: 2`; older verifiers interpret

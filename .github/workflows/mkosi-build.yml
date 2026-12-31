@@ -5,7 +5,7 @@
 name: Build Guest Images (mkosi)
 
 # Publishing is bound to the tag, not to a workflow input: pushing
-# mkosi-os-v<version> is the only event that creates a GitHub Release. Every
+# os-v<version> is the only event that creates a GitHub Release. Every
 # other trigger builds and reports the hashes without publishing anything, so a
 # dry run can never be mistaken for a release.
 on:
@@ -26,7 +26,7 @@ on:
   # is gated by its own `if`, so an unfiltered push trigger is cheap.
   push:
     branches: [next, 'release/**']
-    tags: ['mkosi-os-v*']
+    tags: ['os-v*']
 
 concurrency:
   group: mkosi-build-${{ github.ref }}
@@ -41,7 +41,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Runs in seconds and covers the whole os/mkosi static contract, so it
       # gates every change rather than waiting for a manual dispatch.
       - name: Check the static contract
@@ -52,7 +54,7 @@ jobs:
     # The full image build takes ~40 minutes, so keep it off the PR path.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/mkosi-os-v')
+      startsWith(github.ref, 'refs/tags/os-v')
     needs: static
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -64,6 +66,9 @@ jobs:
       bare_sha256: ${{ steps.hashes.outputs.bare_sha256 }}
       uki_sha256: ${{ steps.hashes.outputs.uki_sha256 }}
       kernel_devel_sha256: ${{ steps.hashes.outputs.kernel_devel_sha256 }}
+      mrtd: ${{ steps.hashes.outputs.mrtd }}
+      uki_auth: ${{ steps.hashes.outputs.uki_auth }}
+      aws_pcr: ${{ steps.hashes.outputs.aws_pcr }}
 
     steps:
       # GitHub-hosted runners have enough CPU and memory for this build, but
@@ -85,12 +90,13 @@ jobs:
       # and the pinned commit becomes unreachable once the branch is squashed
       # or rebased, which would break the job outright.
       - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python for mkosi
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
 
@@ -222,6 +228,9 @@ jobs:
             echo "bare_sha256=$bare_sha256"
             echo "uki_sha256=$uki_sha256"
             echo "kernel_devel_sha256=$kernel_devel_sha256"
+            echo "mrtd=$mrtd"
+            echo "uki_auth=$uki_auth"
+            echo "aws_pcr=$aws_pcr"
           } >> "$GITHUB_OUTPUT"
 
           # os_image_hash is the value operators need most, so surface it in the
@@ -258,24 +267,11 @@ jobs:
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          {
-            echo "os_image_hash    $os_image_hash"
-            echo "git_revision     $git_revision"
-            echo "tdx_mrtd         $mrtd"
-            echo "gcp_uki_auth     $uki_auth"
-            echo "aws_boot_pcr     $aws_pcr"
-            echo "$bare_sha256  dstack-$version.tar.gz"
-            echo "$uki_sha256  dstack-$version-uki.tar.gz"
-            echo "$kernel_devel_sha256  dstack-$version-kernel-devel.tar.gz"
-          } | tee "$DIST_DIR/image-hashes.txt"
-
       - name: Upload guest images
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mkosi-guest-images
-          path: |
-            ${{ steps.build.outputs.dist_dir }}/dstack-*.tar.gz
-            ${{ steps.build.outputs.dist_dir }}/image-hashes.txt
+          path: ${{ steps.build.outputs.dist_dir }}/dstack-*.tar.gz
           retention-days: 30
           if-no-files-found: error
 
@@ -283,7 +279,7 @@ jobs:
     name: Kernel module builder image
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/mkosi-os-v')
+      startsWith(github.ref, 'refs/tags/os-v')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -293,10 +289,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download guest images
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mkosi-guest-images
           path: dist
@@ -311,34 +309,41 @@ jobs:
             "dist/dstack-$VERSION-kernel-devel.tar.gz" "ghcr.io/$owner/dstack-kernel-builder:$VERSION"
 
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/mkosi-os-v')
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push the builder image
-        if: startsWith(github.ref, 'refs/tags/mkosi-os-v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
         run: docker push "$IMAGE"
 
   release:
     name: Publish release
-    # The tag is the publish decision. Nothing else reaches this job.
-    if: startsWith(github.ref, 'refs/tags/mkosi-os-v')
+    # The tag push is the publish decision. Nothing else reaches this job, not
+    # even a manual dispatch on a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/os-v')
     needs: [build, kernel-builder]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every branch, for the reachability check below.
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Download guest images
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mkosi-guest-images
           path: dist
@@ -349,8 +354,8 @@ jobs:
           OS_IMAGE_HASH: ${{ needs.build.outputs.os_image_hash }}
         run: |
           set -euo pipefail
-          echo "$TAG" | grep -Eq '^mkosi-os-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'
-          version="${TAG#mkosi-os-v}"
+          echo "$TAG" | grep -Eq '^os-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'
+          version="${TAG#os-v}"
           # shellcheck source=/dev/null
           source os/mkosi/versions.env
           if [ "$version" != "$DSTACK_VERSION" ]; then
@@ -378,6 +383,22 @@ jobs:
           # The UKI package is the GCP/AWS delivery path; assert its payload.
           tar -tzf "$uki" | grep -Fx "dstack-$version/disk.raw"
           test "$(tar -xOf "$bare" "dstack-$version/digest.txt")" = "$OS_IMAGE_HASH"
+          # The attestation names the tagged commit, so only attest a commit
+          # that has been merged into next or a release branch.
+          if ! git branch -r --contains "$GITHUB_SHA" --format='%(refname:short)' |
+              grep -Ex 'origin/(next|release/.+)'; then
+            echo "::error::$GITHUB_SHA is not on next or any release/* branch"
+            exit 1
+          fi
+
+      # Attest only after the tag, version and revision are validated.
+      # os_image_hash is sha256(sha256sum.txt), so the attestation can be
+      # checked with `gh attestation verify sha256sum.txt`.
+      - name: Attest os_image_hash
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: dstack-os-${{ needs.build.outputs.version }}
+          subject-digest: sha256:${{ needs.build.outputs.os_image_hash }}
 
       - name: Create the release
         env:
@@ -388,6 +409,9 @@ jobs:
           BARE_SHA256: ${{ needs.build.outputs.bare_sha256 }}
           UKI_SHA256: ${{ needs.build.outputs.uki_sha256 }}
           KERNEL_DEVEL_SHA256: ${{ needs.build.outputs.kernel_devel_sha256 }}
+          MRTD: ${{ needs.build.outputs.mrtd }}
+          UKI_AUTH: ${{ needs.build.outputs.uki_auth }}
+          AWS_PCR: ${{ needs.build.outputs.aws_pcr }}
         run: |
           set -euo pipefail
           {
@@ -400,12 +424,23 @@ jobs:
             echo '| --- | --- |'
             echo "| \`os_image_hash\` | \`$OS_IMAGE_HASH\` |"
             echo "| Git revision | \`$GITHUB_SHA\` |"
+            echo "| TDX \`MRTD\` | \`$MRTD\` |"
+            echo "| GCP \`uki_auth\` | \`$UKI_AUTH\` |"
+            echo "| AWS \`boot_pcr_digest\` | \`$AWS_PCR\` |"
             echo "| \`dstack-$VERSION.tar.gz\` | \`$BARE_SHA256\` |"
             echo "| \`dstack-$VERSION-uki.tar.gz\` | \`$UKI_SHA256\` |"
             echo "| \`dstack-$VERSION-kernel-devel.tar.gz\` | \`$KERNEL_DEVEL_SHA256\` |"
             echo
-            echo "\`image-hashes.txt\` additionally records the TDX \`MRTD\`, the GCP"
-            echo "\`uki_auth\` hash and the AWS \`boot_pcr_digest\` for this image."
+            echo "\`os_image_hash\` is the SHA-256 of \`sha256sum.txt\` and carries a build"
+            echo "provenance attestation. To verify, extract \`dstack-$VERSION.tar.gz\` and, in"
+            echo "\`dstack-$VERSION/\`, run (after \`gh auth login\`):"
+            echo
+            echo '```bash'
+            echo "gh attestation verify sha256sum.txt -R ${GITHUB_REPOSITORY} \\"
+            echo "  --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/mkosi-build.yml \\"
+            echo "  --source-ref refs/tags/$TAG --source-digest $GITHUB_SHA"
+            echo 'sha256sum -c sha256sum.txt'
+            echo '```'
             echo
             echo "To build out-of-tree kernel modules, use"
             echo "\`ghcr.io/dstack-tee/dstack-kernel-builder:$VERSION\`; see"
@@ -415,18 +450,11 @@ jobs:
           # exist. This job never creates one.
           #
           # --prerelease is kept until release maintainers promote a stable
-          # mkosi-built release. os/mkosi is the default backend and Yocto is
-          # deprecated, but dropping the flag is a release decision, not a
-          # backend-status one.
-          #
-          # The title names the product, not the build backend: the tag prefix
-          # only exists to keep this workflow's trigger distinct from the
-          # deprecated Yocto one, and it should not leak into the release listing.
+          # mkosi-built release; dropping the flag is a release decision.
           gh release create "$TAG" \
             "dist/dstack-$VERSION.tar.gz" \
             "dist/dstack-$VERSION-uki.tar.gz" \
             "dist/dstack-$VERSION-kernel-devel.tar.gz" \
-            dist/image-hashes.txt \
             --title "dstack OS v$VERSION" \
             --notes-file release-notes.md \
             --verify-tag \

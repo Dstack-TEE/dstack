@@ -7,6 +7,7 @@
 [![GitHub Stars](https://img.shields.io/github/stars/dstack-tee/dstack?style=flat-square&logo=github)](https://github.com/Dstack-TEE/dstack/stargazers)
 [![License](https://img.shields.io/github/license/dstack-tee/dstack?style=flat-square)](https://github.com/Dstack-TEE/dstack/blob/next/LICENSE)
 [![REUSE status](https://api.reuse.software/badge/github.com/Dstack-TEE/dstack)](https://api.reuse.software/info/github.com/Dstack-TEE/dstack)
+[![Plumber Score](https://score.getplumber.io/github.com/Dstack-TEE/dstack.svg?style=flat-square)](https://score.getplumber.io/github.com/Dstack-TEE/dstack)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Dstack-TEE/dstack)
 [![Telegram](https://img.shields.io/badge/Telegram-2CA5E0?style=flat-square&logo=telegram&logoColor=white)](https://t.me/+UO4bS4jflr45YmUx)
 
@@ -24,12 +25,14 @@ dstack is the open framework for confidential AI — deploy AI applications with
 
 AI providers ask users to trust them with sensitive data. But trust doesn't scale, and trust can't be verified. With dstack, your containers run inside confidential VMs (Intel TDX) with native support for NVIDIA Confidential Computing (H100, Blackwell). Users can cryptographically verify exactly what's running: private AI with your existing Docker workflow.
 
+Critical logic is [formally verified](./docs/security/formal-verification.md) with Lean, TLA+, and Halmos.
+
 ## Supported Platforms
 
 | Platform | Status | Attestation |
 |----------|--------|-------------|
 | **Bare metal TDX** | Available | TDX |
-| **Bare metal AMD SEV-SNP** | Host support; requires an SNP-capable guest image | SEV-SNP |
+| **Bare metal AMD SEV-SNP** | Available | SEV-SNP |
 | **[Phala Cloud](https://cloud.phala.network)** | Available | TDX |
 | **GCP Confidential VMs** | Available | TDX + TPM |
 | **AWS Nitro Enclaves** | Available | NSM |
@@ -90,18 +93,15 @@ docs/    User and operator documentation
 tools/   Standalone development and security tools
 ```
 
-The default and recommended OS backend is mkosi under `os/mkosi/`. The Yocto
-backend under `os/yocto/` is deprecated and kept only to rebuild existing
-images; do not use it for new work. Shared rootfs payload and release assembly
-stay outside the backends so they are not duplicated. See
-[`os/README.md`](./os/README.md).
+The guest OS is built with mkosi under `os/mkosi/`. Shared guest payload,
+patches and release assembly stay outside the backend in `os/common/` and
+`os/image/`. See [`os/README.md`](./os/README.md).
 
 Scripts follow the same ownership boundaries: component-specific helpers stay
 beside their component under `dstack/`; files installed into every guest live
 in `os/common/rootfs/`; backend-neutral image tooling lives in `os/image/`;
-mkosi-only helpers live in `os/mkosi/scripts/` (deprecated Yocto-only helpers
-in `os/yocto/scripts/`); and repository-wide standalone utilities live in
-`tools/`.
+mkosi-only helpers live in `os/mkosi/scripts/`; and repository-wide standalone
+utilities live in `tools/`.
 
 Your container runs inside a Confidential VM, such as Intel TDX or AMD SEV-SNP, with optional GPU isolation via NVIDIA Confidential Computing. The CPU TEE protects application logic; the GPU TEE protects model weights and inference data.
 
@@ -126,6 +126,7 @@ Security docs are linked here so deployers and reviewers can quickly find the tr
 - [Public Security Reports](./docs/security/public-security-reports.md) - public status for security reports and related hardening work
 - [Security Best Practices](./docs/security/security-best-practices.md) - production settings and hardening guidance
 - [Security Audit](./docs/security/dstack-audit.pdf) - third-party audit by zkSecurity
+- [Formal Verification](./docs/security/formal-verification.md) - machine-checked proofs and model checking of key release, key rotation, and governance contracts
 - [Report a Vulnerability](./SECURITY.md) - use GitHub's private security reporting path
 
 Please do not disclose exploitable vulnerabilities in public GitHub issues. Use the private reporting path in [SECURITY.md](./SECURITY.md).
@@ -139,7 +140,7 @@ Apps communicate with the guest agent via HTTP over `/var/run/dstack.sock`. Use 
 | Python | `pip install dstack-sdk` | [README](./sdk/python/README.md) |
 | TypeScript | `npm install @phala/dstack-sdk` | [README](./sdk/js/README.md) |
 | Rust | `cargo add dstack-sdk` | [README](./sdk/rust/README.md) |
-| Go | `go get github.com/Dstack-TEE/dstack/sdk/go` | [README](./sdk/go/README.md) |
+| Go | `go get github.com/Dstack-TEE/dstack/sdk/go/dstack` | [README](./sdk/go/README.md) |
 
 ## Documentation
 
@@ -151,6 +152,7 @@ Apps communicate with the guest agent via HTTP over `/var/run/dstack.sock`. Use 
 **For Operators**
 - [Hardware Enablement](./docs/hardware-enablement.md) - Prepare a TDX or AMD SEV-SNP host
 - [AMD SEV-SNP](./docs/amd-sev-snp.md) - Image, attestation, and key-release requirements
+- [TDX Hardware Key Provider](./docs/tdx-seal-key-provider.md) - Recover a CVM's keys from TDX sealing without a KMS
 - [Self-hosted Quick Onboarding](./docs/onboarding.md) - First app on one host
 - [Build the Guest OS](./docs/building-guest-os.md) - Build and verify bootable images from source
 - [Deployment](./docs/deployment.md) - Self-hosting on TDX or AMD SEV-SNP hardware
@@ -161,6 +163,7 @@ Apps communicate with the guest agent via HTTP over `/var/run/dstack.sock`. Use 
 **Reference**
 - [Guest Agent API v1](./docs/guest-api-v1.md) - Key derivation, signature chains, and the versioned guest API
 - [Guest Agent API v0](./docs/guest-api-v0.md) - The frozen legacy surface, for clients that still speak the unversioned API
+- [Guest Agent API access control](./docs/guest-api-auth.md) - Scopes, tokens, and anonymous access on port 8090
 - [App Compose Format](./docs/normalized-app-compose.md) - Compose file specification
 - [Intel TDX Attestation](./docs/attestation-tdx.md) - Measurement and runtime-event verification
 - [Native TEE Interfaces](./docs/native-tee-interfaces.md) - Advanced compatibility with Linux TEE devices and configfs-tsm
@@ -203,7 +206,7 @@ Minimal. Intel TDX adds ~2-5% overhead for CPU workloads. NVIDIA Confidential Co
 <details>
 <summary><strong>Is this production-ready?</strong></summary>
 
-Yes. dstack powers production AI infrastructure at [OpenRouter](https://openrouter.ai/provider/phala) and [NEAR AI](https://x.com/ilblackdragon/status/1962920246148268235). The framework has been [audited by zkSecurity](./docs/security/dstack-audit.pdf) and is a Linux Foundation Confidential Computing Consortium project.
+Yes. dstack powers production AI infrastructure at [OpenRouter](https://openrouter.ai/provider/phala) and [NEAR AI](https://x.com/ilblackdragon/status/1962920246148268235). The framework has been [audited by zkSecurity](./docs/security/dstack-audit.pdf), with its critical logic [formally verified](./docs/security/formal-verification.md), and is a Linux Foundation Confidential Computing Consortium project.
 
 </details>
 
@@ -219,7 +222,7 @@ Yes. dstack runs on supported TEE-capable servers, including Intel TDX-capable h
 
 - **GCP**: Intel TDX (Confidential VMs)
 - **AWS**: Nitro Enclaves (NSM attestation)
-- **Bare metal**: Intel TDX (4th/5th Gen Xeon) and AMD SEV-SNP on supported dstack OS images. Intel TDX is the production path; AMD SEV-SNP is new and experimental.
+- **Bare metal**: Intel TDX (4th/5th Gen Xeon) and AMD SEV-SNP (Milan, Genoa, Turin) with dstack OS 0.6.6 or later
 - **GPUs**: NVIDIA Confidential Computing (H100, Blackwell)
 
 </details>

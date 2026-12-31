@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: © 2026 Phala Network <dstack@phala.network>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Weekly version updates, one grouped PR per directory for minor and patch
+# bumps; major bumps arrive as their own PRs. The cooldown keeps freshly
+# published releases out for a week. Security updates bypass both.
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directories: ["/dstack", "/sdk/rust"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: gomod
+    directories: ["/sdk/go", "/sdk/go/*"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      gomod:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: bun
+    directories: ["/sdk/js", "/dstack/kms/auth-eth"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      bun:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: npm
+    directories: ["/dstack/vmm/ui", "/sdk/verifier-wasm"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: pip
+    directories: ["/sdk/python", "/dstack/vmm", "/dstack/python/ct_monitor"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      pip:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        update-types: ["minor", "patch"]

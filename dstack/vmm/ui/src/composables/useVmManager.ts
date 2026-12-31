@@ -4,6 +4,7 @@
 declare const Vue: any;
 const { ref, computed, watch, onMounted } = Vue;
 import type { vmm as VmmTypes } from '../proto/vmm_rpc';
+import { allowedEnvsOf, encryptEnvPayload, specEntries } from '../lib/envEncryption';
 
 // Types based on Rust definitions
 type VmConfiguration = VmmTypes.IVmConfiguration;
@@ -59,6 +60,19 @@ function annotationsText(annotations: Record<string, string> | null | undefined)
     .join('\n');
 }
 
+/** The app epoch pin typed in a form: empty means none. */
+function parseAppEpoch(text: string): number | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const epoch = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || epoch > 0xffffffff) throw new Error('app epoch must be a uint32');
+  return epoch;
+}
+
+function appEpochText(epoch: number | null | undefined): string {
+  return epoch == null ? '' : String(epoch);
+}
+
 function initScriptList(initScript: string | string[] | undefined): string[] {
   const scripts = Array.isArray(initScript)
     ? [...initScript]
@@ -77,7 +91,7 @@ function compatibleInitScripts(initScripts: string[]): string | string[] | undef
   return scripts.length === 0 ? undefined : scripts.length === 1 ? scripts[0] : scripts;
 }
 
-type KeyProviderKind = 'none' | 'kms' | 'local' | 'tpm';
+type KeyProviderKind = 'none' | 'kms' | 'local' | 'tpm' | 'sev-snp' | 'tdx-seal';
 type RequirementPlatform =
   | 'dstack-tdx'
   | 'dstack-gcp-tdx'
@@ -124,6 +138,7 @@ type VmListItem = {
 type EncryptedEnvEntry = {
   key: string;
   value: string;
+  spec?: string;
 };
 
 type PortFormEntry = {
@@ -191,6 +206,8 @@ type VmFormState = {
   networks: NetworkFormEntry[];
   user_config: string;
   annotations: string;
+  launch_ticket: string;
+  app_epoch: string;
   kms_urls: string[];
   gateway_urls: string[];
   stopped: boolean;
@@ -222,6 +239,8 @@ type UpdateDialogState = {
   updateNetworking: boolean;
   networks: NetworkFormEntry[];
   user_config: string;
+  launch_ticket: string;
+  app_epoch: string;
 };
 
 type CloneConfigDialogState = {
@@ -284,6 +303,8 @@ function createVmFormState(preLaunchScript: string): VmFormState {
     networks: [],
     user_config: '',
     annotations: '',
+    launch_ticket: '',
+    app_epoch: '',
     kms_urls: [],
     gateway_urls: [],
     stopped: false,
@@ -317,6 +338,8 @@ function createUpdateDialogState(): UpdateDialogState {
     updateNetworking: false,
     networks: [],
     user_config: '',
+    launch_ticket: '',
+    app_epoch: '',
   };
 }
 
@@ -379,7 +402,7 @@ fi
 
   const vmForm: Ref<VmFormState> = ref(createVmFormState(preLaunchScript));
 
-  const availableImages = ref([] as Array<{ name: string; version?: string }>);
+  const availableImages = ref([] as Array<{ name: string; version?: string; sealed_env?: boolean; app_epoch_pin?: boolean }>);
   const availableGpus = ref([] as Array<any>);
   const availableGpuProducts = ref([] as Array<any>);
   const allowAttachAllGpus = ref(false);
@@ -643,6 +666,7 @@ type CreateVmPayloadSource = {
     disk_size: number;
     ports: PortFormEntry[];
     encrypted_env?: Uint8Array;
+    sealed_env?: Uint8Array;
     app_id?: string | null;
     user_config?: string;
   hugepages?: boolean;
@@ -656,6 +680,8 @@ type CreateVmPayloadSource = {
     gateway_urls?: string[];
     stopped?: boolean;
     annotations?: Record<string, string>;
+    launch_ticket?: string;
+    app_epoch?: number;
   };
 
   function buildCreateVmPayload(source: CreateVmPayloadSource): VmmTypes.IVmConfiguration {
@@ -670,6 +696,7 @@ type CreateVmPayloadSource = {
       disk_size: Math.max(0, Number(source.disk_size) || 0),
       ports: normalizedPorts,
       encrypted_env: source.encrypted_env,
+      sealed_env: source.sealed_env,
       app_id: source.app_id || undefined,
       user_config: source.user_config || '',
       hugepages: !!source.hugepages,
@@ -684,6 +711,8 @@ type CreateVmPayloadSource = {
       gateway_urls: source.gateway_urls?.filter((url) => url && url.trim().length) ?? [],
       stopped: !!source.stopped,
       annotations: source.annotations ?? {},
+      launch_ticket: source.launch_ticket?.trim() || undefined,
+      app_epoch: source.app_epoch,
     };
   }
 
@@ -872,6 +901,13 @@ type CreateVmPayloadSource = {
     return image?.version;
   };
 
+  const supportsSealedEnv = (imageName: string) =>
+    availableImages.value.find((img) => img.name === imageName)?.sealed_env ?? false;
+
+  // A VMM predating pins reports no image supporting them, so it is never sent one it would drop.
+  const supportsAppEpochPin = (imageName: string) =>
+    availableImages.value.find((img) => img.name === imageName)?.app_epoch_pin ?? false;
+
   // Mirror of dstack-types::version::Version::parse. The prerelease/build
   // suffix is stripped at the first '-' or '+', then major.minor[.patch] are
   // read as decimal integers with patch defaulting to 0. So 0.6.1, 0.6.1-rc1,
@@ -1001,7 +1037,7 @@ type CreateVmPayloadSource = {
       key_provider_id: vmForm.value.key_provider === 'kms' || vmForm.value.key_provider === 'local'
         ? vmForm.value.key_provider_id
         : '',
-      allowed_envs: vmForm.value.encryptedEnvs.map((env) => env.key),
+      allowed_envs: allowedEnvsOf(vmForm.value.encryptedEnvs),
       no_instance_id: !vmForm.value.gateway_enabled,
       secure_time: false,
       storage_discard: vmForm.value.storage_discard,
@@ -1041,7 +1077,7 @@ type CreateVmPayloadSource = {
       appCompose.event_log_version = vmForm.value.event_log_version;
     }
 
-    const launchToken = vmForm.value.encryptedEnvs.find((env) => env.key === 'APP_LAUNCH_TOKEN');
+    const launchToken = vmForm.value.encryptedEnvs.find((env) => env.key === 'APP_LAUNCH_TOKEN' && env.value);
     if (launchToken) {
       appCompose.launch_token_hash = await calcComposeHash(launchToken.value);
     }
@@ -1068,10 +1104,10 @@ type CreateVmPayloadSource = {
       appCompose.manifest_version = targetManifestVersion;
     }
     if (updateDialog.value.resetSecrets) {
-      // Update allowed_envs with the new environment variable keys
-      appCompose.allowed_envs = updateDialog.value.encryptedEnvs.map(env => env.key);
+      // Update allowed_envs with the new environment variable keys and value specs
+      appCompose.allowed_envs = allowedEnvsOf(updateDialog.value.encryptedEnvs);
 
-      const launchToken = updateDialog.value.encryptedEnvs.find((env) => env.key === 'APP_LAUNCH_TOKEN');
+      const launchToken = updateDialog.value.encryptedEnvs.find((env) => env.key === 'APP_LAUNCH_TOKEN' && env.value);
       if (launchToken) {
         appCompose.launch_token_hash = await calcComposeHash(launchToken.value);
       }
@@ -1112,6 +1148,16 @@ type CreateVmPayloadSource = {
       }
     },
     { deep: true },
+  );
+
+  // Show the value specs of the current compose so they can be kept, edited or removed.
+  watch(
+    () => updateDialog.value.resetSecrets,
+    (resetSecrets) => {
+      if (resetSecrets && updateDialog.value.encryptedEnvs.length === 0) {
+        updateDialog.value.encryptedEnvs = specEntries(updateDialog.value.vm?.appCompose?.allowed_envs || []);
+      }
+    },
   );
 
   watch(
@@ -1155,6 +1201,8 @@ type CreateVmPayloadSource = {
     vmForm.value.disk_prealloc = '';
     // And a clone's annotations are parameters for that VM's host tooling.
     vmForm.value.annotations = '';
+    // And a clone's app epoch pin would otherwise pin the new VM to it.
+    vmForm.value.app_epoch = '';
     vmForm.value.swapValue = 0;
     vmForm.value.swapUnit = 'GB';
     vmForm.value.swap_size = 0;
@@ -1196,6 +1244,8 @@ type CreateVmPayloadSource = {
       updateNetworking: false,
       networks: cloneNetworks(config),
       user_config: config.user_config || '',
+      launch_ticket: '',
+      app_epoch: appEpochText(config.app_epoch),
     };
   }
 
@@ -1220,9 +1270,14 @@ type CreateVmPayloadSource = {
     return composeHash.slice(0, 40);
   }
 
-  async function encryptEnv(envs: EncryptedEnvEntry[], kmsEnabled: boolean, appId: string | null) {
+  async function encryptEnv(
+    envs: EncryptedEnvEntry[],
+    kmsEnabled: boolean,
+    appId: string | null,
+    appEpoch: number | undefined,
+  ) {
     if (!kmsEnabled || envs.length === 0) {
-      return undefined;
+      return {};
     }
     let appIdToUse = appId;
     if (!appIdToUse) {
@@ -1230,8 +1285,9 @@ type CreateVmPayloadSource = {
       appIdToUse = await calcAppId(appCompose);
     }
     const keyBytes = hexToBytes(appIdToUse);
-    const response = await vmmRpc.getAppEnvEncryptPubKey({ app_id: keyBytes });
-    return encryptEnvWithKey(envs, response.public_key);
+    return encryptEnvPayload(
+      vmmRpc, envs, keyBytes, encryptEnvWithKey, supportsSealedEnv(vmForm.value.image), appEpoch,
+    );
   }
 
   async function encryptEnvWithKey(envs: EncryptedEnvEntry[], publicKeyBytes: Uint8Array) {
@@ -1268,10 +1324,15 @@ type CreateVmPayloadSource = {
     try {
       vmForm.value.memory = convertMemoryToMB(vmForm.value.memoryValue, vmForm.value.memoryUnit);
       const composeFile = await makeAppComposeFile();
+      // The field is hidden for other key providers and images; ignore what it still holds.
+      const appEpoch = vmForm.value.key_provider === 'kms' && supportsAppEpochPin(vmForm.value.image)
+        ? parseAppEpoch(vmForm.value.app_epoch)
+        : undefined;
       const encryptedEnv = await encryptEnv(
         vmForm.value.encryptedEnvs,
         vmForm.value.key_provider === 'kms',
         vmForm.value.app_id,
+        appEpoch,
       );
       const payload = buildCreateVmPayload({
         name: vmForm.value.name,
@@ -1281,7 +1342,7 @@ type CreateVmPayloadSource = {
         memory: vmForm.value.memory,
         disk_size: vmForm.value.disk_size,
         ports: vmForm.value.ports,
-        encrypted_env: encryptedEnv || undefined,
+        ...encryptedEnv,
         app_id: vmForm.value.app_id || undefined,
         user_config: vmForm.value.user_config,
         hugepages: vmForm.value.hugepages,
@@ -1295,6 +1356,8 @@ type CreateVmPayloadSource = {
         gateway_urls: vmForm.value.gateway_urls,
         stopped: vmForm.value.stopped,
         annotations: parseAnnotations(vmForm.value.annotations),
+        launch_ticket: vmForm.value.launch_ticket,
+        app_epoch: appEpoch,
       });
 
       await vmmRpc.createVm(payload);
@@ -1362,15 +1425,28 @@ type CreateVmPayloadSource = {
 
       const composeWasExplicitlyUpdated = updateDialog.value.updateCompose;
       let composeNeedsUpdate = composeWasExplicitlyUpdated;
-      let encryptedEnvPayload;
+      // Hidden for an image without pins, where the field is left as it was.
+      const pinSupported = supportsAppEpochPin(updated.image);
+      const appEpoch = pinSupported ? parseAppEpoch(updated.app_epoch) : undefined;
+      if (pinSupported && appEpoch !== (original.app_epoch ?? undefined)) {
+        body.update_app_epoch = true;
+        body.app_epoch = appEpoch;
+      }
+      let encryptedEnvPayload = {};
       if (updateDialog.value.resetSecrets) {
-        const keyResponse = await vmmRpc.getAppEnvEncryptPubKey({ app_id: hexToBytes(vm.app_id || '') });
-        encryptedEnvPayload = await encryptEnvWithKey(updateDialog.value.encryptedEnvs, keyResponse.public_key);
+        encryptedEnvPayload = await encryptEnvPayload(
+          vmmRpc, updateDialog.value.encryptedEnvs, hexToBytes(vm.app_id || ''), encryptEnvWithKey,
+          supportsSealedEnv(updated.image), appEpoch,
+        );
         composeNeedsUpdate = true;
       }
       body.compose_file = composeNeedsUpdate ? await makeUpdateComposeFile() : undefined;
-      body.encrypted_env = encryptedEnvPayload;
+      Object.assign(body, encryptedEnvPayload);
       body.user_config = updated.user_config;
+      // The VMM never returns the ticket, so only a new one is sent.
+      if (updated.launch_ticket.trim()) {
+        body.launch_ticket = updated.launch_ticket.trim();
+      }
       body.update_ports = true;
       body.ports = normalizePorts(updated.ports);
       body.gpus = updateDialog.value.updateGpuConfig ? configGpu(updated, true) : undefined;
@@ -1451,6 +1527,9 @@ type CreateVmPayloadSource = {
       simulated_tee: config.simulated_tee || '',
       user_config: config.user_config || '',
       annotations: annotationsText(config.annotations),
+      // A clone is a new deployment and needs its own ticket.
+      launch_ticket: '',
+      app_epoch: appEpochText(config.app_epoch),
       stopped: !!config.stopped,
       event_log_version: theVm.appCompose?.event_log_version || 1,
     };
@@ -1957,6 +2036,7 @@ type CreateVmPayloadSource = {
     bytesToMB,
     vmStatus,
     kmsEnabled,
+    supportsAppEpochPin,
     gatewayEnabled,
     goToPage,
     nextPage,

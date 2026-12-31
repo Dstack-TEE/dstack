@@ -6,16 +6,6 @@ image. You do **not** need to build an image for normal self-hosted onboarding:
 `dstackup install` downloads and verifies a published guest-OS release by
 default.
 
-> [!IMPORTANT]
-> **mkosi is the default and recommended OS backend.** The Yocto backend under
-> `os/yocto/` is **deprecated**. It remains only so existing Yocto images can
-> still be rebuilt. Do not use it for new images, new features, or release
-> work. See [Deprecated: Yocto backend](#deprecated-yocto-backend).
->
-> The mkosi build still reads some patches, units, and scripts from
-> `os/yocto/`, so that directory must not be deleted yet; see
-> [`../os/README.md`](../os/README.md).
-
 ## What the build produces
 
 The default `prod` build produces:
@@ -105,8 +95,7 @@ The bare-metal archive includes the kernel, initramfs, OVMF firmware,
 partitioned dm-verity rootfs, platform measurement CBOR files,
 `sha256sum.txt`, `digest.txt`, and `metadata.json`. The UKI archive
 includes the bootable `disk.raw` plus its identity and measurement files. The
-kernel-devel archive is the build tree for out-of-tree modules; it is not part
-of the image identity (see below).
+kernel-devel archive holds the build trees for out-of-tree modules (see below).
 
 Inspect and verify an archive with:
 
@@ -117,6 +106,23 @@ tar -xzf os/mkosi/repro-build/build/out/prod/dstack-<version>.tar.gz \
 cd /tmp/dstack-image/dstack-<version>
 sha256sum -c sha256sum.txt
 test "$(sha256sum sha256sum.txt | awk '{print $1}')" = "$(cat digest.txt)"
+```
+
+`os_image_hash` is that SHA-256 of `sha256sum.txt`: compare the output of
+`sha256sum sha256sum.txt` with the value registered on chain. Releases tagged
+`os-v<version>` (0.6.8 and later) also attest it with GitHub build
+provenance; the earlier `mkosi-os-v` releases have no attestation. The release
+workflow attests only a tagged commit that is on `next` or a `release/*`
+branch. After `gh auth login`, in the extracted
+`dstack-<version>/` directory, check that the release workflow built
+`sha256sum.txt` from the tagged commit, then that the image files match it:
+
+```bash
+gh attestation verify sha256sum.txt -R Dstack-TEE/dstack \
+  --signer-workflow Dstack-TEE/dstack/.github/workflows/mkosi-build.yml \
+  --source-ref refs/tags/os-v<version> \
+  --source-digest <git revision from the release notes>
+sha256sum -c sha256sum.txt
 ```
 
 ## Build both production and development flavors
@@ -130,15 +136,47 @@ FLAVORS="prod dev" ./os/mkosi/repro-build/repro-build.sh
 The development archive is written to `out/dev/dstack-dev-<version>.tar.gz`
 and records `"is_dev": true` in `metadata.json`.
 
+### Debug kernel
+
+`FLAVORS="dev-debug"` builds the development image with KASAN, lockdep
+(`PROVE_LOCKING`), `DEBUG_ATOMIC_SLEEP` and `DEBUG_LIST` enabled, for testing
+kernel modules. The archive is
+`out/dev-debug/dstack-dev-debug-<version>.tar.gz`. This kernel is much slower
+than the regular one.
+
+lockdep makes `mutex_lock()` a GPL-only symbol, so this image has no ZFS
+module. Set `"storage_fs": "ext4"` in `app-compose.json`, because the data disk
+defaults to ZFS.
+
+lockdep stops after its first report, and starting a GPU container triggers one
+in the NVIDIA driver (`nv_system_pm_lock`). To test a GPU module with lockdep,
+run the workload directly in the guest and check that `debug_locks` in
+`/proc/lockdep_stats` is still 1.
+
+The published `dstack-kernel-builder:<version>` image has the production kernel's
+build tree, so modules built with it have no KASAN instrumentation and may not
+match this kernel's lock layouts. Build against the guest's
+`/lib/modules/$(uname -r)/build` instead, or pass
+`out/dev-debug/dstack-dev-debug-<version>-kernel-devel.tar.gz` to
+`os/image/kernel-builder/build.sh` (see
+[below](#kernel-headers-for-out-of-tree-modules)).
+
 ## Kernel headers for out-of-tree modules
 
-Each release publishes the guest kernel's build tree for building out-of-tree
-modules:
+The guest rootfs ships the kernel's build tree at
+`/usr/src/linux-headers-<release>`, linked from
+`/lib/modules/<release>/build`, so tools that compile against the running
+kernel (for example eBPF tooling) find it at the usual Debian location when it
+is bind-mounted into a container. Beside it, `/usr/src/nvidia-<driver>` holds
+the interface headers and `Module.symvers` of the NVIDIA open modules the image
+loads, in the open-gpu-kernel-modules layout, for modules that call into
+`nvidia.ko`. Both trees are also published for building out-of-tree modules
+outside the CVM:
 
-- `dstack-<version>-kernel-devel.tar.gz`, the exported build tree, and
-- `ghcr.io/dstack-tee/dstack-kernel-builder:<version>`, the same tree plus a
+- `dstack-<version>-kernel-devel.tar.gz`, the exported trees, and
+- `ghcr.io/dstack-tee/dstack-kernel-builder:<version>`, the same trees plus a
   compiler from the pinned Debian snapshot the kernel was built with, with
-  `KDIR` set.
+  `KDIR` and `NVIDIA_HEADERS` set.
 
 ```dockerfile
 FROM ghcr.io/dstack-tee/dstack-kernel-builder:<version> AS kmod
@@ -149,11 +187,16 @@ FROM alpine
 COPY --from=kmod /src/mymod.ko /opt/
 ```
 
+A module that calls into `nvidia.ko` also takes its include directories from
+`$NVIDIA_HEADERS` and passes
+`KBUILD_EXTRA_SYMBOLS=$NVIDIA_HEADERS/kernel-open/Module.symvers`, without which
+modpost rejects its references to the driver's symbols.
+
 To build the image locally from a release archive, run
 `os/image/kernel-builder/build.sh <kernel-devel.tar.gz> <image-ref>`.
 
-Neither artifact is part of `sha256sum.txt`, so they do not affect
-`os_image_hash`. A module loaded by an application (which needs
+The in-image trees are part of the dm-verity rootfs and therefore of
+`os_image_hash`; the two release artifacts are not in `sha256sum.txt`. A module loaded by an application (which needs
 `CAP_SYS_MODULE`) is covered by the container image digest and therefore the
 compose hash, but it is not measured separately and dstack does not enforce
 module signatures.
@@ -227,27 +270,3 @@ os/mkosi/build/
 They are ignored by Git (or live outside the checkout) and can be removed when
 no build is running. Copy the release archives elsewhere first if you need
 them.
-
-## Deprecated: Yocto backend
-
-> [!WARNING]
-> The Yocto backend is deprecated and will be removed. Do not use it for new
-> images or releases, and do not add features to it. Every build entrypoint
-> prints a deprecation warning. Files under `os/yocto/` that the mkosi build
-> still reads remain live inputs of the default image until they are moved.
-
-The Yocto backend is kept only so existing Yocto-built images can still be
-rebuilt and verified. Its entrypoints have moved to explicitly named targets:
-
-| Deprecated command | Replacement |
-|--------------------|-------------|
-| `make os-image-yocto` | `make os-image` |
-| `make os-repro-check-yocto` | `make os-repro-check` |
-| `make os-yocto` / `./os/build.sh --backend yocto` | `make os` / `./os/build.sh` |
-| `make os-deps` | not needed; mkosi uses no submodules |
-
-`make os-image-yocto` initializes the eight Yocto dependency submodules and runs
-`os/yocto/repro-build/repro-build.sh -n` in its pinned Ubuntu builder container.
-Archives are written to `os/yocto/repro-build/dist/`; use
-`RELEASE_FLAVORS="prod dev"` to build both flavors. See
-[`../os/yocto/README.md`](../os/yocto/README.md) for the remaining details.

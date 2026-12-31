@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
     io::Write as _,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::Deref,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,35 +15,38 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use dstack_attest::{default_verifier, emit_runtime_event, set_runtime_event_version};
 use dstack_kms_rpc as rpc;
 use dstack_types::{
     gpu_policy_hash,
     shared_filenames::{
         APP_COMPOSE, APP_KEYS, DECRYPTED_ENV, DECRYPTED_ENV_JSON, ENCRYPTED_ENV,
-        HOST_SHARED_DIR_NAME, INSTANCE_INFO, SYS_CONFIG, USER_CONFIG,
+        HOST_SHARED_DIR_NAME, INSTANCE_INFO, SEALED_ENV, SYS_CONFIG, USER_CONFIG,
     },
-    GpuPolicy, KeyProvider, KeyProviderInfo, GPU_ATTESTATION_OUTPUT,
+    GpuPolicy, InstanceInfo, KeyProvider, KeyProviderInfo, GPU_ATTESTATION_OUTPUT,
+    PPCIE_ATTESTATION_OUTPUT,
 };
 use fs_err as fs;
-use luks2::{
-    LuksAf, LuksConfig, LuksDigest, LuksHeader, LuksJson, LuksKdf, LuksKeyslot, LuksSegment,
-    LuksSegmentSize,
+use luks::{
+    is_luks_header_area_blank, load_luks_header, luks_format_command, sync_luks_epochs,
+    write_luks_epochs,
 };
 use ra_rpc::{
-    client::{CertInfo, RaClient, RaClientConfig},
+    client::{RaClient, RaClientConfig},
     Attestation,
 };
 use ra_tls::{
     attestation::{detect_tee_variant, AttestationVerifier, QuoteContentType, TeeVariant},
-    cert::{generate_ra_cert, CertConfigV2, CertSigningRequestV2, Csr},
+    cert::{generate_self_signed_ra_cert, CertConfigV2, CertSigningRequestV2, Csr},
+    traits::CertExt,
 };
 use rand::Rng as _;
 use safe_write::{safe_write, safe_write_with_mode};
 use scopeguard::defer;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use crate::{
     cmd_show_mrs,
@@ -54,14 +58,15 @@ use crate::{
         deserialize_json_file, sha256, sha256_file, AppCompose, AppKeys, KeyProviderKind, SysConfig,
     },
 };
-use cert_client::{validate_kms_rpc_cert, CertRequestClient};
+use cert_client::{request_app_keys, CertRequestClient};
 use cmd_lib::run_fun as cmd;
+use dstack_api_auth::jwt;
 use dstack_gateway_rpc::{
-    gateway_client::GatewayClient, PortAttrs as RpcPortAttrs, PortPolicy as RpcPortPolicy,
-    RegisterCvmRequest, RegisterCvmResponse, WireGuardPeer,
+    gateway_client::GatewayClient, wg_key_proof, InfoResponse, PortAttrs as RpcPortAttrs,
+    PortPolicy as RpcPortPolicy, RegisterCvmRequest, RegisterCvmResponse, WgKeyProof,
+    WireGuardPeer,
 };
 use ra_tls::rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
-use serde_human_bytes as hex_bytes;
 use serde_json::Value;
 use tpm_attest::{self as tpm, TpmContext};
 
@@ -93,6 +98,14 @@ async fn sign_cert_request(
 }
 
 mod config_id_verifier;
+mod luks;
+mod sealed_env;
+mod snp;
+mod tdx_seal;
+
+#[cfg(test)]
+use sealed_env::seal_env;
+use sealed_env::{env_crypt_key, seal_env_at_epochs, sealed_env_info_at_epochs, SealedEnv};
 
 #[derive(clap::Parser)]
 /// Prepare full disk encryption
@@ -117,16 +130,6 @@ pub struct GatewayRefreshArgs {
     /// Force reconfiguration even if config unchanged
     #[arg(long)]
     force: bool,
-}
-
-#[derive(Deserialize, Serialize, Clone, Default)]
-struct InstanceInfo {
-    #[serde(with = "hex_bytes", default)]
-    instance_id_seed: Vec<u8>,
-    #[serde(with = "hex_bytes", default)]
-    instance_id: Vec<u8>,
-    #[serde(with = "hex_bytes", default)]
-    app_id: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -163,9 +166,7 @@ struct DstackOptions {
     storage_discard: bool,
 }
 
-fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
-    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
-
+fn parse_dstack_cmdline(cmdline: &str) -> Result<DstackOptions> {
     let mut options = DstackOptions {
         storage_encrypted: true, // Default to encryption enabled
         storage_fs: FsType::Zfs, // Default to ZFS
@@ -185,7 +186,12 @@ fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
             options.storage_fs = value.parse().context("Failed to parse dstack.storage_fs")?;
         }
     }
+    Ok(options)
+}
 
+fn parse_dstack_options(shared: &HostShared) -> Result<DstackOptions> {
+    let cmdline = fs::read_to_string("/proc/cmdline").context("Failed to read /proc/cmdline")?;
+    let mut options = parse_dstack_cmdline(&cmdline)?;
     if let Some(fs) = &shared.app_compose.storage_fs {
         options.storage_fs = fs.parse().context("Failed to parse storage_fs")?;
     }
@@ -226,6 +232,10 @@ impl HostShareDir {
         self.base_dir.join(ENCRYPTED_ENV)
     }
 
+    fn sealed_env_file(&self) -> PathBuf {
+        self.base_dir.join(SEALED_ENV)
+    }
+
     fn sys_config_file(&self) -> PathBuf {
         self.base_dir.join(SYS_CONFIG)
     }
@@ -239,11 +249,34 @@ impl HostShareDir {
     }
 }
 
+fn env_file_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => bail!("env {} is not a regular file", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to inspect env {}", path.display()))
+        }
+    }
+}
+
+fn read_optional_env(path: &Path) -> Result<Option<Vec<u8>>> {
+    if !env_file_exists(path)? {
+        return Ok(None);
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read env {}", path.display())),
+    }
+}
+
 struct HostShared {
     dir: HostShareDir,
     sys_config: SysConfig,
     app_compose: AppCompose,
     encrypted_env: Vec<u8>,
+    sealed_env: Option<Vec<u8>>,
     instance_info: InstanceInfo,
 }
 
@@ -253,29 +286,44 @@ impl HostShared {
         let sys_config = deserialize_json_file(host_shared_dir.sys_config_file())?;
         let app_compose = deserialize_json_file(host_shared_dir.app_compose_file())?;
         let instance_info_file = host_shared_dir.instance_info_file();
-        let instance_info = if instance_info_file.exists() {
+        let instance_info = if fs::exists(&instance_info_file)? {
             deserialize_json_file(instance_info_file)?
         } else {
             InstanceInfo::default()
         };
-        let encrypted_env = fs::read(host_shared_dir.encrypted_env_file()).unwrap_or_default();
+        let sealed_env = read_optional_env(&host_shared_dir.sealed_env_file())?;
+        let encrypted_env = if sealed_env.is_some() {
+            Vec::new()
+        } else {
+            read_optional_env(&host_shared_dir.encrypted_env_file())?.unwrap_or_default()
+        };
         Ok(Self {
             dir: host_shared_dir.clone(),
             sys_config,
             app_compose,
             encrypted_env,
+            sealed_env,
             instance_info,
         })
     }
 
     fn copy(host_shared_dir: &Path, host_shared_copy_dir: &Path) -> Result<HostShared> {
+        info!("Mounting host-shared");
+        mount_host_shared(host_shared_dir)?;
+        Self::copy_files(host_shared_dir, host_shared_copy_dir)?;
+        info!("Unmounting host-shared");
+        unmount_host_shared(host_shared_dir)?;
+        HostShared::load(host_shared_copy_dir)
+    }
+
+    fn copy_files(host_shared_dir: &Path, host_shared_copy_dir: &Path) -> Result<()> {
         const SZ_1KB: u64 = 1024;
         const SZ_1MB: u64 = 1024 * SZ_1KB;
 
         let copy = |src: &str, max_size: u64, ignore_missing: bool| -> Result<()> {
             let src_path = host_shared_dir.join(src);
             let dst_path = host_shared_copy_dir.join(src);
-            if !src_path.exists() {
+            if !fs::exists(&src_path)? {
                 if ignore_missing {
                     return Ok(());
                 }
@@ -302,9 +350,6 @@ impl HostShared {
             }
             Ok(())
         };
-        info!("Mounting host-shared");
-        mount_host_shared(host_shared_dir)?;
-
         cmd! {
             mkdir -p $host_shared_copy_dir;
             info "Copying host-shared files";
@@ -312,11 +357,18 @@ impl HostShared {
         copy(APP_COMPOSE, SZ_1MB * 50, false)?;
         copy(SYS_CONFIG, SZ_1KB * 32, false)?;
         copy(INSTANCE_INFO, SZ_1KB * 10, true)?;
-        copy(ENCRYPTED_ENV, SZ_1KB * 256, true)?;
+        if env_file_exists(&host_shared_dir.join(SEALED_ENV))? {
+            copy(SEALED_ENV, SZ_1KB * 384, false)?;
+        } else {
+            match fs::remove_file(host_shared_copy_dir.join(SEALED_ENV)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("failed to remove stale sealed env copy"),
+            }
+            copy(ENCRYPTED_ENV, SZ_1KB * 256, true)?;
+        }
         copy(USER_CONFIG, SZ_1MB * 50, true)?;
-        info!("Unmounting host-shared");
-        unmount_host_shared(host_shared_dir)?;
-        HostShared::load(host_shared_copy_dir)
+        Ok(())
     }
 }
 
@@ -477,6 +529,53 @@ fn wireguard_endpoint_hosts(config: &str) -> Result<Vec<String>> {
         .collect()
 }
 
+/// The packet filters that take a WireGuard endpoint host as a source. A name
+/// goes to both, because `wg` may pick an address of either family for it.
+fn wireguard_endpoint_filters(host: &str) -> &'static [&'static str] {
+    match host.parse() {
+        Ok(IpAddr::V4(_)) => &["iptables"],
+        Ok(IpAddr::V6(_)) => &["ip6tables"],
+        Err(_) => &["iptables", "ip6tables"],
+    }
+}
+
+// The gateway's WireGuard fields are rendered into a wg-quick config, and
+// wg-quick runs its `PreUp`/`PostUp` hooks as root. Accept only values that
+// cannot carry config syntax, so the gateway cannot inject lines.
+fn parse_wg_ip(ip: &str) -> Result<Ipv4Addr> {
+    ip.parse()
+        .with_context(|| format!("invalid WireGuard address: {ip:?}"))
+}
+
+fn parse_wg_public_key(key: &str) -> Result<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let decoded = STANDARD
+        .decode(key)
+        .ok()
+        .filter(|decoded| decoded.len() == 32)
+        .with_context(|| format!("invalid WireGuard public key: {key:?}"))?;
+    Ok(STANDARD.encode(decoded))
+}
+
+fn validate_wg_endpoint(endpoint: &str) -> Result<&str> {
+    let valid = endpoint.rsplit_once(':').is_some_and(|(host, port)| {
+        let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => v6.parse::<Ipv6Addr>().is_ok(),
+            None => {
+                !host.is_empty()
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            }
+        };
+        host_ok && port.parse::<u16>().is_ok()
+    });
+    if !valid {
+        bail!("invalid WireGuard endpoint: {endpoint:?}");
+    }
+    Ok(endpoint)
+}
+
 fn remove_partial_wireguard_config(path: &str, cluster: &str) {
     if let Err(error) = fs::remove_file(path) {
         if error.kind() != std::io::ErrorKind::NotFound {
@@ -493,6 +592,79 @@ struct GatewayContext<'a> {
     keys: &'a AppKeys,
 }
 
+/// The gateway only polls `Health`. Port policy reaches it on registration, so
+/// it never needs `Info` from a CVM that can mint this token.
+const GATEWAY_AGENT_SCOPES: &[&str] = &[jwt::scope::HEALTH];
+
+/// How often the gateway's token changes. `iat` is rounded down to this, and
+/// Ed25519 signatures are deterministic, so every registration within one
+/// period carries the same token. With `exp` ten years after `iat`, a token
+/// never lapses while registration is down.
+const GATEWAY_AGENT_TOKEN_PERIOD_SECS: u64 = 365 * 24 * 3600;
+
+const GATEWAY_AGENT_TOKEN_LIFETIME_SECS: u64 = 10 * GATEWAY_AGENT_TOKEN_PERIOD_SECS;
+
+/// Mint the token the gateway presents to this CVM's guest agent, signed with
+/// the key the agent derives the same way from the app root key.
+fn gateway_agent_token(app_id: &[u8], app_root_key: &[u8]) -> Result<String> {
+    let secret = ra_tls::api_v1::derive_app_key(
+        app_root_key,
+        jwt::INTERNAL_ISSUER_DOMAIN,
+        ra_tls::api_v1::KeyAlgorithm::Ed25519,
+    )?;
+    let app_id = hex::encode(app_id);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let iat = now - now % GATEWAY_AGENT_TOKEN_PERIOD_SECS;
+    let claims = jwt::Claims {
+        iss: jwt::internal_issuer(&app_id),
+        aud: app_id,
+        iat,
+        exp: iat + GATEWAY_AGENT_TOKEN_LIFETIME_SECS,
+        scope: GATEWAY_AGENT_SCOPES.join(" "),
+    };
+    jwt::sign(&secret, &claims)
+}
+
+/// The app and instance ids the gateway reads from this CVM's client
+/// certificate, which is what a WireGuard key proof is bound to.
+fn client_cert_identity(client_cert: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(client_cert.as_bytes())
+        .context("failed to parse client cert PEM")?;
+    let cert = pem.parse_x509().context("failed to parse client cert")?;
+    let app_info = cert
+        .get_app_info()?
+        .context("client cert carries no app info")?;
+    Ok((app_info.app_id, app_info.instance_id))
+}
+
+/// The WireGuard key proof for the gateway node that answered `info`.
+///
+/// `None` when the gateway predates key proofs (no `wg_public_key`) or the
+/// proof cannot be built: registering without one is exactly what older CVMs
+/// do, and whether that is acceptable is the gateway's call.
+fn build_wg_key_proof(
+    info: Result<InfoResponse>,
+    wg_sk: &str,
+    identity: impl FnOnce() -> Result<(Vec<u8>, Vec<u8>)>,
+) -> Option<WgKeyProof> {
+    let gateway_pk = match info {
+        Ok(info) if !info.wg_public_key.is_empty() => info.wg_public_key,
+        Ok(_) => return None,
+        Err(err) => {
+            warn!("failed to get gateway info, registering without a key proof: {err:#}");
+            return None;
+        }
+    };
+    identity()
+        .and_then(|(app_id, instance_id)| {
+            wg_key_proof::compute(wg_sk, &gateway_pk, &app_id, &instance_id)
+        })
+        .inspect_err(|err| warn!("failed to build the WireGuard key proof: {err:#}"))
+        .ok()
+}
+
 impl<'a> GatewayContext<'a> {
     fn new(shared: &'a HostShared, keys: &'a AppKeys) -> Self {
         Self { shared, keys }
@@ -507,19 +679,19 @@ impl<'a> GatewayContext<'a> {
         gateway_app_id: &str,
     ) -> Result<GatewayClient<RaClient>> {
         let url = gateway_rpc_url(gateway_url);
-        let ca_cert = self.keys.ca_cert.clone();
-        let cert_validator = AppIdValidator {
-            allowed_app_id: gateway_app_id.to_string(),
-        };
+        let app_ids = gateway_app_ids(gateway_app_id)?;
+        // The KMS root also anchors every other app's CA, so the chain alone
+        // admits any app; the app id is checked at the handshake so the agent
+        // token is never sent to one.
         let client = RaClientConfig::builder()
             .remote_uri(url)
             .tls_client_cert(client_cert.to_string())
             .tls_client_key(client_key.to_string())
-            .tls_ca_cert(ca_cert)
+            .tls_ca_cert(self.keys.ca_cert.clone())
             .tls_built_in_root_certs(false)
-            .tls_no_check(gateway_app_id == "any")
+            .tls_skip_ca_verification(app_ids.is_none())
+            .maybe_tls_server_app_ids(app_ids)
             .verify_server_attestation(false)
-            .cert_validator(Box::new(move |cert| cert_validator.validate(cert)))
             .build()
             .into_client()
             .context("Failed to create RA client")?;
@@ -532,6 +704,12 @@ impl<'a> GatewayContext<'a> {
         key_store: &GatewayKeyStore,
         gateway_app_id: &str,
     ) -> Result<RegisterCvmResponse> {
+        // Not fatal: without a token the gateway's health poll is refused, which
+        // costs routing but should not cost the boot.
+        let agent_token =
+            gateway_agent_token(&self.shared.instance_info.app_id, &self.keys.k256_key)
+                .inspect_err(|err| warn!("failed to mint the guest agent token: {err:#}"))
+                .ok();
         let port_policy = RpcPortPolicy {
             ports: self
                 .shared
@@ -553,11 +731,21 @@ impl<'a> GatewayContext<'a> {
             &key_store.client_cert,
             gateway_app_id,
         )?;
+        // Info and RegisterCvm share the client's pooled connection, so behind
+        // a per-connection balancer both reach the same node. If they do not,
+        // the proof names the key it targets and that node treats it as invalid.
+        let wg_key_proof = build_wg_key_proof(
+            client.info().await.context("failed to get gateway info"),
+            &key_store.wg_sk,
+            || client_cert_identity(&key_store.client_cert),
+        );
         let result = client
             .register_cvm(RegisterCvmRequest {
                 client_public_key: key_store.wg_pk.clone(),
                 port_policy: Some(port_policy.clone()),
                 health_check,
+                agent_token: agent_token.clone(),
+                wg_key_proof: wg_key_proof.clone(),
             })
             .await
             .context("Failed to register CVM");
@@ -581,6 +769,8 @@ impl<'a> GatewayContext<'a> {
                 client_public_key: key_store.wg_pk.clone(),
                 port_policy: Some(port_policy),
                 health_check,
+                agent_token,
+                wg_key_proof,
             })
             .await
             .context("Failed to register CVM")
@@ -606,13 +796,9 @@ impl<'a> GatewayContext<'a> {
             .unwrap_or(0);
         let cert_not_after = now + CERT_VALIDITY_SECS;
         let verifier = attestation_verifier(&self.shared.sys_config)?;
-        let cert_client = CertRequestClient::create(
-            self.keys,
-            verifier,
-            self.shared.sys_config.vm_config.clone(),
-        )
-        .await
-        .context("Failed to create cert client")?;
+        let cert_client = CertRequestClient::create(self.keys, verifier, &self.shared.sys_config)
+            .await
+            .context("Failed to create cert client")?;
         let key =
             KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("Failed to generate key")?;
 
@@ -702,9 +888,7 @@ impl<'a> GatewayContext<'a> {
             info!("dstack-gateway is not enabled");
             return Ok(());
         }
-        if self.keys.gateway_app_id.is_empty() {
-            bail!("Missing allowed dstack-gateway app id");
-        }
+        gateway_app_ids(&self.keys.gateway_app_id)?;
 
         let targets = self.gateway_targets()?;
         let uses_explicit_clusters = !self.shared.sys_config.gateway_clusters.is_empty();
@@ -838,12 +1022,15 @@ impl<'a> GatewayContext<'a> {
             .context("too many gateway clusters")?;
         let mut wg_info = cluster.response.wg.take().context("missing wg info")?;
         wg_info.servers.sort_by(|a, b| a.pk.cmp(&b.pk));
+        let client_ip = parse_wg_ip(&wg_info.client_ip)?;
         let mut new_config = format!(
-            "[Interface]\nPrivateKey = {}\nListenPort = {listen_port}\nAddress = {}/32\n\n",
-            cluster.key_store.wg_sk, wg_info.client_ip
+            "[Interface]\nPrivateKey = {}\nListenPort = {listen_port}\nAddress = {client_ip}/32\n\n",
+            cluster.key_store.wg_sk
         );
         for WireGuardPeer { pk, ip, endpoint } in &wg_info.servers {
-            let ip = ip.split('/').next().unwrap_or_default();
+            let pk = parse_wg_public_key(pk)?;
+            let ip = parse_wg_ip(ip.split('/').next().unwrap_or_default())?;
+            let endpoint = validate_wg_endpoint(endpoint)?;
             new_config.push_str(&format!(
                 "[Peer]\nPublicKey = {pk}\nAllowedIPs = {ip}/32\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n"
             ));
@@ -916,14 +1103,26 @@ impl<'a> GatewayContext<'a> {
             cmd!(ignore iptables -w $xtables_wait -F DSTACK_WG 2>/dev/null)?;
             cmd!(ignore iptables -w $xtables_wait -X DSTACK_WG 2>/dev/null)?;
         }
-        cmd!(ignore iptables -w $xtables_wait -N $chain 2>/dev/null)?;
-        cmd!(iptables -w $xtables_wait -F $chain)?;
-        cmd!(ignore iptables -w $xtables_wait -D INPUT -p udp --dport $listen_port -j $chain 2>/dev/null)?;
-        cmd!(iptables -w $xtables_wait -I INPUT -p udp --dport $listen_port -j $chain)?;
-        for endpoint_host in endpoint_hosts {
-            cmd!(iptables -w $xtables_wait -A $chain -s $endpoint_host -j ACCEPT)?;
+        for iptables in ["iptables", "ip6tables"] {
+            cmd!(ignore $iptables -w $xtables_wait -N $chain 2>/dev/null)?;
+            cmd!($iptables -w $xtables_wait -F $chain)?;
+            cmd!(ignore $iptables -w $xtables_wait -D INPUT -p udp --dport $listen_port -j $chain 2>/dev/null)?;
+            cmd!($iptables -w $xtables_wait -I INPUT -p udp --dport $listen_port -j $chain)?;
         }
-        cmd!(iptables -w $xtables_wait -A $chain -j DROP)?;
+        for endpoint_host in endpoint_hosts {
+            // One filter is enough: a name can have addresses of one family only.
+            let mut admitted = false;
+            for iptables in wireguard_endpoint_filters(endpoint_host) {
+                admitted |=
+                    cmd!($iptables -w $xtables_wait -A $chain -s $endpoint_host -j ACCEPT).is_ok();
+            }
+            if !admitted {
+                bail!("failed to admit WireGuard endpoint host {endpoint_host}");
+            }
+        }
+        for iptables in ["iptables", "ip6tables"] {
+            cmd!($iptables -w $xtables_wait -A $chain -j DROP)?;
+        }
         info!(%interface, "starting WireGuard");
         cmd!(wg-quick up $interface)?;
         Ok(())
@@ -957,18 +1156,13 @@ fn truncate(s: &[u8], len: usize) -> &[u8] {
 /// Returns `Ok(None)` on platforms with no such binding; the `instance_id` then
 /// keeps its previous seed-only derivation. Fails closed: if the platform is known
 /// to provide a binding but it cannot be read, we error rather than silently fall
-/// back to a duplication-prone id.
+/// back to a duplication-prone id or to another key, and so to another id.
 fn platform_instance_binding() -> Result<Option<Vec<u8>>> {
     use dstack_types::Platform;
     match Platform::detect() {
         Some(Platform::Gcp) => {
-            // Prefer the ECC AK, fall back to RSA (matches the quote path).
-            let ak = match tpm::load_gcp_ak_ecc(None) {
-                Ok(ak) => ak,
-                Err(ecc_err) => tpm::load_gcp_ak_rsa(None).with_context(|| {
-                    format!("failed to load gcp vTPM AK (ecc error: {ecc_err:#})")
-                })?,
-            };
+            let vtpm = tpm2::TpmContext::new(None).context("failed to open gcp vTPM")?;
+            let ak = tpm::load_gcp_identity_ak(vtpm).context("failed to load gcp vTPM AK")?;
             if ak.pub_area.is_empty() {
                 bail!("gcp vTPM AK public area is empty");
             }
@@ -1208,6 +1402,35 @@ fn verify_health_check_requirement(app_compose: &AppCompose) -> Result<()> {
     Ok(())
 }
 
+/// NTS fixes the absolute time; only a TSC the host cannot move keeps it
+/// between syncs.
+fn verify_secure_clock(platform: TeeVariant, sysfs: &Path) -> Result<()> {
+    match platform {
+        TeeVariant::DstackTdx | TeeVariant::DstackGcpTdx => {}
+        TeeVariant::DstackAmdSevSnp => {
+            let secure_tsc = fs::read_to_string(sysfs.join("devices/system/cpu/sev/secure_tsc"))
+                .context("failed to read amd sev-snp Secure TSC status")?;
+            if secure_tsc.trim() != "1" {
+                bail!("secure_time requires amd sev-snp Secure TSC, which the host did not enable");
+            }
+        }
+        TeeVariant::DstackAwsNitroTpm | TeeVariant::DstackNitroEnclave => {
+            bail!("secure_time is not supported on AWS")
+        }
+    }
+    let clocksource = fs::read_to_string(
+        sysfs.join("devices/system/clocksource/clocksource0/current_clocksource"),
+    )
+    .context("failed to read the current clocksource")?;
+    if clocksource.trim() != "tsc" {
+        bail!(
+            "secure_time requires the tsc clocksource, found {}",
+            clocksource.trim()
+        );
+    }
+    Ok(())
+}
+
 fn verify_platform_requirements(
     app_compose: &AppCompose,
     current_platform: TeeVariant,
@@ -1346,6 +1569,8 @@ pub async fn cmd_sys_setup(args: SetupArgs) -> Result<()> {
 async fn do_sys_setup(stage0: Stage0<'_>) -> Result<()> {
     verify_app_compose_policy(&stage0.shared).context("Failed to verify app-compose policy")?;
     if stage0.shared.app_compose.secure_time {
+        let platform = detect_tee_variant().context("secure_time requires a TEE platform")?;
+        verify_secure_clock(platform, Path::new("/sys"))?;
         info!("Waiting for the system time to be synchronized");
         cmd! {
             chronyc waitsync 30 0.1 0 5;
@@ -1370,11 +1595,18 @@ async fn do_sys_setup(stage0: Stage0<'_>) -> Result<()> {
 mod gpu {
     use super::*;
 
+    const DSTACK_GPU: &str = "/usr/bin/dstack-gpu";
     const EVENT_VERSION: u32 = 3;
+    const PPCIE_EVENT_VERSION: u32 = 4;
+    const PPCIE_GPUS: usize = 8;
+    const PPCIE_SWITCHES: usize = 4;
+    /// Signed `SWITCH_LOCK_STATUS` value of a locked NVSwitch.
+    const SWITCH_LOCKED: u64 = 1;
     const POLICY_ENTRYPOINT: &str = "data.policy.nv_match";
     /// Bound Rego evaluation so a runaway application policy cannot hang boot.
     const POLICY_TIMEOUT: Duration = Duration::from_secs(10);
 
+    use dstack_types::{GpuDeviceState, GpuState};
     use lspci::sysfs::GpuInventory;
 
     #[derive(Debug, Serialize)]
@@ -1390,10 +1622,13 @@ mod gpu {
     }
 
     pub(super) struct GpuAttestationResult {
+        /// GPU claims only: the application Rego input.
         claims: Vec<Value>,
-        parsed_claims: Vec<NvidiaGpuClaim>,
+        /// Every appraised device: the GPUs, then any NVSwitches.
+        parsed_claims: Vec<NvidiaClaim>,
         output: Vec<u8>,
         devices: u32,
+        ppcie: bool,
     }
 
     impl GpuAttestationResult {
@@ -1412,7 +1647,14 @@ mod gpu {
                 NvidiaGpuDebugStatus::Disabled
             };
             let secboot = self.parsed_claims.iter().all(|claim| claim.secboot);
-            attestation_event(&self.output, self.devices, devtools, dbgstat, secboot)
+            attestation_event(
+                &self.output,
+                self.devices,
+                devtools,
+                dbgstat,
+                secboot,
+                self.ppcie,
+            )
         }
 
         pub(super) fn verify_claim_policy(
@@ -1420,29 +1662,8 @@ mod gpu {
             state: &GpuState,
             policy: &GpuPolicy,
         ) -> Result<()> {
-            verify_claim_policy(&self.parsed_claims, &state.devices, policy)
+            verify_claim_policy(&self.parsed_claims, &state.devices, policy, state.ppcie)
         }
-    }
-
-    pub(super) struct GpuState {
-        nvml: nvml_wrapper::Nvml,
-        devices: Vec<GpuDeviceState>,
-    }
-
-    impl GpuState {
-        pub(super) fn any_devtools(&self) -> bool {
-            self.devices.iter().any(|device| device.devtools)
-        }
-
-        pub(super) fn set_ready(&self) -> Result<()> {
-            set_gpu_ready_state_with_nvml(&self.nvml)
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    struct GpuDeviceState {
-        cc_enabled: bool,
-        devtools: bool,
     }
 
     #[derive(Deserialize)]
@@ -1451,16 +1672,63 @@ mod gpu {
         claims: Vec<Value>,
     }
 
+    /// One appraised GPU or NVSwitch. Every field is derived by nvattest from
+    /// the device-signed report; the host-reported NVML/NSCQ state is not.
     #[derive(Debug, Deserialize)]
-    struct NvidiaGpuClaim {
+    struct NvidiaClaim {
         #[serde(rename = "x-nvidia-device-type")]
         device_type: String,
         eat_nonce: String,
-        #[serde(rename = "x-nvidia-gpu-attestation-report-nonce-match")]
+        #[serde(
+            rename = "x-nvidia-gpu-attestation-report-nonce-match",
+            alias = "x-nvidia-switch-attestation-report-nonce-match"
+        )]
         nonce_match: bool,
         measres: String,
         secboot: bool,
         dbgstat: NvidiaGpuDebugStatus,
+        #[serde(default)]
+        ueid: String,
+        /// GPU mode from the signed `FEATURE_FLAG`; absent on old firmware.
+        #[serde(rename = "x-nvidia-gpu-mode")]
+        mode: Option<String>,
+        #[serde(rename = "x-nvidia-switch-pdi")]
+        pdi: Option<String>,
+        /// The PDIs of the devices on the other side of the fabric.
+        #[serde(
+            default,
+            rename = "x-nvidia-gpu-switch-pdis",
+            alias = "x-nvidia-switch-gpu-pdis"
+        )]
+        peer_pdis: Vec<String>,
+        #[serde(rename = "x-dstack-switch-lock-status")]
+        lock_status: Option<u64>,
+    }
+
+    impl NvidiaClaim {
+        fn verify(&self, policy: &GpuPolicy, ppcie: bool) -> Result<()> {
+            ensure!(self.measres == "success", "unsuccessful measurements");
+            ensure!(
+                policy.allow_insecure_boot || self.secboot,
+                "secure boot is not asserted"
+            );
+            ensure!(
+                policy.allow_debug || self.dbgstat == NvidiaGpuDebugStatus::Disabled,
+                "debug mode is not disabled"
+            );
+            if self.device_type == "gpu" {
+                // CC modes are single- and multi-GPU passthrough. Firmware
+                // without the feature flag predates PPCIe and is CC-only.
+                let mode = self.mode.as_deref();
+                let expected = if ppcie {
+                    mode == Some("ppcie")
+                } else {
+                    matches!(mode, None | Some("spt" | "mpt"))
+                };
+                ensure!(expected, "unexpected signed GPU mode {mode:?}");
+            }
+            Ok(())
+        }
     }
 
     #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -1472,7 +1740,7 @@ mod gpu {
 
     struct ValidatedClaims {
         raw: Vec<Value>,
-        parsed: Vec<NvidiaGpuClaim>,
+        parsed: Vec<NvidiaClaim>,
     }
 
     /// Count passed-through display-class GPUs through sysfs so devices which
@@ -1497,65 +1765,40 @@ mod gpu {
         Ok(inventory.nvidia)
     }
 
-    fn init_nvml(expected_devices: u32) -> Result<nvml_wrapper::Nvml> {
-        let nvml = nvml_wrapper::Nvml::init().context("failed to initialize NVML")?;
-        let devices = nvml
-            .device_count()
-            .context("failed to get NVML GPU count")?;
-        if devices != expected_devices {
-            bail!("nvml GPU count mismatch: expected {expected_devices}, got {devices}");
+    /// `dstack-util` is linked statically and cannot load NVML, so every NVML
+    /// call goes through the `dstack-gpu` helper.
+    async fn run_dstack_gpu(subcommand: &str, expected_devices: u32) -> Result<Vec<u8>> {
+        let expected_devices = expected_devices.to_string();
+        let args = [subcommand, "--expected-devices", &expected_devices];
+        let output = nvattest::run_command(DSTACK_GPU, &args, nvattest::DEFAULT_TIMEOUT).await?;
+        if !output.status.success() {
+            bail!(
+                "dstack-gpu {subcommand} exited with {}: {}",
+                output.status,
+                nvattest::truncated_lossy(&output.stderr, 512)
+            );
         }
-        Ok(nvml)
+        Ok(output.stdout)
     }
 
-    fn set_gpu_ready_state_with_nvml(nvml: &nvml_wrapper::Nvml) -> Result<()> {
-        // nvml-wrapper exposes nvmlSystemSetConfComputeGpusReadyState through
-        // Device, but the transition applies to all CC GPUs in the system.
-        let first = nvml
-            .device_by_index(0)
-            .context("failed to get first NVML GPU")?;
-        first
-            .set_confidential_compute_state(true)
-            .context("failed to set GPU ready state")?;
+    /// Read the PPCIe mode and the CC and DevTools state of every expected GPU.
+    pub(super) async fn query_gpu_state(expected_devices: u32) -> Result<GpuState> {
+        let stdout = run_dstack_gpu("state", expected_devices).await?;
+        serde_json::from_slice(&stdout).context("failed to parse dstack-gpu state output")
+    }
+
+    /// Set the system-wide GPU ready state.
+    pub(super) async fn set_gpu_ready_state(expected_devices: u32) -> Result<()> {
+        run_dstack_gpu("set-ready", expected_devices).await?;
         info!("GPU ready state set");
         Ok(())
-    }
-
-    /// Read the CC and DevTools state through NVML for every expected GPU.
-    /// NVML exposes these settings as system values through Device methods;
-    /// call them for every handle so every expected device must be enumerable.
-    pub(super) fn query_gpu_state(expected_devices: u32) -> Result<GpuState> {
-        let nvml = init_nvml(expected_devices)?;
-        let mut devices = Vec::with_capacity(expected_devices as usize);
-        for index in 0..expected_devices {
-            let device = nvml
-                .device_by_index(index)
-                .with_context(|| format!("failed to get NVML GPU at index {index}"))?;
-            let cc_enabled = device
-                .is_cc_enabled()
-                .with_context(|| format!("failed to query CC mode for GPU at index {index}"))?;
-            let devtools = device.is_cc_dev_mode_enabled().with_context(|| {
-                format!("failed to query DevTools mode for GPU at index {index}")
-            })?;
-            devices.push(GpuDeviceState {
-                cc_enabled,
-                devtools,
-            });
-        }
-        Ok(GpuState { nvml, devices })
-    }
-
-    /// Set the system-wide GPU ready state without appraisal for the explicit
-    /// `gpu_policy.attest_gpu: false` compatibility path.
-    pub(super) fn set_gpu_ready_state(expected_devices: u32) -> Result<()> {
-        let nvml = init_nvml(expected_devices)?;
-        set_gpu_ready_state_with_nvml(&nvml)
     }
 
     fn validate_attestation_output(
         stdout: &[u8],
         nonce: &str,
-        expected_devices: u32,
+        device_type: &str,
+        expected_devices: usize,
     ) -> Result<ValidatedClaims> {
         let output: NvattestOutput =
             serde_json::from_slice(stdout).context("failed to parse nvattest JSON output")?;
@@ -1565,21 +1808,21 @@ mod gpu {
                 output.result_code
             );
         }
-        if output.claims.len() != expected_devices as usize {
+        if output.claims.len() != expected_devices {
             bail!(
-                "gpu attestation count mismatch: expected {expected_devices}, got {}",
+                "{device_type} attestation count mismatch: expected {expected_devices}, got {}",
                 output.claims.len()
             );
         }
         let mut parsed_claims = Vec::with_capacity(output.claims.len());
         for (index, claim) in output.claims.iter().enumerate() {
-            let claim: NvidiaGpuClaim = serde_json::from_value(claim.clone())
-                .with_context(|| format!("invalid GPU claim at index {index}"))?;
-            if claim.device_type != "gpu" {
-                bail!("gpu claim at index {index} has an invalid device type");
+            let claim: NvidiaClaim = serde_json::from_value(claim.clone())
+                .with_context(|| format!("invalid {device_type} claim at index {index}"))?;
+            if claim.device_type != device_type {
+                bail!("{device_type} claim at index {index} has an invalid device type");
             }
             if claim.eat_nonce != nonce || !claim.nonce_match {
-                bail!("gpu claim at index {index} has an invalid nonce");
+                bail!("{device_type} claim at index {index} has an invalid nonce");
             }
             parsed_claims.push(claim);
         }
@@ -1590,12 +1833,23 @@ mod gpu {
     }
 
     fn verify_claim_policy(
-        claims: &[NvidiaGpuClaim],
+        claims: &[NvidiaClaim],
         devices: &[GpuDeviceState],
         policy: &GpuPolicy,
+        ppcie: bool,
     ) -> Result<()> {
+        let gpus = claims
+            .iter()
+            .filter(|claim| claim.device_type == "gpu")
+            .count();
+        if devices.len() != gpus {
+            bail!(
+                "gpu state count mismatch: expected {gpus}, got {}",
+                devices.len()
+            );
+        }
         for (index, device) in devices.iter().enumerate() {
-            if !device.cc_enabled {
+            if !ppcie && !device.cc_enabled {
                 bail!("gpu at index {index} does not enable confidential compute mode");
             }
             if device.devtools && !policy.allow_devtools {
@@ -1603,15 +1857,9 @@ mod gpu {
             }
         }
         for (index, claim) in claims.iter().enumerate() {
-            if claim.measres != "success" {
-                bail!("gpu claim at index {index} has unsuccessful measurements");
-            }
-            if !policy.allow_insecure_boot && !claim.secboot {
-                bail!("gpu claim at index {index} does not assert secure boot");
-            }
-            if !policy.allow_debug && claim.dbgstat != NvidiaGpuDebugStatus::Disabled {
-                bail!("gpu claim at index {index} does not disable debug mode");
-            }
+            claim.verify(policy, ppcie).with_context(|| {
+                format!("{} claim at index {index} rejected", claim.device_type)
+            })?;
         }
         Ok(())
     }
@@ -1622,18 +1870,76 @@ mod gpu {
         devtools: bool,
         dbgstat: NvidiaGpuDebugStatus,
         secboot: bool,
+        ppcie: bool,
     ) -> Result<Vec<u8>> {
         let event = GpuAttestationEvent {
-            version: EVENT_VERSION,
+            version: if ppcie {
+                PPCIE_EVENT_VERSION
+            } else {
+                EVENT_VERSION
+            },
             provider: "nvidia",
             devices,
-            cc_mode: "on",
+            cc_mode: if ppcie { "ppcie" } else { "on" },
             devtools,
             dbgstat,
             secboot,
             evidence_sha256: hex::encode(sha256(stdout)),
         };
         serde_json::to_vec(&event).context("failed to serialize GPU attestation event")
+    }
+
+    /// Check the PPCIe fabric from signed claims: every NVSwitch is locked,
+    /// and the GPUs and NVSwitches each report exactly the other set.
+    fn verify_fabric(gpus: &[NvidiaClaim], switches: &[NvidiaClaim]) -> Result<()> {
+        let mut switch_pdis = BTreeSet::new();
+        for switch in switches {
+            ensure!(
+                switch.lock_status == Some(SWITCH_LOCKED),
+                "NVSwitch is not locked (signed lock status {:?})",
+                switch.lock_status
+            );
+            let pdi = switch
+                .pdi
+                .as_deref()
+                .and_then(normalize_pdi)
+                .context("NVSwitch has no PDI")?;
+            ensure!(switch_pdis.insert(pdi), "duplicate NVSwitch PDI");
+        }
+        let gpu_pdis = switches
+            .first()
+            .map(|switch| topology_pdis(&switch.peer_pdis))
+            .unwrap_or_default();
+        ensure!(
+            gpu_pdis.len() == PPCIE_GPUS
+                && switches
+                    .iter()
+                    .all(|switch| topology_pdis(&switch.peer_pdis) == gpu_pdis),
+            "NVSwitches do not report the same full GPU set"
+        );
+        let mut ueids = BTreeSet::new();
+        for gpu in gpus {
+            ensure!(
+                !gpu.ueid.is_empty() && ueids.insert(&gpu.ueid),
+                "missing or duplicate GPU identity"
+            );
+            ensure!(
+                topology_pdis(&gpu.peer_pdis) == switch_pdis,
+                "GPU does not report the attested NVSwitch set"
+            );
+        }
+        Ok(())
+    }
+
+    /// An all-zero PDI marks an unpopulated topology slot.
+    fn normalize_pdi(pdi: &str) -> Option<String> {
+        pdi.bytes()
+            .any(|b| b != b'0')
+            .then(|| pdi.to_ascii_uppercase())
+    }
+
+    fn topology_pdis(pdis: &[String]) -> BTreeSet<String> {
+        pdis.iter().filter_map(|pdi| normalize_pdi(pdi)).collect()
     }
 
     /// Run local GPU attestation via nvattest with a fresh evidence nonce. If
@@ -1643,10 +1949,14 @@ mod gpu {
     /// evidence nonce remains mandatory and is checked below.
     pub(super) async fn attest_gpu(
         expected_devices: u32,
+        ppcie: bool,
         proxy_url: Option<&str>,
     ) -> Result<GpuAttestationResult> {
         if !nvattest::available() {
             bail!("nvattest is not available in this image");
+        }
+        if ppcie && expected_devices as usize != PPCIE_GPUS {
+            bail!("PPCIe requires {PPCIE_GPUS} GPUs, found {expected_devices}");
         }
         // Certificate/OCSP validation needs a sane clock even when
         // secure_time is off; give chrony up to 30s to sync before attesting.
@@ -1654,18 +1964,42 @@ mod gpu {
             warn!("system clock not synchronized: {err:?}");
         }
         let nonce: [u8; nvattest::NONCE_LEN] = rand::thread_rng().gen();
-        let (nonce, output) = nvattest::run(&nonce, proxy_url, nvattest::DEFAULT_TIMEOUT).await?;
+        let run = |device| nvattest::run(device, &nonce, proxy_url, nvattest::DEFAULT_TIMEOUT);
+        let (nonce_hex, output) = run("gpu").await?;
         // Persist before judging the exit status: a failed appraisal is exactly
         // when the evidence is worth having on disk.
-        save_attestation_output(&output.stdout).context("failed to save GPU attestation output")?;
+        save_attestation_output(GPU_ATTESTATION_OUTPUT, &output.stdout)
+            .context("failed to save GPU attestation output")?;
         nvattest::check_status(&output)?;
-        let claims = validate_attestation_output(&output.stdout, &nonce, expected_devices)?;
-        Ok(GpuAttestationResult {
-            claims: claims.raw,
-            parsed_claims: claims.parsed,
+        let gpus = validate_attestation_output(
+            &output.stdout,
+            &nonce_hex,
+            "gpu",
+            expected_devices as usize,
+        )?;
+        let mut result = GpuAttestationResult {
+            claims: gpus.raw,
+            parsed_claims: gpus.parsed,
             output: output.stdout,
             devices: expected_devices,
-        })
+            ppcie,
+        };
+        if !ppcie {
+            return Ok(result);
+        }
+        let (_, switches) = run("nvswitch").await?;
+        result.output = serde_json::to_vec(&serde_json::json!({
+            "gpu_output": hex::encode(&result.output),
+            "nvswitch_output": hex::encode(&switches.stdout),
+        }))?;
+        save_attestation_output(PPCIE_ATTESTATION_OUTPUT, &result.output)
+            .context("failed to save PPCIe attestation output")?;
+        nvattest::check_status(&switches)?;
+        let switches =
+            validate_attestation_output(&switches.stdout, &nonce_hex, "nvswitch", PPCIE_SWITCHES)?;
+        verify_fabric(&result.parsed_claims, &switches.parsed)?;
+        result.parsed_claims.extend(switches.parsed);
+        Ok(result)
     }
 
     pub(super) fn measure_gpu_policy(compose_path: &Path) -> Result<[u8; 32]> {
@@ -1717,12 +2051,12 @@ mod gpu {
         Ok(())
     }
 
-    fn save_attestation_output(stdout: &[u8]) -> Result<()> {
-        let output_path = Path::new(GPU_ATTESTATION_OUTPUT);
+    fn save_attestation_output(path: &str, output: &[u8]) -> Result<()> {
+        let output_path = Path::new(path);
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        safe_write(output_path, stdout)?;
+        safe_write(output_path, output)?;
         fs::set_permissions(
             output_path,
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
@@ -1821,26 +2155,32 @@ mod gpu {
         fn basic_policy_requires_cc_and_rejects_devtools_by_default() {
             let nonce = "44".repeat(32);
             let output = nvattest_output(&nonce, 1);
-            let claims = validate_attestation_output(&output, &nonce, 1).unwrap();
+            let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
             let production = [GpuDeviceState {
                 cc_enabled: true,
                 devtools: false,
             }];
-            verify_claim_policy(&claims.parsed, &production, &GpuPolicy::default()).unwrap();
+            verify_claim_policy(&claims.parsed, &production, &GpuPolicy::default(), false).unwrap();
+            assert!(
+                verify_claim_policy(&claims.parsed, &[], &GpuPolicy::default(), false).is_err()
+            );
 
             let non_cc = [GpuDeviceState {
                 cc_enabled: false,
                 devtools: false,
             }];
-            let err =
-                verify_claim_policy(&claims.parsed, &non_cc, &GpuPolicy::default()).unwrap_err();
+            let err = verify_claim_policy(&claims.parsed, &non_cc, &GpuPolicy::default(), false)
+                .unwrap_err();
             assert!(err.to_string().contains("confidential compute mode"));
 
             let devtools = [GpuDeviceState {
                 cc_enabled: true,
                 devtools: true,
             }];
-            assert!(verify_claim_policy(&claims.parsed, &devtools, &GpuPolicy::default()).is_err());
+            assert!(
+                verify_claim_policy(&claims.parsed, &devtools, &GpuPolicy::default(), false)
+                    .is_err()
+            );
             verify_claim_policy(
                 &claims.parsed,
                 &devtools,
@@ -1848,48 +2188,170 @@ mod gpu {
                     allow_devtools: true,
                     ..Default::default()
                 },
+                false,
             )
             .unwrap();
+        }
+
+        #[test]
+        fn ppcie_requires_signed_mode_locked_switches_and_matching_topology() {
+            use serde_json::json;
+
+            let nonce = "55".repeat(32);
+            let switch_pdis = (1..=4).map(|id| format!("{id:016X}")).collect::<Vec<_>>();
+            let gpu_pdis = (1..=8).map(|id| format!("{id:016X}")).collect::<Vec<_>>();
+            let mut gpus: Value = serde_json::from_slice(&nvattest_output(&nonce, 8)).unwrap();
+            for (id, gpu) in gpus["claims"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                gpu["ueid"] = json!(id.to_string());
+                gpu["x-nvidia-gpu-mode"] = json!("ppcie");
+                gpu["x-nvidia-gpu-switch-pdis"] = json!(switch_pdis);
+            }
+            let switch_claims = switch_pdis
+                .iter()
+                .map(|pdi| {
+                    json!({
+                        "x-nvidia-device-type": "nvswitch",
+                        "eat_nonce": nonce,
+                        "x-nvidia-switch-attestation-report-nonce-match": true,
+                        "measres": "success",
+                        "secboot": true,
+                        "dbgstat": "disabled",
+                        "x-dstack-switch-lock-status": 1,
+                        "x-nvidia-switch-pdi": pdi,
+                        "x-nvidia-switch-gpu-pdis": gpu_pdis,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let switches = json!({"result_code": 0, "claims": switch_claims});
+            let cc_off = [GpuDeviceState {
+                cc_enabled: false,
+                devtools: false,
+            }; PPCIE_GPUS];
+            let appraise = |gpus: &Value, switches: &Value| -> Result<()> {
+                let gpus =
+                    validate_attestation_output(&serde_json::to_vec(gpus)?, &nonce, "gpu", 8)?;
+                let switches = validate_attestation_output(
+                    &serde_json::to_vec(switches)?,
+                    &nonce,
+                    "nvswitch",
+                    PPCIE_SWITCHES,
+                )?;
+                verify_fabric(&gpus.parsed, &switches.parsed)?;
+                let claims = gpus
+                    .parsed
+                    .into_iter()
+                    .chain(switches.parsed)
+                    .collect::<Vec<_>>();
+                verify_claim_policy(&claims, &cc_off, &GpuPolicy::default(), true)
+            };
+            appraise(&gpus, &switches).unwrap();
+
+            for (key, value) in [
+                ("x-dstack-switch-lock-status", json!(0)),
+                ("x-dstack-switch-lock-status", Value::Null),
+                ("eat_nonce", json!("stale")),
+                ("measres", json!("fail")),
+                ("x-nvidia-switch-pdi", json!(switch_pdis[1])),
+                ("x-nvidia-switch-gpu-pdis", json!(gpu_pdis[1..])),
+            ] {
+                let mut invalid = switches.clone();
+                invalid["claims"][0][key] = value;
+                assert!(
+                    appraise(&gpus, &invalid).is_err(),
+                    "accepted NVSwitch {key}"
+                );
+            }
+            for (key, value) in [
+                ("x-nvidia-gpu-mode", json!("spt")),
+                ("x-nvidia-gpu-mode", Value::Null),
+                ("ueid", json!("1")),
+                ("x-nvidia-gpu-switch-pdis", json!(switch_pdis[1..])),
+            ] {
+                let mut invalid = gpus.clone();
+                invalid["claims"][0][key] = value;
+                assert!(appraise(&invalid, &switches).is_err(), "accepted GPU {key}");
+            }
+            let mut missing_switch = switches.clone();
+            missing_switch["claims"].as_array_mut().unwrap().pop();
+            assert!(appraise(&gpus, &missing_switch).is_err());
+        }
+
+        #[test]
+        fn cc_launch_rejects_a_gpu_signing_another_mode() {
+            let nonce = "66".repeat(32);
+            let devices = [GpuDeviceState {
+                cc_enabled: true,
+                devtools: false,
+            }];
+            for (mode, accepted) in [
+                (Value::Null, true),
+                (serde_json::json!("spt"), true),
+                (serde_json::json!("mpt"), true),
+                (serde_json::json!("ppcie"), false),
+                (serde_json::json!("invalid"), false),
+            ] {
+                let mut output: Value =
+                    serde_json::from_slice(&nvattest_output(&nonce, 1)).unwrap();
+                output["claims"][0]["x-nvidia-gpu-mode"] = mode;
+                let output = serde_json::to_vec(&output).unwrap();
+                let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
+                let result =
+                    verify_claim_policy(&claims.parsed, &devices, &GpuPolicy::default(), false);
+                assert_eq!(result.is_ok(), accepted);
+            }
         }
 
         #[test]
         fn nvattest_output_requires_every_expected_gpu_and_fresh_nonce() {
             let nonce = "11".repeat(32);
             let valid = nvattest_output(&nonce, 2);
-            validate_attestation_output(&valid, &nonce, 2).unwrap();
-            assert!(validate_attestation_output(&valid, &nonce, 1).is_err());
+            validate_attestation_output(&valid, &nonce, "gpu", 2).unwrap();
+            assert!(validate_attestation_output(&valid, &nonce, "gpu", 1).is_err());
 
             let mut invalid: Value = serde_json::from_slice(&valid).unwrap();
             invalid["claims"][1]["eat_nonce"] = Value::String("stale".to_string());
-            assert!(
-                validate_attestation_output(&serde_json::to_vec(&invalid).unwrap(), &nonce, 2)
-                    .is_err()
-            );
+            assert!(validate_attestation_output(
+                &serde_json::to_vec(&invalid).unwrap(),
+                &nonce,
+                "gpu",
+                2
+            )
+            .is_err());
 
             // Basic claim settings are enforced after structural validation.
             let mut extra_claims: Value = serde_json::from_slice(&valid).unwrap();
             extra_claims["claims"][0]["dbgstat"] = Value::String("enabled".to_string());
-            validate_attestation_output(&serde_json::to_vec(&extra_claims).unwrap(), &nonce, 2)
-                .unwrap();
+            validate_attestation_output(
+                &serde_json::to_vec(&extra_claims).unwrap(),
+                &nonce,
+                "gpu",
+                2,
+            )
+            .unwrap();
         }
 
         #[test]
         fn basic_claim_policy_is_fail_closed_and_honors_opt_ins() {
             let nonce = "33".repeat(32);
             let output = nvattest_output(&nonce, 1);
-            let claims = validate_attestation_output(&output, &nonce, 1).unwrap();
+            let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
             let devices = [GpuDeviceState {
                 cc_enabled: true,
                 devtools: false,
             }];
-            verify_claim_policy(&claims.parsed, &devices, &GpuPolicy::default()).unwrap();
+            verify_claim_policy(&claims.parsed, &devices, &GpuPolicy::default(), false).unwrap();
 
             let with_policy = |name: &str, value: Value, policy: &GpuPolicy| {
                 let mut output: Value = serde_json::from_slice(&output).unwrap();
                 output["claims"][0][name] = value;
                 let output = serde_json::to_vec(&output).unwrap();
-                let claims = validate_attestation_output(&output, &nonce, 1).unwrap();
-                verify_claim_policy(&claims.parsed, &devices, policy)
+                let claims = validate_attestation_output(&output, &nonce, "gpu", 1).unwrap();
+                verify_claim_policy(&claims.parsed, &devices, policy, false)
             };
 
             assert!(with_policy("secboot", Value::Bool(false), &GpuPolicy::default()).is_err());
@@ -1924,7 +2386,8 @@ mod gpu {
             assert!(validate_attestation_output(
                 &serde_json::to_vec(&unknown_debug).unwrap(),
                 &nonce,
-                1,
+                "gpu",
+                1
             )
             .is_err());
 
@@ -1948,7 +2411,8 @@ mod gpu {
                 assert!(validate_attestation_output(
                     &serde_json::to_vec(&missing).unwrap(),
                     &nonce,
-                    1,
+                    "gpu",
+                    1
                 )
                 .is_err());
             }
@@ -1957,7 +2421,8 @@ mod gpu {
         #[test]
         fn real_h100_attestation_fixture_validates_and_drives_rego() {
             let nonce = "11".repeat(32);
-            let claims = validate_attestation_output(H100_ATTESTATION_OUTPUT, &nonce, 1).unwrap();
+            let claims =
+                validate_attestation_output(H100_ATTESTATION_OUTPUT, &nonce, "gpu", 1).unwrap();
             assert_eq!(claims.raw[0]["hwmodel"], "GH100 A01 GSP BROM");
             assert_eq!(claims.raw[0]["x-nvidia-gpu-claims-version"], "3.0");
             verify_claim_policy(
@@ -1967,6 +2432,7 @@ mod gpu {
                     devtools: false,
                 }],
                 &GpuPolicy::default(),
+                false,
             )
             .unwrap();
 
@@ -1988,7 +2454,15 @@ mod gpu {
             let nonce = "22".repeat(32);
             let output = nvattest_output(&nonce, 1);
             let event: Value = serde_json::from_slice(
-                &attestation_event(&output, 1, true, NvidiaGpuDebugStatus::Enabled, false).unwrap(),
+                &attestation_event(
+                    &output,
+                    1,
+                    true,
+                    NvidiaGpuDebugStatus::Enabled,
+                    false,
+                    false,
+                )
+                .unwrap(),
             )
             .unwrap();
             assert_eq!(event["version"], EVENT_VERSION);
@@ -2128,7 +2602,7 @@ impl Stage0<'_> {
                 "requirements.gpu_policy.attest_gpu is false; setting GPU ready state without attestation"
             );
             // Best-effort: a GPU with CC mode off has no ready state to set.
-            if let Err(err) = gpu::set_gpu_ready_state(inventory.nvidia) {
+            if let Err(err) = gpu::set_gpu_ready_state(inventory.nvidia).await {
                 warn!("failed to set GPU ready state: {err:?}");
             }
             return Ok((gpu_policy_hash, None));
@@ -2143,8 +2617,10 @@ impl Stage0<'_> {
         }
         self.vmm.notify_q("boot.progress", "attesting GPU").await;
         info!("verifying GPU TEE attestation");
+        let gpu_state = gpu::query_gpu_state(expected_devices).await?;
         let attestation = gpu::attest_gpu(
             expected_devices,
+            gpu_state.ppcie,
             self.shared
                 .sys_config
                 .nvidia_attestation_proxy_url
@@ -2152,15 +2628,14 @@ impl Stage0<'_> {
         )
         .await?;
 
-        let gpu_state = gpu::query_gpu_state(expected_devices)?;
         attestation
             .verify_claim_policy(&gpu_state, &gpu_policy)
             .context("failed to apply basic GPU policy")?;
         gpu::evaluate_rego_policy(&gpu_policy, attestation.claims())?;
 
         info!("application GPU policy accepted the attestation claims and state");
-        gpu_state.set_ready()?;
-        let devtools = gpu_state.any_devtools();
+        gpu::set_gpu_ready_state(expected_devices).await?;
+        let devtools = gpu_state.devices.iter().any(|device| device.devtools);
         let event = attestation.event(devtools)?;
         info!("GPU TEE attestation succeeded");
         Ok((gpu_policy_hash, Some(event)))
@@ -2201,9 +2676,7 @@ impl GatewayRefresher {
     /// waiting. These are deployment mistakes, not outages, so callers that
     /// retry should give up instead of looping forever.
     pub fn check_config(&self) -> Result<()> {
-        if self.keys.gateway_app_id.is_empty() {
-            bail!("Missing allowed dstack-gateway app id");
-        }
+        gateway_app_ids(&self.keys.gateway_app_id)?;
         if self.shared.sys_config.gateway_urls.is_empty()
             && self.shared.sys_config.gateway_clusters.is_empty()
         {
@@ -2226,36 +2699,23 @@ pub async fn cmd_gateway_refresh(args: GatewayRefreshArgs) -> Result<()> {
         .await
 }
 
-struct AppIdValidator {
-    allowed_app_id: String,
-}
-
-impl AppIdValidator {
-    /// `allowed_app_id` may list several gateway app ids (e.g.
-    /// `"<id1>,<id2>"`), so the peer is accepted if its hex app id appears
-    /// anywhere in it. This relies on the KMS only issuing certificates with
-    /// 20-byte app ids (`ensure_app_id_len`), so a shorter id cannot match a
-    /// fragment.
-    fn validate(&self, cert: Option<CertInfo>) -> Result<()> {
-        if self.allowed_app_id == "any" {
-            return Ok(());
-        }
-        let Some(cert) = cert else {
-            bail!("Missing TLS certificate info");
-        };
-        let Some(app_id) = cert.app_id else {
-            bail!("Missing app id");
-        };
-        let app_id = hex::encode(app_id);
-        if !self
-            .allowed_app_id
-            .to_lowercase()
-            .contains(&app_id.to_lowercase())
-        {
-            bail!("Invalid dstack-gateway app id: {app_id}");
-        }
-        Ok(())
+/// `allowed` may list several gateway app ids (e.g. `"<id1>,<id2>"`), or be
+/// `"any"`, for which this returns `None`.
+fn gateway_app_ids(allowed: &str) -> Result<Option<Vec<Vec<u8>>>> {
+    if allowed == "any" {
+        return Ok(None);
     }
+    // The KMS only issues certificates with 20-byte app ids, so any other
+    // length is a typo, or a fragment of an id split at one.
+    let app_ids: Vec<_> = allowed
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter_map(|id| hex::decode(id).ok())
+        .filter(|id| id.len() == 20)
+        .collect();
+    if app_ids.is_empty() {
+        bail!("no valid dstack-gateway app id in {allowed:?}");
+    }
+    Ok(Some(app_ids))
 }
 
 struct AppInfo {
@@ -2265,6 +2725,89 @@ struct AppInfo {
     init_script_hashes: Vec<Vec<u8>>,
     /// `gpu-attestation` payload, measured after key provisioning.
     gpu_attestation_event: Option<Vec<u8>>,
+}
+
+impl HostShared {
+    /// Request app keys of `root_epoch` (`None` = current) from one KMS.
+    async fn request_app_keys_from_kms(
+        &self,
+        kms_url: String,
+        root_epoch: Option<u32>,
+        app_epoch: Option<u32>,
+        trusted_ca: Option<String>,
+    ) -> Result<(AppKeys, Vec<u8>)> {
+        info!("Requesting app keys of root epoch {root_epoch:?} from KMS: {kms_url}");
+        let cert_pair =
+            generate_self_signed_ra_cert(None).context("Failed to generate RA-TLS cert")?;
+        let response = request_app_keys(
+            kms_url.clone(),
+            rpc::GetAppKeyRequest {
+                api_version: 1,
+                vm_config: self.sys_config.vm_config.clone(),
+                root_epoch,
+                app_epoch,
+                launch_ticket: self.sys_config.launch_ticket.clone().unwrap_or_default(),
+            },
+            cert_pair,
+            attestation_verifier(&self.sys_config)?,
+            trusted_ca.clone(),
+            &self.app_compose.key_provider_id,
+        )
+        .await
+        .context("Failed to get app keys from the attested KMS")?;
+        let served = response.root_epoch;
+        let root_ca = trusted_ca.unwrap_or(response.ca_cert);
+
+        let (_, ca_pem) = x509_parser::pem::parse_x509_pem(root_ca.as_bytes())
+            .context("Failed to parse ca cert")?;
+        let x509 = ca_pem.parse_x509().context("Failed to parse ca cert")?;
+        let root_pubkey = x509.public_key().raw.to_vec();
+
+        let keys = AppKeys {
+            ca_cert: root_ca,
+            disk_crypt_key: response.disk_crypt_key,
+            env_crypt_key: response.env_crypt_key,
+            sealed_env_key: response.sealed_env_key,
+            k256_key: response.k256_key,
+            k256_signature: response.k256_signature,
+            gateway_app_id: response.gateway_app_id,
+            key_provider: KeyProvider::Kms {
+                url: kms_url,
+                pubkey: root_pubkey,
+                root_epoch: served,
+                app_epoch: response.app_epoch,
+            },
+        };
+        Ok((keys, response.os_image_hash))
+    }
+
+    /// Request the app keys of an older root epoch from the KMS that served
+    /// `keys`.
+    async fn request_historical_keys(
+        &self,
+        keys: &AppKeys,
+        epoch: u32,
+        app_epoch: u32,
+    ) -> Result<AppKeys> {
+        let KeyProvider::Kms { url, .. } = &keys.key_provider else {
+            bail!("only KMS-provided keys have older root epochs");
+        };
+        Ok(self
+            .request_app_keys_from_kms(
+                url.clone(),
+                Some(epoch),
+                Some(app_epoch),
+                Some(keys.ca_cert.clone()),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to get the keys of root epoch {epoch}, app epoch {app_epoch}; \
+                     the policy rows of those epochs must still allow this instance"
+                )
+            })?
+            .0)
+    }
 }
 
 struct Stage0<'a> {
@@ -2329,70 +2872,26 @@ impl<'a> Stage0<'a> {
         self.shared.dir.join(APP_KEYS)
     }
 
-    async fn request_app_keys_from_kms_url(&self, kms_url: String) -> Result<(AppKeys, Vec<u8>)> {
-        info!("Requesting app keys from KMS: {kms_url}");
-        let tmp_ca = {
-            info!("Getting temp ca cert");
-            let client = RaClient::new(kms_url.clone(), true)?;
-            let kms_client = dstack_kms_rpc::kms_client::KmsClient::new(client);
-            kms_client
-                .get_temp_ca_cert()
-                .await
-                .context("Failed to get temp ca cert")?
-        };
-        let cert_pair = generate_ra_cert(tmp_ca.temp_ca_cert.clone(), tmp_ca.temp_ca_key.clone())?;
-        let attestation_verifier = attestation_verifier(&self.shared.sys_config)?;
-        let ra_client = RaClientConfig::builder()
-            .tls_no_check(false)
-            .tls_built_in_root_certs(false)
-            .remote_uri(kms_url.clone())
-            .tls_client_cert(cert_pair.cert_pem)
-            .tls_client_key(cert_pair.key_pem)
-            .tls_ca_cert(tmp_ca.ca_cert.clone())
-            .attestation_verifier(attestation_verifier)
-            .cert_validator(Box::new(validate_kms_rpc_cert))
-            .build()
-            .into_client()
-            .context("Failed to create client")?;
-        let kms_client = dstack_kms_rpc::kms_client::KmsClient::new(ra_client);
-        let response = kms_client
-            .get_app_key(rpc::GetAppKeyRequest {
-                api_version: 1,
-                vm_config: self.shared.sys_config.vm_config.clone(),
-            })
-            .await
-            .context("Failed to get app key")?;
-
-        let (_, ca_pem) = x509_parser::pem::parse_x509_pem(tmp_ca.ca_cert.as_bytes())
-            .context("Failed to parse ca cert")?;
-        let x509 = ca_pem.parse_x509().context("Failed to parse ca cert")?;
-        let root_pubkey = x509.public_key().raw.to_vec();
-
-        let keys = AppKeys {
-            ca_cert: tmp_ca.ca_cert,
-            disk_crypt_key: response.disk_crypt_key,
-            env_crypt_key: response.env_crypt_key,
-            k256_key: response.k256_key,
-            k256_signature: response.k256_signature,
-            gateway_app_id: response.gateway_app_id,
-            key_provider: KeyProvider::Kms {
-                url: kms_url,
-                pubkey: root_pubkey,
-                tmp_ca_key: tmp_ca.temp_ca_key,
-                tmp_ca_cert: tmp_ca.temp_ca_cert,
-            },
-        };
-        Ok((keys, response.os_image_hash))
-    }
-
     async fn request_app_keys_from_kms(&self) -> Result<AppKeys> {
         if self.shared.sys_config.kms_urls.is_empty() {
             bail!("No KMS URLs are set");
         }
+        // verify_app checks the served keys against this pin.
+        let app_epoch = config_id_verifier::bound_mr_config_v3()
+            .context("failed to read the app epoch pin")?
+            .and_then(|mr_config| mr_config.app_epoch);
+        // Refuse before any key is released; verify_app enforces it again.
+        if app_epoch.is_none() && detect_tee_variant()? == TeeVariant::DstackAmdSevSnp {
+            bail!("amd sev-snp mr_config must pin app_epoch for the KMS key provider; upgrade the VMM");
+        }
         let mut errors = vec![];
         for kms_url in &self.shared.sys_config.kms_urls {
             let kms_url = kms_rpc_url(kms_url);
-            match self.request_app_keys_from_kms_url(kms_url.clone()).await {
+            match self
+                .shared
+                .request_app_keys_from_kms(kms_url.clone(), None, app_epoch, None)
+                .await
+            {
                 Ok((keys, os_image_hash)) => {
                     // Measured here, outside the per-URL request, so that a
                     // failover can never extend os-image-hash twice.
@@ -2423,24 +2922,17 @@ impl<'a> Stage0<'a> {
         }
         Ok(())
     }
-    async fn get_keys_from_local_key_provider(&self) -> Result<AppKeys> {
-        info!("Getting keys from local key provider");
-        let provision = self
-            .vmm
-            .get_sealing_key()
-            .await
-            .context("Failed to get sealing key")?;
-        // write to fs
-        let app_keys = gen_app_keys_from_seed(
-            &provision.sk,
-            KeyProviderKind::Local,
-            Some(provision.mr.to_vec()),
-        )
-        .context("Failed to generate app keys")?;
-        Ok(app_keys)
+    fn require_encrypted_storage(&self, provider: KeyProviderKind) -> Result<()> {
+        if !parse_dstack_options(&self.shared)?.storage_encrypted {
+            bail!(
+                "the {} key provider requires encrypted storage",
+                provider.measurement_name()
+            );
+        }
+        Ok(())
     }
 
-    fn generate_tpm_app_keys(&self) -> Result<AppKeys> {
+    fn get_tpm_seed(&self) -> Result<Zeroizing<[u8; 32]>> {
         let tpm = TpmContext::detect().context("failed to detect TPM context")?;
 
         // PCR policy: platform-specific (AWS: sha384 PCR4/7/8/12/14)
@@ -2457,43 +2949,47 @@ impl<'a> Stage0<'a> {
                 "unsealed root key seed from TPM (PCR policy: {})",
                 pcr_policy.to_arg()
             );
-            return gen_app_keys_from_seed(&seed, KeyProviderKind::Tpm, None)
-                .context("failed to generate TPM app keys");
+            return Ok(Zeroizing::new(seed));
         }
 
         // No sealed seed exists, generate new one
         info!("no sealed seed found, generating new seed...");
-        let seed: [u8; 32] = tpm.get_random().context("TPM RNG unavailable")?;
+        let seed = Zeroizing::new(tpm.get_random::<32>().context("TPM RNG unavailable")?);
         // Seal the new seed under the platform PCR policy
         tpm.seal(
-            &seed,
+            seed.as_ref(),
             tpm::SEALED_NV_INDEX,
             tpm::PRIMARY_KEY_HANDLE,
             &pcr_policy,
         )
         .context("failed to seal seed to TPM")?;
 
-        gen_app_keys_from_seed(&seed, KeyProviderKind::Tpm, None)
-            .context("failed to generate TPM app keys")
+        Ok(seed)
     }
 
-    async fn request_app_keys(&self) -> Result<AppKeys> {
+    async fn request_app_keys(&self, app_info: &AppInfo) -> Result<AppKeys> {
         let key_provider = self.shared.app_compose.key_provider();
         validate_key_provider_inputs(key_provider, &self.shared.sys_config.kms_urls)?;
-        match key_provider {
-            KeyProviderKind::Kms => self.request_app_keys_from_kms().await,
-            KeyProviderKind::Local => self.get_keys_from_local_key_provider().await,
+        let (seed, provider_id) = match key_provider {
+            KeyProviderKind::Kms => return self.request_app_keys_from_kms().await,
+            KeyProviderKind::Local => {
+                let provision = self
+                    .vmm
+                    .get_sealing_key()
+                    .await
+                    .context("failed to get SGX sealing key")?;
+                (provision.sk, Some(provision.mr.to_vec()))
+            }
+            KeyProviderKind::SevSnp => (self.get_snp_seed(app_info)?, None),
+            KeyProviderKind::TdxSeal => (self.get_tdx_seal_seed(app_info)?, None),
+            KeyProviderKind::Tpm => (self.get_tpm_seed()?, None),
             KeyProviderKind::None => {
-                info!("No key provider is enabled, generating temporary app keys");
-                let seed: [u8; 32] = rand::thread_rng().gen();
-                gen_app_keys_from_seed(&seed, KeyProviderKind::None, None)
-                    .context("Failed to generate app keys")
+                info!("no key provider is enabled, generating temporary app keys");
+                (Zeroizing::new(rand::thread_rng().gen::<[u8; 32]>()), None)
             }
-            KeyProviderKind::Tpm => {
-                info!("Generating app keys from TPM");
-                self.generate_tpm_app_keys()
-            }
-        }
+        };
+        gen_app_keys_from_seed(seed.as_ref(), key_provider, provider_id)
+            .context("failed to generate app keys")
     }
 
     async fn setup_swap(&self, swap_size: u64, opts: &DstackOptions) -> Result<()> {
@@ -2575,17 +3071,38 @@ impl<'a> Stage0<'a> {
         Ok(())
     }
 
-    fn is_disk_initialized(&self, opts: &DstackOptions) -> bool {
+    fn is_disk_initialized(&self, opts: &DstackOptions) -> Result<bool> {
         let device = &self.args.device;
 
         // For encrypted storage, just check if LUKS header exists
         // The filesystem check happens after the LUKS device is opened
         let has_luks = if opts.storage_encrypted {
-            let result = cmd!(cryptsetup isLuks $device).is_ok();
-            if result {
-                info!("LUKS header detected on {}", device.display());
+            let status = Command::new("cryptsetup")
+                .arg("isLuks")
+                .arg(device)
+                .status()
+                .context("failed to run cryptsetup isLuks")?;
+            // Any other status says nothing about the header, and a disk
+            // reported as uninitialized is formatted.
+            match status.code() {
+                Some(0) => {
+                    info!("LUKS header detected on {}", device.display());
+                    true
+                }
+                // cryptsetup reports a damaged header like a missing one.
+                Some(1) => {
+                    if !is_luks_header_area_blank(device)
+                        .with_context(|| format!("failed to read {}", device.display()))?
+                    {
+                        bail!(
+                            "{} has no valid LUKS header but is not blank, refusing to format it",
+                            device.display()
+                        );
+                    }
+                    false
+                }
+                _ => bail!("failed to inspect {}: {status}", device.display()),
             }
-            result
         } else {
             false
         };
@@ -2632,10 +3149,10 @@ impl<'a> Stage0<'a> {
         if !initialized {
             info!("No existing filesystem detected on {}", device.display());
         }
-        initialized
+        Ok(initialized)
     }
 
-    async fn mount_data_disk(&self, disk_crypt_key: &str, opts: &DstackOptions) -> Result<()> {
+    async fn mount_data_disk(&self, keys: &AppKeys, opts: &DstackOptions) -> Result<()> {
         let name = "dstack_data_disk";
         let mount_point = &self.args.mount_point;
 
@@ -2648,16 +3165,21 @@ impl<'a> Stage0<'a> {
 
         cmd!(mkdir -p $mount_point).context("Failed to create mount point")?;
 
-        let disk_initialized = self.is_disk_initialized(opts);
+        let ephemeral = self.shared.app_compose.ephemeral_data_disk();
+        if ephemeral {
+            info!("discarding previous data disk contents (requirements.ephemeral_data_disk)");
+        }
+        let disk_initialized = !ephemeral && self.is_disk_initialized(opts)?;
 
         let has_filesystem = if opts.storage_encrypted && disk_initialized {
             info!("Mounting encrypted data disk");
-            let initializing =
-                self.open_encrypted_volume(disk_crypt_key, name, opts.storage_discard)?;
-            if initializing {
-                warn!("data disk initialization was interrupted, initializing it again");
+            let opened = self
+                .open_encrypted_volume(keys, name, opts.storage_discard, false)
+                .await?;
+            if !opened {
+                warn!("data disk was ephemeral or not fully initialized, initializing it again");
             }
-            !initializing
+            opened
         } else {
             disk_initialized
         };
@@ -2669,16 +3191,27 @@ impl<'a> Stage0<'a> {
 
             if !opts.storage_encrypted {
                 info!("Skipping disk encryption as requested by kernel cmdline");
-            } else if !disk_initialized {
+            } else {
                 info!("Setting up disk encryption");
-                self.luks_setup(disk_crypt_key, name, opts.storage_discard)?;
+                // An ephemeral disk is never opened again, so nothing has to be
+                // able to derive its key: no header of an earlier boot unlocks
+                // with it. Without a key provider the disk has no key epochs to
+                // migrate from.
+                let ephemeral_keys = ephemeral.then(|| AppKeys {
+                    disk_crypt_key: rand::thread_rng().gen::<[u8; 32]>().to_vec(),
+                    key_provider: KeyProvider::None { key: String::new() },
+                    ..keys.clone()
+                });
+                let keys = ephemeral_keys.as_ref().unwrap_or(keys);
+                self.luks_setup(keys, name, opts.storage_discard).await?;
             }
 
             match opts.storage_fs {
                 FsType::Zfs => {
                     info!("Creating ZFS filesystem");
-                    if disk_initialized {
-                        // The interrupted attempt may have left a pool label behind.
+                    if disk_initialized || ephemeral {
+                        // An interrupted attempt or a previous boot may have
+                        // left a pool label behind.
                         cmd!(zpool labelclear -f $fs_dev).ok();
                     }
                     let autotrim = if opts.storage_discard { "on" } else { "off" };
@@ -2700,7 +3233,9 @@ impl<'a> Stage0<'a> {
                     }
                 }
             }
-            if opts.storage_encrypted {
+            // An ephemeral disk keeps the label: its key is gone after this
+            // boot, so a boot without `ephemeral_data_disk` initializes it again.
+            if opts.storage_encrypted && !ephemeral {
                 let device = &self.args.device;
                 cmd!(cryptsetup config --label= $device)
                     .context("failed to clear the LUKS initializing label")?;
@@ -2799,28 +3334,13 @@ impl<'a> Stage0<'a> {
         Ok(())
     }
 
-    fn luks_setup(&self, disk_crypt_key: &str, name: &str, discard: bool) -> Result<()> {
+    async fn luks_setup(&self, keys: &AppKeys, name: &str, discard: bool) -> Result<()> {
+        luks::clear_luks_header_area(&self.args.device)
+            .context("failed to clear the LUKS header area")?;
+        let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         let root_hd = &self.args.device;
-        let sector_offset = PAYLOAD_OFFSET / 512;
         info!("Formatting encrypted disk");
-        let sector_offset = sector_offset.to_string();
-        let mut child = Command::new("cryptsetup")
-            .args([
-                "luksFormat",
-                "--type",
-                "luks2",
-                "--offset",
-                &sector_offset,
-                "--cipher",
-                "aes-xts-plain64",
-                "--pbkdf",
-                "pbkdf2",
-                "--label",
-                LUKS_INITIALIZING_LABEL,
-                "-d-",
-            ])
-            .arg(root_hd)
-            .arg(name)
+        let mut child = luks_format_command(root_hd)
             .stdin(Stdio::piped())
             .spawn()
             .context("Failed to start cryptsetup luksFormat")?;
@@ -2837,19 +3357,28 @@ impl<'a> Stage0<'a> {
         {
             bail!("Failed to setup luks volume");
         }
-        self.open_encrypted_volume(disk_crypt_key, name, discard)?;
+        if let Some(epoch) = kms_root_epoch(keys).filter(|epoch| *epoch > 0 || keys.app_epoch() > 0)
+        {
+            write_luks_epochs(root_hd, 0, epoch, keys.app_epoch())?;
+        }
+        self.open_encrypted_volume(keys, name, discard, true)
+            .await?;
         Ok(())
     }
 
-    /// Returns whether the header still carries the initializing label.
-    fn open_encrypted_volume(
+    /// Open the data disk after bringing it to the current key epochs.
+    ///
+    /// Returns `false`, leaving the disk closed, when it carries the
+    /// initializing label, unless the disk was just formatted.
+    async fn open_encrypted_volume(
         &self,
-        disk_crypt_key: &str,
+        keys: &AppKeys,
         name: &str,
         discard: bool,
+        formatted: bool,
     ) -> Result<bool> {
         let root_hd = &self.args.device;
-        let disk_crypt_key = disk_crypt_key.trim();
+        let disk_crypt_key = hex::encode(&keys.disk_crypt_key);
         // Create a private tmpfs mount to ensure the header stays in-memory.
         let tmp_hdr_dir = "/tmp/dstack-luks-header";
         let in_mem_hdr = format!("{tmp_hdr_dir}/luks-header");
@@ -2866,14 +3395,33 @@ impl<'a> Stage0<'a> {
             info "Mounting tmpfs for in-memory LUKS header";
             mkdir -p $tmp_hdr_dir;
             mount -t tmpfs -o size=64M,mode=0700,nosuid,nodev,noexec tmpfs $tmp_hdr_dir;
-            info "Loading the LUKS2 header";
-            cryptsetup luksHeaderBackup --header-backup-file=$in_mem_hdr $root_hd;
         }
-        .context("Failed to load LUKS2 header")?;
+        .context("Failed to mount tmpfs for the LUKS2 header")?;
 
-        let hdr_file = fs::File::open(&in_mem_hdr).context("Failed to open LUKS2 header")?;
-        let initializing =
-            validate_luks2_headers(hdr_file).context("Failed to validate LUKS2 header")?;
+        let hdr = Path::new(&in_mem_hdr);
+        let header = load_luks_header(root_hd, hdr)?;
+        if header.needs_format(formatted)? {
+            return Ok(false);
+        }
+        if let Some(current) = kms_root_epoch(keys) {
+            let old_key = async |root, app| {
+                if formatted {
+                    bail!("the LUKS header was replaced after formatting the data disk");
+                }
+                if !self.shared.app_compose.unsafe_allow_disk_migration() {
+                    bail!(
+                        "the data disk is at key epochs (root {root}, app {app}); \
+                         set requirements.unsafe_allow_disk_migration to migrate it"
+                    );
+                }
+                let old = self.shared.request_historical_keys(keys, root, app).await?;
+                Ok(hex::encode(&old.disk_crypt_key))
+            };
+            let target = (current, keys.app_epoch());
+            sync_luks_epochs(root_hd, hdr, header, &disk_crypt_key, target, old_key)
+                .await
+                .context("failed to migrate the data disk key")?;
+        }
 
         info!("Opening the device");
         let mut command = Command::new("cryptsetup");
@@ -2917,7 +3465,7 @@ impl<'a> Stage0<'a> {
             info!("Waiting for device mapper {}...", dm_path);
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        Ok(initializing)
+        Ok(true)
     }
 
     async fn measure_app_info(&self) -> Result<AppInfo> {
@@ -2939,13 +3487,21 @@ impl<'a> Stage0<'a> {
             );
         }
 
-        let disk_reusable = !key_provider.is_none();
-        if ((!disk_reusable) && !is_snp) || instance_info.instance_id_seed.is_empty() {
+        if instance_info.instance_id_seed.is_empty() {
             instance_info.instance_id_seed = {
                 let mut rand_id = vec![0u8; 20];
                 getrandom::fill(&mut rand_id)?;
                 rand_id
             };
+        } else if instance_info.instance_id_seed.len() != 20 {
+            // Still used as given: rejecting or replacing it would fail the boot
+            // or change the instance id of an existing CVM. The id is only
+            // unique together with the app id; a seed of another length makes
+            // even that depend on the platform binding.
+            warn!(
+                "instance_id_seed is {} bytes, expected 20",
+                instance_info.instance_id_seed.len()
+            );
         }
         let instance_id = if self.shared.app_compose.no_instance_id {
             vec![]
@@ -3020,37 +3576,59 @@ impl<'a> Stage0<'a> {
         })
     }
 
-    fn verify_app(&self, app_info: &AppInfo, keys: &AppKeys) -> Result<()> {
-        config_id_verifier::verify_mr_config_id(
-            &app_info.compose_hash,
-            &app_info.gpu_policy_hash,
-            &app_info.init_script_hashes,
-            &app_info
+    fn verify_app_config(
+        &self,
+        app_info: &AppInfo,
+        provider: KeyProviderKind,
+        provider_id: &[u8],
+        app_epoch: Option<u32>,
+    ) -> Result<()> {
+        config_id_verifier::verify_mr_config_id(config_id_verifier::LocalMrConfigValues {
+            compose_hash: &app_info.compose_hash,
+            gpu_policy_hash: &app_info.gpu_policy_hash,
+            init_script_hashes: &app_info.init_script_hashes,
+            app_id: &app_info
                 .instance_info
                 .app_id
                 .as_slice()
                 .try_into()
                 .ok()
                 .context("Invalid app id")?,
-            &app_info.instance_info.instance_id,
+            instance_id: &app_info.instance_info.instance_id,
+            key_provider: provider,
+            key_provider_id: provider_id,
+            app_epoch,
+        })?;
+        self.verify_key_provider_id(provider_id)
+    }
+
+    fn verify_app(&self, app_info: &AppInfo, keys: &AppKeys) -> Result<()> {
+        let app_epoch = kms_app_epoch(keys);
+        self.verify_app_config(
+            app_info,
             keys.key_provider.kind(),
             keys.key_provider.id(),
+            app_epoch,
         )?;
-        self.verify_key_provider_id(keys.key_provider.id())?;
-        // TPM uses an empty id: the instance app-root pubkey is not a stable
-        // provider identity and must not enter the launch measurement chain.
-        let kp_info = match &keys.key_provider {
-            KeyProvider::None { .. } => KeyProviderInfo::new("none".into(), "".into()),
-            KeyProvider::Local { .. } => {
-                KeyProviderInfo::new("local-sgx".into(), hex::encode(keys.key_provider.id()))
-            }
-            KeyProvider::Tpm { .. } => KeyProviderInfo::new("tpm".into(), "".into()),
-            KeyProvider::Kms { .. } => {
-                KeyProviderInfo::new("kms".into(), hex::encode(keys.key_provider.id()))
-            }
-        };
+        let kp_info = KeyProviderInfo::new(
+            keys.key_provider.kind().measurement_name().into(),
+            hex::encode(keys.key_provider.id()),
+        );
         emit_key_provider_info(&kp_info)?;
+        if let Some(app_epoch) = app_epoch {
+            emit_runtime_event("app-epoch", &app_epoch.to_be_bytes())?;
+        }
         Ok(())
+    }
+
+    async fn persist_instance_info(&self, instance_info: &InstanceInfo) -> Result<()> {
+        if self.shared.sys_config.host_api_url.is_none() {
+            bail!("persisting the instance info requires the host API");
+        }
+        self.vmm
+            .notify("instance.info", &serde_json::to_string(instance_info)?)
+            .await
+            .context("failed to persist the instance info")
     }
 
     async fn setup_fs(self) -> Result<Stage1<'a>> {
@@ -3065,7 +3643,7 @@ impl<'a> Stage0<'a> {
             .notify_q("boot.progress", "requesting app keys")
             .await;
         let app_keys = self
-            .request_app_keys()
+            .request_app_keys(&app_info)
             .await
             .context("Failed to request app keys")?;
         if app_keys.disk_crypt_key.is_empty() {
@@ -3102,8 +3680,14 @@ impl<'a> Stage0<'a> {
             opts.storage_encrypted, opts.storage_fs
         );
 
-        self.mount_data_disk(&hex::encode(&app_keys.disk_crypt_key), &opts)
-            .await?;
+        // The tdx-seal key is bound to the instance id, so a seed generated on
+        // this boot must reach the host before it is used to format the disk.
+        if self.shared.app_compose.key_provider() == KeyProviderKind::TdxSeal
+            && self.shared.instance_info.instance_id_seed.is_empty()
+        {
+            self.persist_instance_info(&app_info.instance_info).await?;
+        }
+        self.mount_data_disk(&app_keys, &opts).await?;
         self.setup_swap(self.shared.app_compose.swap_size, &opts)
             .await?;
         self.vmm
@@ -3128,25 +3712,76 @@ impl<'a> Stage0<'a> {
 }
 
 impl Stage1<'_> {
-    fn decrypt_env_vars(
-        &self,
-        key: &[u8],
-        ciphertext: &[u8],
-        allowed: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, String>> {
-        let vars = if !ciphertext.is_empty() {
-            info!("Processing encrypted env");
-            let env_crypt_key: [u8; 32] = key.try_into().ok().context(
-                "encrypted env is present but the key provider gave no valid env crypt key",
+    /// Decrypt the host-supplied env, preferring the sealed format.
+    async fn decrypt_env(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let current_secret = self.keys.sealed_env_key.as_slice();
+        if let Some(sealed_env) = &self.shared.sealed_env {
+            let envelope: SealedEnv =
+                serde_json::from_slice(sealed_env).context("failed to parse sealed env")?;
+            if envelope.version != 1 {
+                bail!("unsupported sealed env version: {}", envelope.version);
+            }
+            if envelope.enc.len() != 32 {
+                bail!("sealed env encapsulated key must be 32 bytes");
+            }
+            let payload = [envelope.enc, envelope.ciphertext].concat();
+            let (current_root, current_app) = (self.keys.root_epoch(), self.keys.app_epoch());
+            if envelope.root_epoch > current_root || envelope.app_epoch > current_app {
+                bail!(
+                    "sealed env epoch (root {}, app {}) exceeds current epoch (root {current_root}, app {current_app})",
+                    envelope.root_epoch,
+                    envelope.app_epoch
+                );
+            }
+            let historical;
+            let secret = if envelope.root_epoch == current_root && envelope.app_epoch == current_app
+            {
+                current_secret
+            } else {
+                historical = self
+                    .shared
+                    .request_historical_keys(&self.keys, envelope.root_epoch, envelope.app_epoch)
+                    .await?;
+                historical.sealed_env_key.as_slice()
+            };
+            let plaintext = crate::crypto::sealed_env_decrypt(
+                secret,
+                &sealed_env_info_at_epochs(envelope.root_epoch, envelope.app_epoch),
+                &payload,
             )?;
-            let decrypted_json =
-                dh_decrypt(env_crypt_key, ciphertext).context("Failed to decrypt env file")?;
-            crate::parse_env_file::parse_env(&decrypted_json, allowed)?
-        } else {
-            info!("No encrypted env, using default");
-            Default::default()
+            if envelope.root_epoch == current_root && envelope.app_epoch == current_app {
+                return Ok((plaintext, Vec::new()));
+            }
+            let sealed = seal_env_at_epochs(current_secret, current_root, current_app, &plaintext)?;
+            return Ok((plaintext, sealed));
+        }
+        let ciphertext = &self.shared.encrypted_env;
+        let current_key = env_crypt_key(&self.keys.env_crypt_key)?;
+        let plaintext = match dh_decrypt(current_key, ciphertext) {
+            Ok(plaintext) => return Ok((plaintext, Vec::new())),
+            Err(_) => {
+                let current = self.keys.root_epoch();
+                // Legacy encryption is only issued at app epoch zero.
+                let epochs = (0..=current)
+                    .rev()
+                    .filter(|root| *root != current || self.keys.app_epoch() != 0);
+                decrypt_historical_env(ciphertext, epochs, async |root| {
+                    Ok(self
+                        .shared
+                        .request_historical_keys(&self.keys, root, 0)
+                        .await?
+                        .env_crypt_key)
+                })
+                .await?
+            }
         };
-        Ok(vars)
+        let sealed = seal_env_at_epochs(
+            current_secret,
+            self.keys.root_epoch(),
+            self.keys.app_epoch(),
+            &plaintext,
+        )?;
+        Ok((plaintext, sealed))
     }
 
     fn write_env_file(&self, env_vars: &BTreeMap<String, String>) -> Result<()> {
@@ -3163,26 +3798,35 @@ impl Stage1<'_> {
         Ok(())
     }
 
-    fn unseal_env_vars(&self) -> Result<BTreeMap<String, String>> {
-        let allowed_envs: BTreeSet<String> = self
-            .shared
-            .app_compose
-            .allowed_envs
-            .iter()
-            .cloned()
-            .collect();
-        // Decrypt env file
-        let decrypted_env = self.decrypt_env_vars(
-            &self.keys.env_crypt_key,
-            &self.shared.encrypted_env,
-            &allowed_envs,
-        )?;
+    async fn unseal_env_vars(&self) -> Result<BTreeMap<String, String>> {
+        let allowed_envs =
+            crate::parse_env_file::parse_allowed_envs(&self.shared.app_compose.allowed_envs)?;
+        let (decrypted_env, sealed) =
+            if self.shared.sealed_env.is_none() && self.shared.encrypted_env.is_empty() {
+                info!("No encrypted env, using default");
+                (Default::default(), Vec::new())
+            } else {
+                info!("Processing encrypted env");
+                let (plaintext, sealed) = self.decrypt_env().await?;
+                (
+                    crate::parse_env_file::parse_env(&plaintext, &allowed_envs)?,
+                    sealed,
+                )
+            };
         self.write_env_file(&decrypted_env)?;
+        // Sent on every boot, empty when nothing changed: it closes the host's
+        // env update window, which must be shut before any application code
+        // runs, or that code could replace the env the next boot reads.
+        close_env_window(
+            || self.vmm.update_sealed_env(sealed.clone()),
+            &ENV_WINDOW_RETRY_DELAYS,
+        )
+        .await?;
         Ok(decrypted_env)
     }
 
     async fn setup(&self) -> Result<()> {
-        let _envs = self.unseal_env_vars()?;
+        let _envs = self.unseal_env_vars().await?;
         self.link_files()?;
         self.setup_socket_dir()?;
         self.setup_guest_agent_config()?;
@@ -3279,313 +3923,67 @@ impl Stage1<'_> {
     }
 }
 
-macro_rules! const_pad {
-    ($s:expr, $len:expr) => {
-        const {
-            assert!($s.len() <= $len, "The s is too long");
-            let mut padded: [u8; $len] = [0; $len];
-            let mut i = 0;
-            while i < $s.len() {
-                padded[i] = $s[i];
-                i += 1;
-            }
-            padded
+/// Waits between attempts to close the env update window.
+const ENV_WINDOW_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+/// Close the host's env update window, retrying `update` after each delay
+/// while the host gives no answer. Fails if the window may still be open.
+async fn close_env_window<F, Fut>(mut update: F, delays: &[Duration]) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    for delay in delays {
+        match update().await {
+            Ok(()) => return Ok(()),
+            Err(err) => warn!("failed to close the env update window, retrying: {err:#}"),
         }
-    };
+        tokio::time::sleep(*delay).await;
+    }
+    update().await.context(
+        "the host did not confirm that the env update window is closed; refusing to start applications",
+    )
 }
 
-const PAYLOAD_OFFSET: u64 = 16777216;
-
-/// Set by luksFormat and cleared once the filesystem exists, so a disk still
-/// carrying it was interrupted mid-initialization and holds no data.
-const LUKS_INITIALIZING_LABEL: &str = "dstack-initializing";
-
-/// Returns whether the primary header carries [`LUKS_INITIALIZING_LABEL`].
-fn validate_luks2_headers(mut reader: impl std::io::Read) -> Result<bool> {
-    let initializing = validate_single_luks2_header(&mut reader, 0)?;
-    validate_single_luks2_header(&mut reader, 1)?;
-    Ok(initializing)
+async fn decrypt_historical_env<I, F, Fut>(
+    ciphertext: &[u8],
+    epochs: I,
+    mut key_at: F,
+) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = u32>,
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    for epoch in epochs {
+        let decrypted = key_at(epoch)
+            .await
+            .and_then(|key| dh_decrypt(env_crypt_key(&key)?, ciphertext));
+        match decrypted {
+            Ok(plaintext) => return Ok(plaintext),
+            Err(err) => warn!("failed to open legacy env at root epoch {epoch}: {err:#}"),
+        }
+    }
+    bail!("failed to decrypt legacy env with accessible historical keys")
 }
 
-fn validate_single_luks2_header(mut reader: impl std::io::Read, hdr_ind: u64) -> Result<bool> {
-    let mut hdr_data = vec![0u8; 4096];
-    reader
-        .read_exact(&mut hdr_data)
-        .context("Failed to read LUKS header")?;
-    let header =
-        LuksHeader::read_from(&mut &hdr_data[..]).context("Failed to decode LUKS header")?;
-    let LuksHeader {
-        magic,
-        version,
-        hdr_size,
-        seqid: _,
-        label,
-        csum_alg,
-        salt: _,
-        uuid: _,
-        subsystem,
-        hdr_offset,
-        csum: _,
-        ..
-    } = header;
-
-    let expected_magic = match hdr_ind {
-        0 => [76, 85, 75, 83, 186, 190],
-        1 => [83, 75, 85, 76, 186, 190],
-        _ => bail!("Invalid LUKS header index: {hdr_ind}"),
-    };
-    if magic != expected_magic {
-        bail!("Invalid LUKS magic: {magic:?}");
+fn kms_root_epoch(keys: &AppKeys) -> Option<u32> {
+    match keys.key_provider {
+        KeyProvider::Kms { root_epoch, .. } => Some(root_epoch),
+        _ => None,
     }
-    if version != 2 {
-        bail!("Invalid LUKS version: {version}");
-    }
-    let initializing = label == const_pad!(LUKS_INITIALIZING_LABEL.as_bytes(), 48);
-    if !initializing && label != [0; 48] {
-        bail!("Invalid LUKS label: {:?}", label);
-    }
-    if csum_alg != const_pad!(b"sha256", 32) {
-        bail!("Invalid LUKS checksum algorithm");
-    }
-    if subsystem != [0; 48] {
-        bail!("Invalid LUKS subsystem");
-    }
-    if hdr_offset != hdr_ind * hdr_size {
-        bail!("Invalid LUKS header offset: {hdr_offset}");
-    }
-    if !(4096..=1024 * 1024 * 16).contains(&hdr_size) {
-        bail!("Invalid LUKS header size: {hdr_size}");
-    }
-
-    // Check JSON
-    let json_size = hdr_size - 4096;
-    let mut jsn_data = vec![0u8; json_size as usize];
-    reader
-        .read_exact(&mut jsn_data)
-        .context("Failed to read LUKS JSON")?;
-    let json_end = jsn_data
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(jsn_data.len());
-    jsn_data.truncate(json_end);
-
-    let json = LuksJson::read_from(&mut &jsn_data[..]).context("Failed to decode LUKS JSON")?;
-    let LuksJson {
-        keyslots,
-        tokens,
-        segments,
-        digests,
-        config:
-            LuksConfig {
-                json_size: _,
-                keyslots_size: _,
-                flags,
-                requirements,
-            },
-    } = json;
-
-    if keyslots.len() != 1 {
-        bail!("Invalid LUKS keyslots");
-    }
-    if !tokens.is_empty() {
-        bail!("Invalid LUKS tokens");
-    }
-    if segments.len() != 1 {
-        bail!("Invalid LUKS segments");
-    }
-    if digests.len() != 1 {
-        bail!("Invalid LUKS digests");
-    }
-    if flags.is_some() {
-        bail!("Invalid LUKS flags");
-    }
-    if requirements.is_some() {
-        bail!("Invalid LUKS requirements");
-    }
-
-    {
-        let first_keyslot = keyslots.get(&0).context("no LUKS keyslot")?;
-        let LuksKeyslot::luks2 {
-            key_size,
-            area,
-            kdf,
-            af,
-            priority,
-        } = first_keyslot;
-        if area.encryption() != "aes-xts-plain64" {
-            bail!("Invalid LUKS keyslot encryption: {}", area.encryption());
-        }
-        // Pin where the encrypted key material is read from. The binary area
-        // must sit between the two header copies and the encrypted payload;
-        // otherwise a host with raw disk access could redirect it elsewhere.
-        let area_end = area.offset().checked_add(area.size());
-        if area.offset() < 2 * hdr_size || area_end.is_none_or(|end| end > PAYLOAD_OFFSET) {
-            bail!(
-                "Invalid LUKS keyslot area: offset={} size={}",
-                area.offset(),
-                area.size()
-            );
-        }
-        if *key_size != 64 {
-            bail!("Invalid LUKS keyslot key size: {key_size}");
-        }
-        if area.key_size() != 64 {
-            bail!("Invalid LUKS keyslot key size: {}", area.key_size());
-        }
-        {
-            let LuksKdf::pbkdf2 {
-                hash,
-                iterations: _,
-                // Salts are left unchecked on purpose: the passphrase is
-                // high-entropy and KMS-derived, so an attacker-chosen salt
-                // buys nothing without it (see security report #552).
-                salt: _,
-            } = kdf
-            else {
-                bail!("Invalid LUKS keyslot KDF");
-            };
-            if hash != "sha256" {
-                bail!("Invalid LUKS keyslot hash: {hash}");
-            }
-        }
-        {
-            let LuksAf::luks1 { hash, stripes } = af;
-            if hash != "sha256" {
-                bail!("Invalid LUKS keyslot hash: {hash}");
-            }
-            if *stripes != 4000 {
-                bail!("Invalid LUKS keyslot stripes: {stripes}");
-            }
-        }
-        if priority.is_some() {
-            bail!("Invalid LUKS keyslot priority");
-        }
-    }
-
-    {
-        let first_segment = segments.get(&0).context("no LUKS segment")?;
-        let LuksSegment::crypt {
-            offset,
-            size,
-            iv_tweak,
-            encryption,
-            sector_size,
-            integrity,
-            flags,
-        } = first_segment;
-        if *offset != PAYLOAD_OFFSET {
-            bail!("Invalid LUKS segment offset");
-        }
-        if *size != LuksSegmentSize::dynamic {
-            bail!("Invalid LUKS segment size");
-        }
-        if *iv_tweak != 0 {
-            bail!("Invalid LUKS segment IV tweak");
-        }
-        if encryption != "aes-xts-plain64" {
-            bail!("Invalid LUKS segment encryption");
-        }
-        if *sector_size != 512 {
-            bail!("Invalid LUKS segment sector size");
-        }
-        if integrity.is_some() {
-            bail!("Invalid LUKS segment integrity");
-        }
-        if flags.is_some() {
-            bail!("Invalid LUKS segment flags");
-        }
-    }
-    {
-        let first_digest = digests.get(&0).context("no LUKS digest")?;
-        let LuksDigest::pbkdf2 {
-            keyslots,
-            segments,
-            hash,
-            digest: _,
-            iterations: _,
-            salt: _,
-        } = first_digest;
-        if hash != "sha256" {
-            bail!("Invalid LUKS digest hash: {hash}");
-        }
-        if keyslots != &[0] {
-            bail!("Invalid LUKS digest keyslots: {keyslots:?}");
-        }
-        if segments != &[0] {
-            bail!("Invalid LUKS digest segments: {segments:?}");
-        }
-    }
-    Ok(initializing)
 }
 
-#[test]
-fn test_validate_luks2_header() {
-    let mut header_data = include_bytes!("../tests/fixtures/luks_header_good").to_vec();
-    assert!(
-        !validate_luks2_headers(&mut &header_data[..]).expect("Failed to validate LUKS2 header")
-    );
-    header_data[24..24 + LUKS_INITIALIZING_LABEL.len()]
-        .copy_from_slice(LUKS_INITIALIZING_LABEL.as_bytes());
-    assert!(validate_luks2_headers(&mut &header_data[..]).expect("Failed to validate LUKS2 header"));
-    let header_data = include_bytes!("../tests/fixtures/luks_header_cipher_null").to_vec();
-    let error = validate_luks2_headers(&mut &header_data[..]).unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("Invalid LUKS keyslot encryption"));
-}
-
-#[test]
-fn test_validate_luks2_header_rejects_out_of_range_keyslot_area() {
-    // Redirect the keyslot binary area below the header region. Same length
-    // so the surrounding header stays intact; "00768" parses to 768, which is
-    // inside the header copies (< 2 * hdr_size) rather than the metadata gap.
-    let mut header = include_bytes!("../tests/fixtures/luks_header_good").to_vec();
-    let patched = patch_luks_json(&mut header, br#""offset":"32768""#, br#""offset":"00768""#);
-    assert_eq!(patched, 2, "expected to patch both header copies");
-    let error = validate_luks2_headers(&mut &header[..]).unwrap_err();
-    assert!(error.to_string().contains("Invalid LUKS keyslot area"));
-}
-
-/// Replace `needle` with `replacement` inside every LUKS JSON region, keeping
-/// each region the same length by giving back trailing NUL padding.
-#[cfg(test)]
-fn patch_luks_json(header: &mut [u8], needle: &[u8], replacement: &[u8]) -> usize {
-    assert!(replacement.len() >= needle.len());
-    let grow = replacement.len() - needle.len();
-    let mut patched = 0;
-    let mut i = 0;
-    while i + needle.len() <= header.len() {
-        if &header[i..i + needle.len()] != needle {
-            i += 1;
-            continue;
-        }
-        let tail = &mut header[i..];
-        let end = tail.iter().position(|b| *b == 0).expect("NUL padding");
-        assert!(end + grow < tail.len(), "not enough NUL padding");
-        tail.copy_within(needle.len()..end, replacement.len());
-        tail[..replacement.len()].copy_from_slice(replacement);
-        patched += 1;
-        i += replacement.len();
+fn kms_app_epoch(keys: &AppKeys) -> Option<u32> {
+    match keys.key_provider {
+        KeyProvider::Kms { app_epoch, .. } => Some(app_epoch),
+        _ => None,
     }
-    patched
-}
-
-#[test]
-fn test_validate_luks2_header_rejects_keyslot_area_that_overflows() {
-    let mut header = include_bytes!("../tests/fixtures/luks_header_good").to_vec();
-    // 2**64 - 32768 + 1000: added to the accepted offset 32768 it wraps to
-    // 1000, which is below PAYLOAD_OFFSET.
-    let patched = patch_luks_json(
-        &mut header,
-        br#""size":"258048""#,
-        br#""size":"18446744073709519848""#,
-    );
-    assert_eq!(patched, 2, "expected to patch both header copies");
-    let error = validate_luks2_headers(&mut &header[..]).unwrap_err();
-    assert!(
-        error.to_string().contains("Invalid LUKS keyslot area"),
-        "{error:#}"
-    );
 }
 
 #[cfg(test)]
@@ -3964,6 +4362,65 @@ fn test_launch_token_from_user_config_rejects_missing_or_invalid_token() {
         .contains("failed to parse user_config as JSON"));
 }
 
+/// `dstack.storage_encrypted` decides whether the data disk is written in the
+/// clear, so a value nobody meant must not be taken for either answer.
+#[test]
+fn storage_encryption_takes_exact_spellings_and_the_last_one_counts() {
+    let encrypted =
+        |cmdline: &str| parse_dstack_cmdline(cmdline).map(|options| options.storage_encrypted);
+    assert!(encrypted("console=ttyS0\n").unwrap());
+    for (off, on) in [("0", "1"), ("false", "true"), ("no", "yes"), ("off", "on")] {
+        let off = format!("dstack.storage_encrypted={off}");
+        let on = format!("dstack.storage_encrypted={on}");
+        assert!(!encrypted(&format!("{on} {off}\n")).unwrap(), "{off}");
+        assert!(encrypted(&format!("{off} {on}\n")).unwrap(), "{on}");
+    }
+    for value in ["", "2", "FALSE", "Off", "\"0\"", "0,1"] {
+        let cmdline = format!("dstack.storage_encrypted={value}");
+        assert!(encrypted(&cmdline).is_err(), "{cmdline}");
+    }
+}
+
+/// Each refused case differs from an accepted one in a single input.
+#[test]
+fn secure_time_needs_a_tsc_the_host_cannot_move() {
+    use TeeVariant::*;
+
+    let accepts = |platform, secure_tsc: Option<&str>, clocksource: Option<&str>| {
+        let sysfs = tempfile::tempdir().unwrap();
+        let system = sysfs.path().join("devices/system");
+        for (dir, file, content) in [
+            ("cpu/sev", "secure_tsc", secure_tsc),
+            (
+                "clocksource/clocksource0",
+                "current_clocksource",
+                clocksource,
+            ),
+        ] {
+            fs::create_dir_all(system.join(dir)).unwrap();
+            if let Some(content) = content {
+                fs::write(system.join(dir).join(file), content).unwrap();
+            }
+        }
+        verify_secure_clock(platform, sysfs.path()).is_ok()
+    };
+    let (one, tsc) = (Some("1\n"), Some("tsc\n"));
+    assert!(accepts(DstackTdx, None, tsc));
+    assert!(accepts(DstackGcpTdx, None, tsc));
+    assert!(accepts(DstackAmdSevSnp, one, tsc));
+
+    for clocksource in [Some("kvm-clock\n"), None] {
+        assert!(!accepts(DstackTdx, None, clocksource));
+        assert!(!accepts(DstackGcpTdx, None, clocksource));
+        assert!(!accepts(DstackAmdSevSnp, one, clocksource));
+    }
+    for secure_tsc in [Some("0\n"), None] {
+        assert!(!accepts(DstackAmdSevSnp, secure_tsc, tsc));
+    }
+    assert!(!accepts(DstackAwsNitroTpm, one, tsc));
+    assert!(!accepts(DstackNitroEnclave, one, tsc));
+}
+
 #[cfg(test)]
 mod kms_provider_inventory_tests {
     use super::{kms_rpc_url, validate_key_provider_inputs};
@@ -3995,10 +4452,53 @@ mod kms_provider_inventory_tests {
 }
 
 #[cfg(test)]
+mod wg_key_proof_tests {
+    use super::{build_wg_key_proof, wg_key_proof, InfoResponse};
+    use anyhow::anyhow;
+
+    const CLIENT_SK: &str = "WCwzH5ldiytV13648mAYDqvo3TJ7oVO0uk6a+PQRaFM=";
+    const CLIENT_PK: &str = "un2Su94T3QglHE4DiL4ZrZ2iCIDhZlF2cS71h1pXUlo=";
+    const GATEWAY_SK: &str = "aP33GjsVN0Pz8E4gsggEIjf7Z3f+g2Pn6/+5QMnG0GI=";
+    const GATEWAY_PK: &str = "yZccXHB08kzYxfvKq/OXUiGSOwpSTrvZuQ05XmxA5wI=";
+
+    fn info(wg_public_key: &str) -> anyhow::Result<InfoResponse> {
+        Ok(InfoResponse {
+            wg_public_key: wg_public_key.to_string(),
+            ..Default::default()
+        })
+    }
+
+    fn identity() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        Ok((vec![1; 20], vec![2; 20]))
+    }
+
+    #[test]
+    fn attaches_proof_when_gateway_reports_its_key() {
+        let proof = build_wg_key_proof(info(GATEWAY_PK), CLIENT_SK, identity).unwrap();
+        assert_eq!(proof.gateway_public_key, GATEWAY_PK);
+        wg_key_proof::verify(&proof, GATEWAY_SK, CLIENT_PK, &[1; 20], &[2; 20]).unwrap();
+    }
+
+    #[test]
+    fn skips_proof_for_older_or_unreachable_gateways() {
+        assert!(build_wg_key_proof(info(""), CLIENT_SK, identity).is_none());
+        assert!(build_wg_key_proof(Err(anyhow!("down")), CLIENT_SK, identity).is_none());
+    }
+
+    #[test]
+    fn skips_proof_it_cannot_build() {
+        let no_identity = || Err(anyhow!("no app info"));
+        assert!(build_wg_key_proof(info(GATEWAY_PK), CLIENT_SK, no_identity).is_none());
+        assert!(build_wg_key_proof(info("garbage"), CLIENT_SK, identity).is_none());
+    }
+}
+
+#[cfg(test)]
 mod gateway_registration_refresh_tests {
     use super::{
-        carry_cluster_preference, gateway_rpc_url, order_by_stickiness, record_accepting_url,
-        wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts,
+        carry_cluster_preference, gateway_app_ids, gateway_rpc_url, order_by_stickiness,
+        parse_wg_ip, parse_wg_public_key, record_accepting_url, validate_wg_endpoint,
+        wireguard_endpoint_filters, wireguard_endpoint_hosts, GatewayKeyStore, IssuedClientCerts,
     };
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -4303,6 +4803,25 @@ mod gateway_registration_refresh_tests {
     }
 
     #[test]
+    fn gateway_app_ids_accept_a_list() {
+        let (a, b) = ("aa".repeat(20), "BB".repeat(20));
+        assert_eq!(
+            gateway_app_ids(&format!("0x{a}, {b}")).unwrap(),
+            Some(vec![vec![0xaa; 20], vec![0xbb; 20]])
+        );
+        assert_eq!(gateway_app_ids("any").unwrap(), None);
+    }
+
+    #[test]
+    fn gateway_app_ids_reject_a_value_without_a_valid_id() {
+        // A mistyped character splits the id into fragments that may still be hex.
+        let mistyped = format!("0x{}g{}", "a".repeat(10), "a".repeat(29));
+        for value in ["", &"a".repeat(39), &mistyped] {
+            assert!(gateway_app_ids(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
     fn key_store_round_trip_is_private_and_stable() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("gateway-cache.json");
@@ -4348,5 +4867,305 @@ Endpoint = [2001:db8::1]:51822
             ["gateway.example.com", "192.0.2.1", "2001:db8::1"]
         );
         assert!(wireguard_endpoint_hosts("Endpoint = missing-port").is_err());
+    }
+
+    #[test]
+    fn wireguard_endpoints_are_admitted_in_every_family_they_can_have() {
+        let config = "Endpoint = 192.0.2.1:51821\nEndpoint = [2001:db8::1]:51822\nEndpoint = gateway.example.com:51823\n";
+        let filters: Vec<_> = wireguard_endpoint_hosts(config)
+            .unwrap()
+            .iter()
+            .map(|host| wireguard_endpoint_filters(host))
+            .collect();
+        assert_eq!(
+            filters,
+            [
+                &["iptables"][..],
+                &["ip6tables"],
+                &["iptables", "ip6tables"],
+            ]
+        );
+    }
+
+    #[test]
+    fn wireguard_fields_reject_config_syntax() {
+        for endpoint in [
+            "gateway.example.com:51820",
+            "192.0.2.1:51821",
+            "[2001:db8::1]:51822",
+        ] {
+            assert_eq!(validate_wg_endpoint(endpoint).unwrap(), endpoint);
+        }
+        for endpoint in [
+            "",
+            "192.0.2.1",
+            "192.0.2.1:99999",
+            "0.0.0.0/0:1",
+            "192.0.2.1:51820\n[Interface]\nPostUp = id",
+            "gateway\nPostUp:51820",
+            "[not-v6]:51820",
+        ] {
+            assert!(validate_wg_endpoint(endpoint).is_err(), "{endpoint:?}");
+        }
+
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert_eq!(parse_wg_public_key(key).unwrap(), key);
+        assert!(parse_wg_public_key(&format!("{key}\nPostUp = id")).is_err());
+        assert!(parse_wg_public_key("AAAA").is_err());
+
+        assert!(parse_wg_ip("10.0.0.2").is_ok());
+        assert!(parse_wg_ip("10.0.0.2/32\n[Interface]").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sealed_env_file_tests {
+    use super::*;
+
+    fn stage(args: &SetupArgs, sealed_env: Option<Vec<u8>>, encrypted_env: Vec<u8>) -> Stage1<'_> {
+        Stage1 {
+            args,
+            vmm: HostApi::default(),
+            shared: HostShared {
+                dir: HostShareDir::new(&args.work_dir),
+                sys_config: serde_json::from_value(serde_json::json!({"vm_config": ""})).unwrap(),
+                app_compose: serde_json::from_value(serde_json::json!({
+                    "manifest_version": "2", "name": "sealed-test", "runner": "docker-compose"
+                }))
+                .unwrap(),
+                instance_info: InstanceInfo::default(),
+                sealed_env,
+                encrypted_env,
+            },
+            keys: AppKeys {
+                disk_crypt_key: vec![],
+                env_crypt_key: vec![9; 32],
+                sealed_env_key: vec![7; 32],
+                k256_key: vec![],
+                k256_signature: vec![],
+                gateway_app_id: String::new(),
+                ca_cert: String::new(),
+                key_provider: KeyProvider::Kms {
+                    app_epoch: 0,
+                    url: "http://127.0.0.1:1".into(),
+                    pubkey: vec![],
+                    root_epoch: 3,
+                },
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_preserves_env_at_the_current_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = SetupArgs {
+            work_dir: dir.path().into(),
+            device: "unused".into(),
+            mount_point: "unused".into(),
+        };
+        let plaintext = br#"{"env":[{"key":"MESSAGE","value":"test"}]}"#;
+        let sealed = seal_env(&[7; 32], 3, plaintext).unwrap();
+        let current = stage(&args, Some(sealed), b"invalid legacy".to_vec());
+        let (opened, update) = current.decrypt_env().await.unwrap();
+        assert_eq!(opened, plaintext);
+        assert!(update.is_empty());
+
+        let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([9; 32]));
+        let legacy = crate::crypto::dh_encrypt(public.to_bytes(), plaintext).unwrap();
+        let old = stage(&args, None, legacy.clone());
+        let (opened, update) = old.decrypt_env().await.unwrap();
+        assert_eq!(opened, plaintext);
+        assert!(update.is_empty());
+        let mut without_sealed_key = stage(&args, None, legacy.clone());
+        without_sealed_key.keys.sealed_env_key.clear();
+        let (opened, update) = without_sealed_key.decrypt_env().await.unwrap();
+        assert_eq!(opened, plaintext);
+        assert!(update.is_empty());
+
+        for invalid in [
+            Vec::new(),
+            b"invalid JSON".to_vec(),
+            br#"{"version":2,"root_epoch":3,"enc":"","ciphertext":""}"#.to_vec(),
+        ] {
+            assert!(stage(&args, Some(invalid), legacy.clone())
+                .decrypt_env()
+                .await
+                .is_err());
+        }
+        let future = seal_env(&[7; 32], 4, plaintext).unwrap();
+        assert!(stage(&args, Some(future), legacy)
+            .decrypt_env()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds current"));
+    }
+
+    /// Run `close_env_window` against `answers`, returning its result and how
+    /// often the host was asked.
+    async fn close_with(answers: Vec<Result<()>>) -> (Result<()>, usize) {
+        let mut answers = answers.into_iter();
+        let mut calls = 0;
+        let result = close_env_window(
+            || {
+                calls += 1;
+                std::future::ready(answers.next().unwrap())
+            },
+            &[Duration::ZERO; 2],
+        )
+        .await;
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn applications_start_only_once_the_env_window_is_closed() {
+        let (result, calls) = close_with(vec![Ok(())]).await;
+        result.unwrap();
+        assert_eq!(calls, 1);
+        // A lost answer is retried.
+        let (result, calls) = close_with(vec![Err(anyhow!("connection reset")), Ok(())]).await;
+        result.unwrap();
+        assert_eq!(calls, 2);
+        // No answer within the retries fails the boot.
+        let (result, calls) = close_with(vec![
+            Err(anyhow!("timed out")),
+            Err(anyhow!("timed out")),
+            Err(anyhow!("connection refused")),
+        ])
+        .await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("refusing to start applications"), "{err}");
+        assert!(err.contains("connection refused"), "{err}");
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn legacy_env_migration_skips_denied_intermediate_epochs() {
+        let secret = x25519_dalek::StaticSecret::from([8; 32]);
+        let public = x25519_dalek::PublicKey::from(&secret);
+        let plaintext = br#"{"env":[{"key":"SECRET","value":"synthetic"}]}"#;
+        let encrypted = crate::crypto::dh_encrypt(public.to_bytes(), plaintext).unwrap();
+        let mut requested = Vec::new();
+        let decrypted = decrypt_historical_env(&encrypted, (0..2).rev(), |epoch| {
+            requested.push(epoch);
+            std::future::ready(if epoch == 0 {
+                Ok(secret.to_bytes().to_vec())
+            } else {
+                Err(anyhow::anyhow!("authorization denied"))
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(requested, [1, 0]);
+        assert_eq!(decrypted, plaintext);
+        assert!(
+            decrypt_historical_env(&encrypted, (0..2).rev(), |_| async { bail!("denied") })
+                .await
+                .is_err()
+        );
+        assert!(
+            decrypt_historical_env(&encrypted, (0..2).rev(), |_| async { Ok(vec![3; 32]) })
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sealed_env_at_the_current_epochs_opens_and_binds_both_epochs() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = SetupArgs {
+            work_dir: dir.path().into(),
+            device: "unused".into(),
+            mount_point: "unused".into(),
+        };
+        let plaintext = br#"{"env":[{"key":"VALUE","value":"epoch-test"}]}"#;
+        let sealed = seal_env_at_epochs(&[7; 32], 3, 2, plaintext).unwrap();
+        let mut current = stage(&args, Some(sealed.clone()), vec![]);
+        if let KeyProvider::Kms { app_epoch, .. } = &mut current.keys.key_provider {
+            *app_epoch = 2;
+        }
+        let (opened, update) = current.decrypt_env().await.unwrap();
+        assert_eq!(opened, plaintext);
+        assert!(update.is_empty());
+        let mut tampered: Value = serde_json::from_slice(&sealed).unwrap();
+        tampered["version"] = 2.into();
+        current.shared.sealed_env = Some(serde_json::to_vec(&tampered).unwrap());
+        let err = current.decrypt_env().await.unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported sealed env version"),
+            "{err}"
+        );
+        let envelope: SealedEnv = serde_json::from_slice(&sealed).unwrap();
+        assert_eq!(envelope.version, 1);
+        let payload = [envelope.enc.clone(), envelope.ciphertext.clone()].concat();
+        assert!(crate::crypto::sealed_env_decrypt(
+            &[7; 32],
+            &sealed_env_info_at_epochs(3, 1),
+            &payload
+        )
+        .is_err());
+        assert!(crate::crypto::sealed_env_decrypt(
+            &[7; 32],
+            &sealed_env_info_at_epochs(2, 2),
+            &payload
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sealed_file_selection_ignores_legacy_but_rejects_links() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SYS_CONFIG), br#"{"vm_config":""}"#).unwrap();
+        fs::write(
+            dir.path().join(APP_COMPOSE),
+            br#"{"manifest_version":"2","name":"test","runner":"docker-compose"}"#,
+        )
+        .unwrap();
+        let sealed_path = dir.path().join(SEALED_ENV);
+        fs::write(&sealed_path, b"sealed bytes").unwrap();
+        fs::create_dir(dir.path().join(ENCRYPTED_ENV)).unwrap();
+        let shared = HostShared::load(dir.path()).unwrap();
+        assert_eq!(shared.sealed_env.unwrap(), b"sealed bytes");
+        assert!(shared.encrypted_env.is_empty());
+        fs::remove_file(&sealed_path).unwrap();
+        std::os::unix::fs::symlink("missing-target", &sealed_path).unwrap();
+        assert!(env_file_exists(&sealed_path).is_err());
+        assert!(HostShared::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn instance_info_is_missing_only_if_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (share, copy) = (dir.path().join("share"), dir.path().join("copy"));
+        fs::create_dir(&share).unwrap();
+        fs::write(share.join(SYS_CONFIG), br#"{"vm_config":""}"#).unwrap();
+        fs::write(
+            share.join(APP_COMPOSE),
+            br#"{"manifest_version":"2","name":"test","runner":"docker-compose"}"#,
+        )
+        .unwrap();
+        HostShared::copy_files(&share, &copy).unwrap();
+        let first_boot = HostShared::load(copy.as_path()).unwrap();
+        assert!(first_boot.instance_info.instance_id_seed.is_empty());
+
+        // stat fails on a link to itself, with another error than "not found".
+        std::os::unix::fs::symlink(INSTANCE_INFO, share.join(INSTANCE_INFO)).unwrap();
+        assert!(HostShared::copy_files(&share, &copy).is_err());
+        std::os::unix::fs::symlink(INSTANCE_INFO, copy.join(INSTANCE_INFO)).unwrap();
+        assert!(HostShared::load(copy.as_path()).is_err());
+    }
+
+    #[test]
+    fn missing_empty_and_unreadable_env_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SEALED_ENV);
+        assert_eq!(read_optional_env(&path).unwrap(), None);
+        fs::write(&path, []).unwrap();
+        assert_eq!(read_optional_env(&path).unwrap(), Some(Vec::new()));
+        assert!(
+            serde_json::from_slice::<SealedEnv>(&read_optional_env(&path).unwrap().unwrap())
+                .is_err()
+        );
+        assert!(read_optional_env(dir.path()).is_err());
     }
 }

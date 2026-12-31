@@ -182,6 +182,36 @@ The VMM stores both durable components below the VM work directory:
 
 Do not delete either path if the VM must restart with the same state.
 
+## Attach a GPU without confidential computing
+
+A consumer GPU such as a GeForce card can be passed through to a no-TEE
+guest. It cannot pass the boot-time GPU attestation, so the application must
+turn that off in `app-compose.json`. `requirements` needs the string
+`manifest_version`:
+
+```json
+{
+  "manifest_version": "3",
+  "requirements": { "gpu_policy": { "attest_gpu": false } }
+}
+```
+
+Bind the GPU and the other functions in its IOMMU group to `vfio-pci`, then
+add its PCI ID to the VMM configuration and enlarge the 64-bit PCI hole to fit
+its memory BAR:
+
+```toml
+[cvm]
+qemu_pci_hole64_size = "256G"
+
+[cvm.gpu]
+enabled = true
+listing = ["10de:2684"] # GeForce RTX 4090
+```
+
+Check it with `dstack lsgpu`, and pass the slot to `dstack deploy` with
+`--gpu`.
+
 ## Verify encrypted storage and restart persistence
 
 First check the guest preparation log:

@@ -103,8 +103,8 @@ image_path = "/var/lib/dstack/images"
 
 [cvm]
 qemu_path = ""
-kms_urls = ["http://127.0.0.1:8081"]
-gateway_urls = ["http://127.0.0.1:8082"]
+kms_urls = ["https://kms.dstack.yourdomain.com:9100"]
+gateway_urls = ["https://gateway.dstack.yourdomain.com"]
 pccs_url = "https://pccs.phala.network/sgx/certification/v4"
 # Optional. See "NVIDIA GPU attestation cache" below.
 # nvidia_attestation_proxy_url = "http://10.0.2.2:8090"
@@ -113,7 +113,7 @@ cid_start = 1000
 cid_pool_size = 1000
 max_allocable_vcpu = 124                        # Adjust: total cores - 4
 max_allocable_memory_in_mb = 990616             # Adjust: total MB - 16384
-qmp_socket = false
+qmp_socket = true
 use_mrconfigid = true
 qemu_pci_hole64_size = 0
 qemu_hotplug_off = true
@@ -332,8 +332,9 @@ declares them. For each device the wrapper appends to `pcie.0`:
   QEMU gives it the next free slot;
 - keep it single-function;
 - list it, in command-line order, in `vm_config.extra_root_devices` inside
-  `.host-shared/.sys-config.json`: `"root_port"` for a `pcie-root-port`,
-  `"endpoint"` for anything else.
+  `.host-shared/.sys-config.json`: `"root_port"` for a `pcie-root-port` with a
+  device behind it, `"endpoint"` for anything else, an empty root port included.
+  Root ports need `qemu_hotplug_off = true`, the default.
 
 For example, a wrapper that adds four `ivshmem-plain` regions and a
 `virtio-blk-pci` cache disk declares

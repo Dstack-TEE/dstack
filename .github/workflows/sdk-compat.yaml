@@ -59,10 +59,14 @@ jobs:
     name: Build the agent under test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.92.0
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.92.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -100,7 +104,7 @@ jobs:
         # passes them without exercising anything. See sdk/compat/README.md.
         tag: [v0.5.8, v0.5.11]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # The job checks the released SDKs out with `git worktree add <tag>`,
           # which needs that tag's commit and its full tree locally. A shallow
@@ -108,9 +112,12 @@ jobs:
           # objects behind them, so take the whole history: the clone is a
           # rounding error next to the Rust build in this job.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.92.0
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.92.0
 
       # Restore only. The `simulator` job above populated this key; a leg that
       # saved as well would race its twin for the same entry and gain nothing,
@@ -123,20 +130,20 @@ jobs:
           save-if: false
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           # The `go` directive in the released sdk/go/go.mod.
           go-version: '1.24'
 
       - name: Install Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v7
         with:
-          # The released sdk/js/package.json asks for node >=18; 20 is what the
-          # JS SDK release workflow publishes from.
+          # The released sdk/js/package.json asks for node >=18; 20 is the
+          # floor of the current package's `engines` (>=20.19.0).
           node-version: '20'
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           # The released sdk/python/pyproject.toml asks for >=3.10; 3.11 is what
           # the Python SDK release workflow builds with. The runner script

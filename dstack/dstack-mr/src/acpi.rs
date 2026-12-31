@@ -25,6 +25,8 @@ impl Machine<'_> {
         let options = self
             .versioned_options()
             .context("failed to get QEMU-versioned options")?;
+        // Not an input of the tables: every mode attaches one PCI endpoint in
+        // the same slot, and the DSDT does not say which kind.
         match self.host_share_mode.as_str() {
             "" | "9p" | "vvfat" | "vhd" => {}
             value => bail!("invalid shared disk mode: {value}"),
@@ -40,7 +42,7 @@ impl Machine<'_> {
                 .numa_nodes
                 .iter()
                 .map(|node| NumaNode {
-                    pxb_bus: Some(node.pxb_bus),
+                    pxb_bus: node.pxb_bus,
                 })
                 .collect(),
             num_gpus: self.num_gpus,

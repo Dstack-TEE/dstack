@@ -87,6 +87,11 @@ pub struct RequestOptions {
 /// discards the pool before anything can use it. Sharing the handle is what
 /// removes that cost; sharing *connections* is a separate decision, which is
 /// why `Fresh` is a second client rather than a flag on a request.
+///
+/// A redirect is returned to the caller, as over the other two transports.
+/// reqwest would follow it, and then a guest agent, which is not trusted, could
+/// send the gateway's request to an address of its choice and have that answer
+/// taken as its own.
 fn tcp_client(reuse: ConnectionReuse) -> Result<&'static reqwest::Client> {
     static POOLED: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
     static FRESH: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
@@ -95,12 +100,13 @@ fn tcp_client(reuse: ConnectionReuse) -> Result<&'static reqwest::Client> {
         ConnectionReuse::Fresh => &FRESH,
     };
     cell.get_or_init(|| {
+        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         let builder = match reuse {
-            ConnectionReuse::Pooled => reqwest::Client::builder(),
+            ConnectionReuse::Pooled => builder,
             // Zero, not a short idle timeout: the pool never hands a
             // connection back, so every request dials. A timeout would leave a
             // window in which it still does.
-            ConnectionReuse::Fresh => reqwest::Client::builder().pool_max_idle_per_host(0),
+            ConnectionReuse::Fresh => builder.pool_max_idle_per_host(0),
         };
         builder.build().map_err(|err| err.to_string())
     })
@@ -545,6 +551,43 @@ mod tests {
             .expect("request should succeed");
             assert_eq!(status, 200);
         }
+    }
+
+    /// The gateway asks guest agents over this transport. One that could send
+    /// the request on would choose where the gateway connects next, and have
+    /// that answer taken as its own.
+    #[tokio::test]
+    async fn a_redirect_is_the_answer_and_is_not_followed() {
+        let (elsewhere, connections) = counting_server().await;
+        for connection_reuse in [ConnectionReuse::Pooled, ConnectionReuse::Fresh] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await?;
+                let answer = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\n\
+                     Location: http://{elsewhere}/x\r\nContent-Length: 0\r\n\r\n"
+                );
+                socket.write_all(answer.as_bytes()).await
+            });
+            let (status, _) = http_request_with_options(
+                "POST",
+                &format!("http://{addr}"),
+                "/x",
+                b"",
+                &[],
+                RequestOptions {
+                    connection_reuse,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a redirect is an answer");
+            assert_eq!(status, 307, "{connection_reuse:?} followed the redirect");
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
     }
 
     /// The half of the shared-client change that is a behaviour, not a saving.

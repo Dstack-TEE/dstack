@@ -23,7 +23,7 @@ use tokio::{
     runtime::Runtime,
     time::timeout,
 };
-use tracing::{debug, debug_span, error, info, warn, Instrument};
+use tracing::{debug, error, info, info_span, warn, Instrument};
 
 use crate::{
     config::ProxyConfig,
@@ -31,6 +31,7 @@ use crate::{
     models::EnteredCounter,
     pp::{get_inbound_pp_header, DisplayAddr},
 };
+use access_log::AccessLog;
 
 #[derive(Debug, Clone)]
 pub(crate) struct AddressInfo {
@@ -43,6 +44,7 @@ pub(crate) struct AddressInfo {
 
 pub(crate) type AddressGroup = smallvec::SmallVec<[AddressInfo; 4]>;
 
+mod access_log;
 mod adaptive_ktls;
 mod balance;
 /// Largest response the gateway will read from a guest agent.
@@ -80,6 +82,7 @@ pub(crate) fn guest_agent_client(
 pub(crate) mod health_check;
 mod idle;
 mod io_bridge;
+mod kernel_tls;
 pub(crate) mod port_policy;
 mod reuseport;
 mod sni;
@@ -135,6 +138,15 @@ struct DstInfo {
     is_h2: bool,
 }
 
+// Require one decimal spelling for each destination port. Port 0 is reserved,
+// so reject it along with leading zeros and signs in both SNI and TXT records.
+fn parse_canonical_port(port_str: &str) -> Result<u16> {
+    if port_str.starts_with('0') || !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid port");
+    }
+    port_str.parse::<u16>().context("invalid port")
+}
+
 fn parse_dst_info(subdomain: &str) -> Result<DstInfo> {
     let mut parts = subdomain.split('-');
     let app_id = parts.next().context("no app id found")?.to_owned();
@@ -169,7 +181,7 @@ fn parse_dst_info(subdomain: &str) -> Result<DstInfo> {
             port = if port_str.is_empty() {
                 None
             } else {
-                Some(port_str.parse::<u16>().context("invalid port")?)
+                Some(parse_canonical_port(port_str)?)
             };
         }
     };
@@ -187,7 +199,7 @@ fn parse_dst_info(subdomain: &str) -> Result<DstInfo> {
 
 pub static NUM_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 
-async fn handle_connection(inbound: TcpStream, state: Proxy) -> Result<()> {
+async fn handle_connection(inbound: TcpStream, state: Proxy, log: &mut AccessLog) -> Result<()> {
     let timeouts = &state.config.proxy.timeouts;
 
     let pp_fut = get_inbound_pp_header(inbound, &state.config.proxy);
@@ -196,6 +208,7 @@ async fn handle_connection(inbound: TcpStream, state: Proxy) -> Result<()> {
         .context("proxy protocol header timeout")?
         .context("failed to read proxy protocol header")?;
     debug!("client address: {}", DisplayAddr(&pp_header));
+    log.client(&pp_header);
 
     let (sni, buffer) = timeout(timeouts.handshake, take_sni(&mut inbound))
         .await
@@ -204,21 +217,29 @@ async fn handle_connection(inbound: TcpStream, state: Proxy) -> Result<()> {
     let Some(sni) = sni else {
         bail!("no sni found");
     };
+    log.sni(&sni);
 
     let (subdomain, base_domain) = sni.split_once('.').context("invalid sni")?;
     if state.cert_resolver.get().contains_wildcard(base_domain) {
         let dst = parse_dst_info(subdomain)?;
         debug!("dst: {dst:?}");
+        log.dst(&dst);
         if dst.is_tls {
-            tls_passthough::proxy_to_app(state, inbound, pp_header, buffer, &dst.app_id, dst.port)
-                .await
+            tls_passthough::proxy_to_app(
+                state,
+                inbound,
+                pp_header,
+                buffer,
+                &dst.app_id,
+                dst.port,
+                log,
+            )
+            .await
         } else {
-            state
-                .proxy(inbound, pp_header, buffer, &dst.app_id, dst.port, dst.is_h2)
-                .await
+            state.proxy(inbound, pp_header, buffer, &dst, log).await
         }
     } else {
-        tls_passthough::proxy_with_sni(state, inbound, pp_header, buffer, &sni).await
+        tls_passthough::proxy_with_sni(state, inbound, pp_header, buffer, &sni, log).await
     }
 }
 
@@ -295,19 +316,26 @@ fn conn_task(
     proxy: Proxy,
     slot: Option<balance::CoreSlot>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
-    let span = debug_span!("conn", id = next_connection_id());
+    let span = info_span!("conn", id = next_connection_id());
     let conn_entered = EnteredCounter::new(&NUM_CONNECTIONS);
     async move {
         let _conn_entered = conn_entered;
         let _slot = slot;
         debug!(%from, "new connection");
+        let mut log = AccessLog::new(&inbound);
         let timeouts = &proxy.config.proxy.timeouts;
-        match timeout(timeouts.total, handle_connection(inbound, proxy)).await {
+        let result = timeout(timeouts.total, handle_connection(inbound, proxy, &mut log)).await;
+        match &result {
             Ok(Ok(_)) => debug!("connection closed"),
-            Ok(Err(e)) if is_peer_disconnect(&e) => debug!("peer disconnected: {e:#}"),
+            Ok(Err(e)) if is_peer_disconnect(e) => debug!("peer disconnected: {e:#}"),
             Ok(Err(e)) => error!("connection error: {e:#}"),
             Err(_) => error!("connection kept too long, force closing"),
         }
+        log.finish(from, || match &result {
+            Ok(Ok(_)) => "closed".into(),
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "timed out".into(),
+        });
     }
     .instrument(span)
 }
@@ -484,7 +512,9 @@ fn probe_reuse_port(config: &ProxyConfig) -> Result<()> {
 /// (that is also what decides whether rustls extracts session secrets at all).
 ///
 /// This only establishes that the ULP exists. A cipher suite the kernel does
-/// not implement still fails per connection, at offload time.
+/// not implement still fails per connection, at offload time. A kernel that
+/// cannot replace a TLS 1.3 key (before Linux 6.14) cannot follow a client's
+/// key update, so TLS 1.3 connections are then kept in userspace.
 pub fn disable_ktls_if_unsupported(config: &mut ProxyConfig) {
     if config.ktls.is_none() {
         return;
@@ -496,6 +526,14 @@ pub fn disable_ktls_if_unsupported(config: &mut ProxyConfig) {
         );
         config.ktls = None;
         stats::mark_ktls_unsupported();
+        return;
+    }
+    match kernel_tls::probe_tls13_rekey() {
+        Ok(()) => kernel_tls::set_tls13_offload_supported(true),
+        Err(err) => warn!(
+            "kTLS cannot follow TLS 1.3 key updates ({err:#}); \
+             TLS 1.3 connections stay in userspace, TLS 1.2 is still offloaded"
+        ),
     }
 }
 
@@ -506,11 +544,8 @@ pub fn disable_ktls_if_unsupported(config: &mut ProxyConfig) {
 /// fail with `ENOTCONN` whether or not the ULP exists.
 #[cfg(target_os = "linux")]
 fn probe_ktls() -> Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt::TcpUlp};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
-    use std::os::fd::AsRawFd;
-
-    /// `include/uapi/linux/tcp.h`; not exposed by the `libc` crate.
-    const TCP_ULP: libc::c_int = 31;
 
     let listener =
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("failed to bind the probe listener")?;
@@ -522,22 +557,8 @@ fn probe_ktls() -> Result<()> {
         .accept()
         .context("failed to accept the probe socket")?;
 
-    let name = c"tls";
-    // SAFETY: `name` outlives the call and `len` matches it, NUL included.
-    let rc = unsafe {
-        libc::setsockopt(
-            client.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            TCP_ULP,
-            name.as_ptr().cast(),
-            name.to_bytes_with_nul().len() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("kernel rejected the TLS ULP (is CONFIG_TLS enabled?)");
-    }
-    Ok(())
+    setsockopt(&client, TcpUlp::default(), b"tls")
+        .context("kernel rejected the TLS ULP (is CONFIG_TLS enabled?)")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -726,6 +747,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_canonical_port() {
+        for port in ["1", "80", "65535"] {
+            assert_eq!(parse_canonical_port(port).unwrap().to_string(), port);
+        }
+        for port in ["", "0", "08090", "+8090", "65536", "８０", "80s"] {
+            assert!(parse_canonical_port(port).is_err(), "{port}");
+        }
+    }
+
+    #[test]
     fn test_parse_destination() {
         // Test basic app_id only
         let result = parse_dst_info("myapp").unwrap();
@@ -762,5 +793,147 @@ mod tests {
         assert_eq!(result.app_id, "myapp");
         assert_eq!(result.port, 443);
         assert!(result.is_tls);
+
+        // Test app_id with custom port and HTTP/2
+        let result = parse_dst_info("myapp-8090g").unwrap();
+        assert_eq!(result.port, 8090);
+        assert!(result.is_h2);
+
+        // Test non-canonical port
+        assert!(parse_dst_info("myapp-08090s").is_err());
+    }
+
+    /// One connection through `Proxy::proxy`; returns the group the client
+    /// negotiated once the gateway has finished with the connection.
+    async fn proxied_handshake(
+        state: &crate::main_service::Proxy,
+        dst: DstInfo,
+        backend: &tokio::net::TcpListener,
+        client: tokio_rustls::rustls::ClientConfig,
+    ) -> Option<tokio_rustls::rustls::NamedGroup> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = gateway.local_addr().unwrap();
+        let is_app = dst.app_id == "localhost";
+        let serve = async {
+            let (inbound, _) = gateway.accept().await.unwrap();
+            let mut log = AccessLog::new(&inbound);
+            let pp = crate::pp::get_inbound_pp_header(inbound, &state.config.proxy)
+                .await
+                .unwrap();
+            state
+                .proxy(pp.0, pp.1, Vec::new(), &dst, &mut log)
+                .await
+                .ok();
+        };
+        let app = async {
+            if is_app {
+                drop(backend.accept().await.unwrap());
+            }
+        };
+        let connect = async {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+                .connect("app.kx.test".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
+            let group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            tls.read_to_end(&mut response).await.ok();
+            group
+        };
+        tokio::join!(serve, app, connect).2
+    }
+
+    /// Only connections terminated for an app are counted, by whether the
+    /// client negotiated ML-KEM.
+    #[tokio::test]
+    async fn only_app_handshakes_are_counted_by_key_exchange() {
+        use ra_tls::rcgen::{CertificateParams, KeyPair};
+        use std::sync::Arc;
+        use tokio_rustls::rustls::{self, version, NamedGroup, RootCertStore};
+
+        let state = crate::main_service::tests::create_test_state_with(|config| {
+            config.proxy.insecure_localhost_backend = true;
+        })
+        .await;
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["*.kx.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        state
+            .cert_resolver
+            .update_cert(
+                "kx.test",
+                &crate::kv::CertData {
+                    cert_pem: cert.pem(),
+                    key_pem: key.serialize_pem(),
+                    not_after: now + 3600,
+                    issued_by: 1,
+                    issued_at: now,
+                },
+            )
+            .unwrap();
+        let client = |tls12: bool| {
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.der().clone()).unwrap();
+            let versions: &[_] = if tls12 {
+                &[&version::TLS12]
+            } else {
+                &[&version::TLS13]
+            };
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+        };
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = || DstInfo {
+            app_id: "localhost".to_string(),
+            port: backend.local_addr().unwrap().port(),
+            is_tls: false,
+            is_h2: false,
+        };
+        let health = DstInfo {
+            app_id: "health".to_string(),
+            port: 80,
+            is_tls: false,
+            is_h2: false,
+        };
+
+        let before = stats::key_exchanges();
+        let counted = || {
+            let now = stats::key_exchanges();
+            (now.0 - before.0, now.1 - before.1)
+        };
+        assert_eq!(
+            proxied_handshake(&state, app(), &backend, client(false)).await,
+            Some(NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(counted(), (1, 0));
+        assert_eq!(
+            proxied_handshake(&state, app(), &backend, client(true)).await,
+            Some(NamedGroup::secp384r1)
+        );
+        assert_eq!(counted(), (1, 1));
+        assert!(proxied_handshake(&state, health, &backend, client(false))
+            .await
+            .is_some());
+        assert_eq!(counted(), (1, 1));
     }
 }

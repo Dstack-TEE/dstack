@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
     net::Ipv4Addr,
     ops::Deref,
     sync::{Arc, Mutex, MutexGuard},
@@ -17,12 +18,13 @@ use crate::distributed_certbot::DistributedCertBot;
 use cmd_lib::run_cmd as cmd;
 use dstack_gateway_rpc::{
     gateway_server::{GatewayRpc, GatewayServer},
-    AcmeInfoResponse, GatewayNodeInfo, GetPeersResponse, GuestAgentConfig, InfoResponse, PeerInfo,
-    QuotedPublicKey, RegisterCvmRequest, RegisterCvmResponse, WireGuardConfig, WireGuardPeer,
+    wg_key_proof, AcmeInfoResponse, GatewayNodeInfo, GetPeersResponse, GuestAgentConfig,
+    InfoResponse, PeerInfo, QuotedPublicKey, RegisterCvmRequest, RegisterCvmResponse,
+    WireGuardConfig, WireGuardPeer,
 };
 use or_panic::ResultOrPanic;
-use ra_rpc::{CallContext, RpcCall, VerifiedAttestation};
-use ra_tls::attestation::AppInfo;
+use ra_rpc::{CallContext, ClientCert, RemoteEndpoint, RpcCall};
+use ra_tls::{attestation::AppInfo, traits::CertExt};
 use rand::seq::IteratorRandom;
 use rinja::Template as _;
 use safe_write::safe_write_with_mode;
@@ -37,7 +39,7 @@ use wavekv::types::NodeId;
 
 use crate::{
     cert_store::{CertResolver, CertStoreBuilder},
-    config::{Config, TlsConfig},
+    config::{Config, TlsConfig, WgConfig},
     kv::{
         fetch_peers_from_bootnode, import, AppIdValidator, HttpsClientConfig, InstanceRecord,
         KvStore, LegacyOverrides, LoadedInstances, NodeData, NodeStatus, PortPolicy,
@@ -234,8 +236,12 @@ impl Proxy {
     /// cached rejection log, so the answer is current even right after a
     /// restart and does not depend on when the last reload ran.
     pub fn rejected_instances(&self) -> Vec<RejectedInstanceReport> {
-        let rejected =
-            import::accept_instances(&self.config.wg, self.kv_store.load_all_instances()).rejected;
+        let rejected = import::accept_instances(
+            &self.config.wg,
+            &self.kv_store.gateway_wg_public_keys(),
+            self.kv_store.load_all_instances(),
+        )
+        .rejected;
         let state = self.lock();
         rejected
             .into_iter()
@@ -308,6 +314,25 @@ impl Proxy {
 impl ProxyInner {
     pub(crate) fn lock(&self) -> MutexGuard<'_, ProxyState> {
         self.state.lock().or_panic("Failed to lock AppState")
+    }
+
+    /// Whether registrations must carry a valid WireGuard key proof: the
+    /// replicated policy, or not required when none is stored.
+    ///
+    /// Read per registration, so a toggle applies without a restart. A corrupt
+    /// record fails closed, like the ACME credentials: reading it as "not
+    /// required" could silently drop a cluster-wide "required" on one node, and
+    /// that node would then accept unproven keys every peer trusts once
+    /// replicated. CVMs that do not send proofs yet cannot register until an
+    /// operator overwrites the record with `SetWgKeyProofConfig`.
+    pub(crate) fn require_wg_key_proof(&self) -> bool {
+        match self.kv_store.get_wg_key_proof_config() {
+            Ok(stored) => stored.is_some_and(|c| c.require_key_proof),
+            Err(err) => {
+                error!("the WireGuard key proof policy is unreadable, requiring proofs: {err:?}");
+                true
+            }
+        }
     }
 
     /// Render the WireGuard config under the routing lock, then write and apply
@@ -1053,6 +1078,7 @@ fn instance_info_from_record(
         // cached selection on a record that never claimed the app opted out.
         health: data.health_check.unwrap_or(known_gated).into(),
         connections: Default::default(),
+        agent_token: data.agent_token,
     };
     (info, unreadable)
 }
@@ -1107,7 +1133,7 @@ fn build_state_from_kv_store(
 ) -> ProxyStateMut {
     let mut state = ProxyStateMut::default();
 
-    let accepted = import::accept_instances(&config.wg, instances);
+    let accepted = import::accept_instances(&config.wg, &store.gateway_wg_public_keys(), instances);
     report_rejected_instances(&accepted.rejected);
 
     // Build instances
@@ -1287,6 +1313,37 @@ fn start_zt_domain_watch_task(proxy: Proxy) {
     info!("ZT-Domain watch task started");
 }
 
+/// Delay before the second bootnode fetch. It doubles with each further one.
+const BOOTNODE_RETRY_MIN: Duration = Duration::from_secs(10);
+/// Longest delay between two bootnode fetches.
+const BOOTNODE_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Fetch the peer list from the bootnode until this node has a peer.
+///
+/// Only the peer set counts. The status of another node also arrives with that
+/// node's own sync requests, and says nothing about whether this node syncs to it.
+///
+/// There is no last attempt, because the bootnode can come up at any time.
+async fn retry_until_peered<F: Future<Output = Result<()>>>(
+    kv_store: &KvStore,
+    mut fetch: impl FnMut() -> F,
+) {
+    let mut delay = BOOTNODE_RETRY_MIN;
+    loop {
+        let n_peers = kv_store.peer_ids().len();
+        if n_peers > 0 {
+            info!("bootnode peer discovery finished, {n_peers} peers found");
+            return;
+        }
+        debug!("retrying bootnode peer discovery...");
+        if let Err(err) = fetch().await {
+            warn!("bootnode discovery retry failed: {err:?}");
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(BOOTNODE_RETRY_MAX);
+    }
+}
+
 /// Periodically retry bootnode peer discovery if no peers are available
 fn start_bootnode_discovery_task(proxy: Proxy) {
     if !proxy.config.sync.enabled || proxy.config.sync.bootnode.is_empty() {
@@ -1302,31 +1359,12 @@ fn start_bootnode_discovery_task(proxy: Proxy) {
     };
 
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            // Check if we already have peers
-            let n_peers = kv_store
-                .load_all_node_statuses()
-                .keys()
-                .filter(|&id| *id != node_id)
-                .count();
-            if n_peers > 0 {
-                info!("bootnode peer discovery finished, {n_peers} peers found");
-                break;
-            }
-            // Try to fetch peers from bootnode
-            debug!("retrying bootnode peer discovery...");
-            if let Err(err) =
-                fetch_peers_from_bootnode(&bootnode, &kv_store, node_id, &https_config).await
-            {
-                warn!("bootnode discovery retry failed: {err:?}");
-            } else {
-                info!("bootnode peer discovery succeeded");
-            }
-        }
+        retry_until_peered(&kv_store, || {
+            fetch_peers_from_bootnode(&bootnode, &kv_store, node_id, &https_config)
+        })
+        .await;
     });
-    info!("Bootnode discovery task started (will retry every 10s if no peers)");
+    info!("bootnode discovery task started (will retry while there are no peers)");
 }
 
 async fn start_wavekv_sync_task(proxy: Proxy, wavekv_sync: Arc<WaveKvSyncService>) {
@@ -1494,6 +1532,7 @@ fn start_wavekv_watch_task(proxy: Proxy) -> Result<()> {
     // closing a traffic gate does not touch `inst/` and would never wake the
     // watcher above.
     let mut overrides_rx = store_clone.watch_instance_overrides();
+    let mut nodes_rx = store_clone.watch_nodes();
     reload_instances_from_kv_store(&proxy_clone, &store_clone)
         .context("Failed to initial load instances from KvStore")?;
     tokio::spawn(async move {
@@ -1511,6 +1550,13 @@ fn start_wavekv_watch_task(proxy: Proxy) -> Result<()> {
                     }
                     "operator override"
                 }
+                // A record is judged against the gateway nodes' keys too.
+                changed = nodes_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    "node"
+                }
             };
             info!("WaveKV: detected remote {reason} changes, reloading...");
             if let Err(err) = reload_instances_from_kv_store(&proxy_clone, &store_clone) {
@@ -1525,12 +1571,15 @@ fn start_wavekv_watch_task(proxy: Proxy) -> Result<()> {
     // Watch for node changes and reconfigure WireGuard
     let mut rx = kv_store.watch_nodes();
     let proxy_for_nodes = proxy.clone();
+    let mut warned_overlaps = BTreeSet::new();
+    warn_peer_addresses_in_pool(&proxy, &mut warned_overlaps);
     tokio::spawn(async move {
         loop {
             if rx.changed().await.is_err() {
                 break;
             }
             info!("WaveKV: detected remote node changes, reconfiguring WireGuard...");
+            warn_peer_addresses_in_pool(&proxy_for_nodes, &mut warned_overlaps);
             proxy_for_nodes.request_wg_apply();
         }
     });
@@ -1678,7 +1727,11 @@ fn reload_instances_from_kv_store(proxy: &Proxy, store: &KvStore) -> Result<()> 
         );
     }
     let legacy_overrides = store.legacy_instance_overrides();
-    let accepted = import::accept_instances(&proxy.config.wg, store.load_all_instances());
+    let accepted = import::accept_instances(
+        &proxy.config.wg,
+        &store.gateway_wg_public_keys(),
+        store.load_all_instances(),
+    );
     // An unreadable record is not a deletion. Its instance keeps whatever the
     // data plane already holds, so it must be exempt from the removal pass
     // below; a record that lost an IP or key conflict is not exempt, because
@@ -1759,7 +1812,7 @@ fn reload_instances_from_kv_store(proxy: &Proxy, store: &KvStore) -> Result<()> 
         // Release old IP if it changed (prevent IP leak)
         if let Some(existing) = &existing {
             if existing.ip != new_info.ip {
-                state.state.allocated_addresses.remove(&existing.ip);
+                state.release_ip(existing.ip, &instance_id);
             }
             if existing.app_id != new_info.app_id {
                 if let Some(app_instances) = state.state.apps.get_mut(&existing.app_id) {
@@ -1908,6 +1961,20 @@ impl ProxyState {
     fn valid_ip(&self, ip: Ipv4Addr) -> bool {
         self.config.wg.is_valid_client_ip(ip)
     }
+    /// Return `ip` to the pool unless an instance other than `id` still holds
+    /// it. Two live instances can share an address while a conflict loser is
+    /// kept through its grace period, or while its record is unreadable.
+    fn release_ip(&mut self, ip: Ipv4Addr, id: &str) {
+        let held = self
+            .state
+            .instances
+            .iter()
+            .any(|(other, info)| other != id && info.ip == ip);
+        if !held {
+            self.state.allocated_addresses.remove(&ip);
+        }
+    }
+
     fn alloc_ip(&mut self) -> Option<Ipv4Addr> {
         for ip in self.config.wg.client_ip_range.hosts() {
             if !self.valid_ip(ip) {
@@ -1968,6 +2035,7 @@ impl ProxyState {
         let ReportedCapabilities {
             port_policy,
             health_check,
+            agent_token,
         } = reported;
         if id.is_empty() {
             bail!("instance_id is empty (no_instance_id is set?)");
@@ -1986,6 +2054,13 @@ impl ProxyState {
             .any(|instance| instance.id != id && instance.public_key == public_key)
         {
             bail!("WireGuard public key is already registered to another instance");
+        }
+        // Every node refuses such a record on import, so accepting it here
+        // would leave this node alone in routing it.
+        if public_key == self.config.wg.public_key
+            || self.kv_store.gateway_wg_public_keys().contains(public_key)
+        {
+            bail!("WireGuard public key belongs to a gateway node");
         }
         // The rebuild path below reconstructs the instance from scratch -- it
         // does that when the recorded IP is no longer inside the configured
@@ -2064,6 +2139,11 @@ impl ProxyState {
             if port_policy.is_some() {
                 existing.port_policy = port_policy.clone();
             }
+            // Same rule: a registration that supplies no token must not erase
+            // one, and one that does replaces it wholesale.
+            if agent_token.is_some() {
+                existing.agent_token = agent_token.clone();
+            }
             existing.clone()
         });
         if let Some(existing) = edited {
@@ -2076,7 +2156,7 @@ impl ProxyState {
                 return Ok(existing);
             }
             info!("ip {} is invalid, removing", existing.ip);
-            self.state.allocated_addresses.remove(&existing.ip);
+            self.release_ip(existing.ip, id);
             previous = Some(existing);
         }
         let ip = self
@@ -2115,6 +2195,7 @@ impl ProxyState {
                 ready: None,
                 health: health_check.unwrap_or(false).into(),
                 connections: Default::default(),
+                agent_token,
             },
         };
         self.add_instance(host_info.clone());
@@ -2539,7 +2620,7 @@ impl ProxyState {
     }
 
     pub(crate) fn select_top_n_hosts(&mut self, id: &str) -> Result<AddressGroup> {
-        if self.config.debug.insecure_localhost_backend && id == "localhost" {
+        if self.config.proxy.insecure_localhost_backend && id == "localhost" {
             return Ok(smallvec![AddressInfo {
                 ip: Ipv4Addr::new(127, 0, 0, 1),
                 counter: Default::default(),
@@ -2670,7 +2751,7 @@ impl ProxyState {
     /// counterpart is [`Self::remove_instance`].
     fn forget_instance(&mut self, id: &str) -> Option<InstanceInfo> {
         let info = self.state.instances.remove(id)?;
-        self.state.allocated_addresses.remove(&info.ip);
+        self.release_ip(info.ip, id);
         self.state.top_n.remove(&info.app_id);
         if let Some(app_instances) = self.state.apps.get_mut(&info.app_id) {
             app_instances.remove(id);
@@ -2724,6 +2805,46 @@ impl ProxyState {
     }
 }
 
+/// Peer gateway addresses this node could hand out to a CVM.
+///
+/// Every node must keep its pool clear of the other nodes' addresses, but each
+/// node's config validation only sees its own. The replicated node info carries
+/// a peer's address and nothing else of its config, so this is the part of the
+/// overlap that can be detected here.
+fn peer_addresses_in_pool(
+    wg: &WgConfig,
+    my_id: NodeId,
+    nodes: &BTreeMap<NodeId, NodeData>,
+) -> BTreeSet<(NodeId, Ipv4Addr)> {
+    nodes
+        .iter()
+        .filter(|(id, _)| **id != my_id)
+        .filter_map(|(id, node)| {
+            let ip = match node.wg_ip.parse::<ipnet::Ipv4Net>() {
+                Ok(net) => net.addr(),
+                Err(_) => node.wg_ip.parse().ok()?,
+            };
+            wg.is_valid_client_ip(ip).then_some((*id, ip))
+        })
+        .collect()
+}
+
+/// Warn once for each peer address that newly overlaps this node's pool.
+fn warn_peer_addresses_in_pool(proxy: &Proxy, warned: &mut BTreeSet<(NodeId, Ipv4Addr)>) {
+    let overlaps = peer_addresses_in_pool(
+        &proxy.config.wg,
+        proxy.config.sync.node_id,
+        &proxy.kv_store.load_all_nodes(),
+    );
+    for (node_id, ip) in overlaps.difference(warned) {
+        warn!(
+            "gateway node {node_id} has address {ip}, which this node may allocate to a CVM; \
+             exclude it from client_ip_range or add it to reserved_net"
+        );
+    }
+    *warned = overlaps;
+}
+
 fn gateway_nodes(kv_store: &KvStore, exclude_down: bool) -> Vec<GatewayNodeInfo> {
     let node_statuses = if exclude_down {
         kv_store.load_all_node_statuses()
@@ -2749,19 +2870,85 @@ fn gateway_nodes(kv_store: &KvStore, exclude_down: bool) -> Vec<GatewayNodeInfo>
         .collect()
 }
 
+/// Longest `agent_token` a registration may carry.
+///
+/// The token is a short Ed25519 JWT -- a few hundred bytes. The field is
+/// self-declared, persisted, synced to every peer and sent back out as a
+/// request header, so it is bounded here rather than trusted.
+const MAX_AGENT_TOKEN_BYTES: usize = 4096;
+
+/// The `agent_token` a registration may store, or `None`.
+///
+/// Absent and empty both mean "this CVM has no token", which is what a CVM
+/// that predates the field or could not mint one reports. A value past
+/// [`MAX_AGENT_TOKEN_BYTES`] is not a token at all: it is dropped with a
+/// warning rather than stored, so one CVM cannot inflate every record.
+fn validated_agent_token(instance_id: &str, token: Option<String>) -> Option<String> {
+    match token {
+        Some(token) if token.len() > MAX_AGENT_TOKEN_BYTES => {
+            warn!(
+                "[{instance_id}] ignoring an agent token of {} bytes (limit {MAX_AGENT_TOKEN_BYTES})",
+                token.len()
+            );
+            None
+        }
+        Some(token) if token.is_empty() => None,
+        token => token,
+    }
+}
+
+/// Apply the key proof policy (`require`) to a registration's `wg_key_proof`.
+///
+/// Checked only on the node the CVM registers with: the proof is made for this
+/// node's key, and peers already trust what a registering node replicates.
+fn ensure_wg_key_proof(
+    require: bool,
+    gateway_private_key: &str,
+    request: &RegisterCvmRequest,
+    app_info: &AppInfo,
+    instance_id: &str,
+) -> Result<()> {
+    let Some(proof) = &request.wg_key_proof else {
+        if require {
+            bail!("WireGuard key proof is required but the CVM sent none");
+        }
+        debug!("[{instance_id}] registering without a WireGuard key proof");
+        return Ok(());
+    };
+    let verified = wg_key_proof::verify(
+        proof,
+        gateway_private_key,
+        &request.client_public_key,
+        &app_info.app_id,
+        &app_info.instance_id,
+    );
+    match verified {
+        Ok(()) => Ok(()),
+        Err(err) if require => Err(err.context("invalid WireGuard key proof")),
+        Err(err) => {
+            warn!("[{instance_id}] accepting an invalid WireGuard key proof: {err:#}");
+            Ok(())
+        }
+    }
+}
+
 pub struct RpcHandler {
-    remote_app_id: Option<Vec<u8>>,
-    remote_app_info: Option<AppInfo>,
-    attestation: Option<VerifiedAttestation>,
+    remote_endpoint: Option<RemoteEndpoint>,
+    client_cert: Option<ClientCert>,
+    attestation: ra_rpc::ClientAttestation,
     state: Proxy,
 }
 
 impl RpcHandler {
     fn ensure_from_gateway(&self) -> Result<()> {
-        if self.remote_app_id.is_none() {
+        let remote_app_id = self
+            .client_cert
+            .as_ref()
+            .map_or(Ok(None), CertExt::get_app_id)?;
+        let Some(remote_app_id) = remote_app_id else {
             bail!("Client authentication is required");
-        }
-        if Some(&self.state.my_app_id) != self.remote_app_id.as_ref() {
+        };
+        if remote_app_id != self.state.my_app_id {
             bail!("Remote app id is not from dstack-gateway");
         }
         Ok(())
@@ -2770,58 +2957,95 @@ impl RpcHandler {
 
 impl GatewayRpc for RpcHandler {
     async fn register_cvm(self, request: RegisterCvmRequest) -> Result<RegisterCvmResponse> {
-        let app_info = match self.remote_app_info {
+        let cert_app_info = self
+            .client_cert
+            .as_ref()
+            .map_or(Ok(None), CertExt::get_app_info)?;
+        let app_info = match cert_app_info {
             Some(app_info) => app_info,
             None => {
-                let Some(ra) = &self.attestation else {
+                let Some(ra) = self.attestation.resolve().await? else {
                     bail!("neither app-info nor attestation provided");
                 };
                 ra.decode_app_info(false)
                     .context("failed to decode app-info from attestation")?
             }
         };
-        self.state
-            .auth_client
-            .ensure_app_authorized(&app_info)
-            .await
-            .context("App authorization failed")?;
         let app_id = hex::encode(&app_info.app_id);
         let instance_id = hex::encode(&app_info.instance_id);
-        let compose_hash = hex::encode(&app_info.compose_hash);
-        let port_policy = request
-            .port_policy
-            .map(|policy| -> Result<PortPolicy> {
-                let ports = policy
-                    .ports
-                    .into_iter()
-                    .map(|attr| {
-                        let port = u16::try_from(attr.port)
-                            .with_context(|| format!("port {} out of u16 range", attr.port))?;
-                        if port == 0 {
-                            bail!("port must be between 1 and 65535");
-                        }
-                        Ok((port, crate::kv::PortFlags { pp: attr.pp }))
+        let result = async {
+            self.state
+                .auth_client
+                .ensure_app_authorized(&app_info)
+                .await
+                .context("App authorization failed")?;
+            ensure_wg_key_proof(
+                self.state.require_wg_key_proof(),
+                &self.state.config.wg.private_key,
+                &request,
+                &app_info,
+                &instance_id,
+            )?;
+            let compose_hash = hex::encode(&app_info.compose_hash);
+            let port_policy = request
+                .port_policy
+                .map(|policy| -> Result<PortPolicy> {
+                    let ports = policy
+                        .ports
+                        .into_iter()
+                        .map(|attr| {
+                            let port = u16::try_from(attr.port)
+                                .with_context(|| format!("port {} out of u16 range", attr.port))?;
+                            if port == 0 {
+                                bail!("port must be between 1 and 65535");
+                            }
+                            Ok((port, crate::kv::PortFlags { pp: attr.pp }))
+                        })
+                        .collect::<Result<_>>()?;
+                    Ok(PortPolicy {
+                        ports,
+                        restrict_mode: policy.restrict_mode,
                     })
-                    .collect::<Result<_>>()?;
-                Ok(PortPolicy {
-                    ports,
-                    restrict_mode: policy.restrict_mode,
                 })
-            })
-            .transpose()?;
-        self.state
-            .register_cvm_async(
-                app_id,
-                instance_id,
-                request.client_public_key,
-                compose_hash,
-                ReportedCapabilities {
-                    port_policy,
-                    // A real CVM always states its intent, either way.
-                    health_check: Some(request.health_check),
-                },
-            )
-            .await
+                .transpose()?;
+            let agent_token = validated_agent_token(&instance_id, request.agent_token);
+            self.state
+                .register_cvm_async(
+                    app_id.clone(),
+                    instance_id.clone(),
+                    request.client_public_key,
+                    compose_hash,
+                    ReportedCapabilities {
+                        port_policy,
+                        // A real CVM always states its intent, either way.
+                        health_check: Some(request.health_check),
+                        agent_token,
+                    },
+                )
+                .await
+        }
+        .await;
+        match &result {
+            Ok(response) => info!(
+                target: "dstack_gateway::audit",
+                operation = "register_cvm",
+                app_id = %app_id,
+                instance_id = %instance_id,
+                client_ip = response.wg.as_ref().map_or("", |wg| wg.client_ip.as_str()),
+                remote = ?self.remote_endpoint,
+                "cvm registered"
+            ),
+            Err(err) => warn!(
+                target: "dstack_gateway::audit",
+                operation = "register_cvm",
+                app_id = %app_id,
+                instance_id = %instance_id,
+                remote = ?self.remote_endpoint,
+                error = %ra_rpc::log_text(&format_args!("{err:#}")),
+                "cvm registration refused"
+            ),
+        }
+        result
     }
 
     async fn acme_info(self) -> Result<AcmeInfoResponse> {
@@ -2836,6 +3060,7 @@ impl GatewayRpc for RpcHandler {
             external_port: port.into(),
             app_address_ns_prefix: state.config.proxy.app_address_ns_prefix.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            wg_public_key: state.config.wg.public_key.clone(),
         })
     }
 
@@ -2866,8 +3091,8 @@ impl RpcCall<Proxy> for RpcHandler {
 
     fn construct(context: CallContext<'_, Proxy>) -> Result<Self> {
         Ok(RpcHandler {
-            remote_app_id: context.remote_app_id,
-            remote_app_info: context.remote_app_info,
+            remote_endpoint: context.remote_endpoint,
+            client_cert: context.client_cert,
             attestation: context.attestation,
             state: context.state.clone(),
         })
@@ -2875,4 +3100,4 @@ impl RpcCall<Proxy> for RpcHandler {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -6,8 +6,8 @@
 //! clients by the attestation in their certificate rather than by its issuer.
 //!
 //! The cases that matter:
-//!   * a certificate minted from a temp CA is accepted (what guests and KMS-to-KMS
-//!     onboarding send today, and what used to be the only accepted shape);
+//!   * a certificate minted from a temp CA is accepted for older guests and
+//!     tokenless KMS onboarding;
 //!   * a self-issued RA-TLS certificate is accepted too, which is what lets clients
 //!     stop fetching CA material;
 //!   * a certificate with no attestation is rejected during the handshake;
@@ -122,14 +122,22 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn client_certs_are_authenticated_by_attestation_not_issuer() {
-    let dir = tempdir();
+/// Launches a server configured like the KMS RA-TLS listeners and waits until it
+/// accepts connections.
+async fn launch_server() -> (
+    u16,
+    tokio::task::JoinHandle<Result<rocket::Rocket<rocket::Ignite>, rocket::Error>>,
+) {
+    launch_with(|rocket| rocket.attach(RaTlsClientAuth::fairing())).await
+}
+
+async fn launch_with(
+    setup: impl FnOnce(rocket::Rocket<rocket::Build>) -> rocket::Rocket<rocket::Build>,
+) -> (
+    u16,
+    tokio::task::JoinHandle<Result<rocket::Rocket<rocket::Ignite>, rocket::Error>>,
+) {
     let server = server_cert();
-    let certs_path = dir.join("server.crt");
-    let key_path = dir.join("server.key");
-    std::fs::write(&certs_path, &server.cert_pem).unwrap();
-    std::fs::write(&key_path, &server.key_pem).unwrap();
 
     let port = free_port();
     // Note: no `[tls.mutual]` section at all — the resolver supplies the verifier.
@@ -138,11 +146,9 @@ async fn client_certs_are_authenticated_by_attestation_not_issuer() {
         .merge(("address", "127.0.0.1"))
         .merge(("log_level", "off"))
         .merge(("shutdown.ctrlc", false))
-        .merge(("tls.certs", certs_path.to_str().unwrap()))
-        .merge(("tls.key", key_path.to_str().unwrap()));
-    let rocket = rocket::custom(figment)
-        .attach(RaTlsClientAuth::fairing())
-        .mount("/", rocket::routes![whoami]);
+        .merge(("tls.certs", server.cert_pem.into_bytes()))
+        .merge(("tls.key", server.key_pem.into_bytes()));
+    let rocket = setup(rocket::custom(figment)).mount("/", rocket::routes![whoami]);
     let server_task = tokio::spawn(async move { rocket.launch().await });
 
     let mut up = false;
@@ -158,17 +164,21 @@ async fn client_certs_are_authenticated_by_attestation_not_issuer() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(up, "server never came up on port {port}");
+    (port, server_task)
+}
 
-    // A self-issued RA-TLS cert is accepted and reaches the handler. No client sends
-    // one yet; this is the shape the CA pin used to reject.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_certs_are_authenticated_by_attestation_not_issuer() {
+    let (port, server_task) = launch_server().await;
+
+    // Current guests present self-issued RA-TLS certificates.
     let self_signed = client_cert(true, None);
     assert_eq!(
         probe(port, Some(&self_signed)).await.unwrap(),
         "cn=test client"
     );
 
-    // A cert minted from the temp CA — what guests and KMS-to-KMS onboarding present
-    // today — keeps working.
+    // Older guests and tokenless KMS onboarding retain temp-CA compatibility.
     let (ca_cert, ca_key) = temp_ca();
     let ca_signed = client_cert(true, Some((&ca_cert, &ca_key)));
     assert_eq!(
@@ -181,21 +191,20 @@ async fn client_certs_are_authenticated_by_attestation_not_issuer() {
     let err = probe(port, Some(&no_attestation))
         .await
         .expect_err("cert without attestation must be rejected");
+    let err_text = format!("{err:#}");
+    // rustls usually surfaces HandshakeFailure. Under aws-lc-rs 1.18 the server
+    // may close the TCP connection instead, and reqwest then reports Canceled.
     assert!(
-        format!("{err:#}").contains("HandshakeFailure"),
-        "expected the handshake to be refused, got: {err:#}"
+        err_text.contains("HandshakeFailure")
+            || err_text.contains("Canceled")
+            || err_text.contains("connection was not ready"),
+        "expected the handshake to be refused, got: {err_text}"
     );
 
     // Anonymous connections still work, so unauthenticated RPCs stay reachable.
     assert_eq!(probe(port, None).await.unwrap(), "anonymous");
 
     server_task.abort();
-}
-
-fn tempdir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("ra-rpc-ratls-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// A `tls` section that exists but does not parse must stop the launch. Degrading to
@@ -238,4 +247,112 @@ async fn inline_pem_bytes_are_accepted() {
     RaTlsClientAuth::init(&rocket)
         .await
         .expect("inline PEM must be accepted, as it is by the stock listener");
+}
+
+/// Accepts any server certificate: the test checks key exchange, not server identity.
+#[derive(Debug)]
+struct AcceptAnyServerCert(std::sync::Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+async fn negotiated_group(
+    port: u16,
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+) -> rustls::NamedGroup {
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyServerCert(provider)))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    tls.get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .unwrap()
+        .name()
+}
+
+/// Peers that support ML-KEM get a hybrid post-quantum key exchange; classical-only
+/// peers still connect.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_exchange_is_hybrid_post_quantum() {
+    let (port, server_task) = launch_server().await;
+    assert_eq!(
+        negotiated_group(port, rustls::crypto::aws_lc_rs::default_provider().into()).await,
+        rustls::NamedGroup::X25519MLKEM768
+    );
+    #[allow(deprecated)]
+    let ring = rustls::crypto::ring::default_provider();
+    assert_eq!(
+        negotiated_group(port, ring.into()).await,
+        rustls::NamedGroup::secp384r1
+    );
+    server_task.abort();
+}
+
+/// KMS and the gateway install the process default with `install_crypto_provider`,
+/// so stock Rocket TLS listeners and any client built from the default (as the
+/// gateway's peer-sync client is) negotiate the hybrid group too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_process_default_provider_negotiates_hybrid_post_quantum() {
+    ra_rpc::install_crypto_provider();
+    let (port, server_task) = launch_with(|rocket| rocket).await;
+    let default = rustls::crypto::CryptoProvider::get_default()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        negotiated_group(port, default).await,
+        rustls::NamedGroup::X25519MLKEM768
+    );
+    server_task.abort();
 }

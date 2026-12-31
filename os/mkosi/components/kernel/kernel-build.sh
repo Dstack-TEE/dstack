@@ -8,6 +8,7 @@ source "$MKOSI_DIR/versions.env"
 BUILD_DIR=${1:?build directory required}
 STAGING=${2:?staging tree required}
 DEVEL_STAGING=${3:?kernel-devel staging tree required}
+: "${DSTACK_KERNEL_DEBUG:?}"
 BUILD_DIR=$(realpath -m "$BUILD_DIR")
 STAGING=$(realpath -m "$STAGING")
 DEVEL_STAGING=$(realpath -m "$DEVEL_STAGING")
@@ -51,28 +52,37 @@ echo "$KERNEL_SHA256  $tarball" | sha256sum --check --status || {
 }
 src="$BUILD_DIR/linux-$KERNEL_VERSION"
 rm -rf "$src" "$BUILD_DIR/kernel-build" "$STAGING/usr/lib/modules/$KERNEL_VERSION-dstack" \
-       "$DEVEL_STAGING/usr/lib/dstack/kernel-devel"
+       "$DEVEL_STAGING/usr/src"
 tar -C "$BUILD_DIR" --no-same-owner -xf "$tarball"
 for patch in \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0001-x86-tdx-select-dma-direct-remap.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0002-acpi-sandbox-block-aml-systemmemory-ram-access.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0003-dma-direct-return-struct-page-from-alloc-from-pool.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0004-dma-pool-free-atomic-pool-pages-by-physical-address.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0005-swiotlb-preserve-allocation-virtual-address.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0006-swiotlb-free-dynamic-pools-from-process-context.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0007-sched-smp-batch-wake-q-ipis-in-tdx-guests.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0008-x86-kvm-runtime-pv-single-target-ipi-in-tdx-guests.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0009-mm-page-alloc-keep-accepted-reserve-before-watermarks.patch" \
-  "$ROOT/os/yocto/layers/meta-dstack/recipes-kernel/linux/files/0010-x86-tdx-convert-swiotlb-to-shared-after-smp-bringup.patch"; do
+  "$ROOT/os/common/kernel/patches/0001-x86-tdx-select-dma-direct-remap.patch" \
+  "$ROOT/os/common/kernel/patches/0002-acpi-sandbox-block-aml-systemmemory-ram-access.patch" \
+  "$ROOT/os/common/kernel/patches/0004-dma-pool-free-atomic-pool-pages-by-physical-address.patch" \
+  "$ROOT/os/common/kernel/patches/0006-swiotlb-free-dynamic-pools-from-process-context.patch" \
+  "$ROOT/os/common/kernel/patches/0007-sched-smp-batch-wake-q-ipis-in-tdx-guests.patch" \
+  "$ROOT/os/common/kernel/patches/0008-x86-kvm-runtime-pv-single-target-ipi-in-tdx-guests.patch" \
+  "$ROOT/os/common/kernel/patches/0009-mm-page-alloc-keep-accepted-reserve-before-watermarks.patch" \
+  "$ROOT/os/common/kernel/patches/0010-x86-tdx-convert-swiotlb-to-shared-after-smp-bringup.patch" \
+  "$ROOT/os/common/kernel/patches/0011-ovl-handle-idmapped-mounts-in-create-object-and-tmpfile.patch" \
+  "$ROOT/os/common/kernel/patches/0012-ovl-handle-idmapped-mounts-in-permission.patch" \
+  "$ROOT/os/common/kernel/patches/0013-ovl-handle-idmapped-mounts-in-setattr.patch" \
+  "$ROOT/os/common/kernel/patches/0014-ovl-handle-idmapped-mounts-in-getattr.patch" \
+  "$ROOT/os/common/kernel/patches/0015-ovl-handle-idmapped-mounts-in-set-acl.patch" \
+  "$ROOT/os/common/kernel/patches/0016-ovl-allow-idmapping-overlay-mounts.patch" \
+  "$MKOSI_DIR/components/kernel/patches/0001-x86-sev-expose-secure-tsc-status-in-sysfs.patch" \
+  "$MKOSI_DIR/components/kernel/patches/0002-x86-tdx-add-tdg-mr-key-get-abi-support.patch" \
+  "$MKOSI_DIR/components/kernel/patches/0003-x86-tdx-opt-in-to-hardware-bound-keys.patch"; do
     patch -d "$src" -p1 --fuzz=0 < "$patch"
 done
 
+fragments=("$MKOSI_DIR/components/kernel/kernel.config")
+[[ $DSTACK_KERNEL_DEBUG != true ]] || fragments+=("$MKOSI_DIR/components/kernel/kernel-debug.config")
 make -C "$src" O="$BUILD_DIR/kernel-build" PAHOLE="$pahole_wrapper" x86_64_defconfig
 "$src/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR/kernel-build" \
-    "$BUILD_DIR/kernel-build/.config" "$MKOSI_DIR/components/kernel/kernel.config"
+    "$BUILD_DIR/kernel-build/.config" "${fragments[@]}"
 make -C "$src" O="$BUILD_DIR/kernel-build" PAHOLE="$pahole_wrapper" olddefconfig
 "$ROOT/os/common/scripts/check-kernel-config.sh" "$BUILD_DIR/kernel-build/.config" \
-    "$MKOSI_DIR/components/kernel/kernel.config"
+    "${fragments[@]}"
 "$ROOT/os/common/scripts/check-lxc-kernel-config.sh" "$BUILD_DIR/kernel-build/.config"
 make -C "$src" O="$BUILD_DIR/kernel-build" PAHOLE="$pahole_wrapper" -j"$JOBS" bzImage modules
 make -C "$src" O="$BUILD_DIR/kernel-build" \
@@ -84,22 +94,24 @@ if [[ -d $STAGING/lib/modules ]]; then
     cp -a "$STAGING/lib/modules/." "$STAGING/usr/lib/modules/"
     rm -rf "${STAGING:?}/lib"
 fi
-rm -f "$STAGING/usr/lib/modules/$KERNEL_VERSION-dstack/build" \
-      "$STAGING/usr/lib/modules/$KERNEL_VERSION-dstack/source"
 install -Dm0644 "$BUILD_DIR/kernel-build/arch/x86/boot/bzImage" \
     "$STAGING/usr/lib/modules/$KERNEL_VERSION-dstack/vmlinuz"
 install -Dm0644 "$BUILD_DIR/kernel-build/.config" \
     "$STAGING/usr/lib/modules/$KERNEL_VERSION-dstack/config"
-# Export the external-module build tree as a release artifact, using the same
-# upstream helper `make bindeb-pkg` uses for linux-headers. It is staged into
-# the rootfs install tree and moved out by mkosi.finalize before measurement.
-devel="$DEVEL_STAGING/usr/lib/dstack/kernel-devel"
-headers="$devel/linux-headers-$(cat "$BUILD_DIR/kernel-build/include/config/kernel.release")"
+# Install the external-module build tree where Debian's linux-headers package
+# puts it, using the same upstream helper `make bindeb-pkg` uses. mkosi.finalize
+# also archives it as a release artifact.
+release=$(cat "$BUILD_DIR/kernel-build/include/config/kernel.release")
+headers="$DEVEL_STAGING/usr/src/linux-headers-$release"
 make -C "$src" O="$BUILD_DIR/kernel-build" run-command \
     KBUILD_RUN_COMMAND="$src/scripts/package/install-extmod-build $headers"
 install -m0644 "$BUILD_DIR/kernel-build/.config" "$headers/.config"
 # A -fverbose-asm intermediate that records the absolute build path, which no
 # prefix map rewrites. Only its generated .h is needed.
 rm -f "$headers/scripts/mod/devicetable-offsets.s"
+# Relative, so the link also resolves when the rootfs is inspected in place.
+ln -sfn "../../../src/linux-headers-$release" \
+    "$STAGING/usr/lib/modules/$release/build"
+rm -f "$STAGING/usr/lib/modules/$release/source"
 find "$STAGING" "$DEVEL_STAGING" -print0 | \
     xargs -0r touch --no-dereference --date="@$SOURCE_DATE_EPOCH"

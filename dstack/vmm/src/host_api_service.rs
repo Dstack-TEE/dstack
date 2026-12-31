@@ -11,7 +11,7 @@ use ra_rpc::{CallContext, RemoteEndpoint, RpcCall};
 use rocket_vsock_listener::VsockEndpoint;
 
 use crate::app::App;
-use key_provider_client::host::get_key;
+use key_provider_client::host::{get_key, QuoteRequest};
 
 pub struct HostApiHandler {
     endpoint: VsockEndpoint,
@@ -46,18 +46,30 @@ impl HostApiRpc for HostApiHandler {
             .vm_event_report(self.endpoint.cid, &request.event, request.payload)
     }
 
+    async fn update_sealed_env(self, request: host_api::SealedEnv) -> Result<()> {
+        self.app
+            .update_sealed_env(self.endpoint.cid, request.sealed_env)
+            .await
+    }
+
     async fn get_sealing_key(self, request: GetSealingKeyRequest) -> Result<GetSealingKeyResponse> {
         let key_provider = &self.app.config.key_provider;
         if !key_provider.enabled {
             bail!("Key provider is not enabled");
         }
-        let response = get_key(request.quote, key_provider.address, key_provider.port)
+        let request = QuoteRequest {
+            quote: request.quote,
+            xwing_public_key: Some(request.xwing_public_key).filter(|key| !key.is_empty()),
+        };
+        let response = get_key(&request, key_provider.address, key_provider.port)
             .await
             .context("Failed to get sealing key from key provider")?;
 
         Ok(GetSealingKeyResponse {
             encrypted_key: response.encrypted_key,
             provider_quote: response.provider_quote,
+            kem: response.kem,
+            enc: response.enc,
         })
     }
 }

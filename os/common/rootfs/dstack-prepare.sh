@@ -52,6 +52,36 @@ find_block_by_property() {
 	return 1
 }
 
+# A verity volume's first partition is labelled dstack-volume. Volumes built
+# before dstack-volume-data labelled their data partition dstack-data, the app
+# data disk's label: never take a partition on such a disk for the data disk.
+is_verity_volume_disk() {
+	local disk="$1" part
+	for part in /sys/class/block/"$disk"/"$disk"*; do
+		[ -e "$part/uevent" ] || continue
+		[ "$(read_uevent_property "$part/uevent" PARTNAME || true)" = dstack-volume ] && return 0
+	done
+	return 1
+}
+
+# Print the dstack-data partition. Returns 1 if there is none, 2 if there is
+# more than one.
+find_data_partition() {
+	local entry found=""
+	for entry in /sys/class/block/*; do
+		[ -e "$entry/partition" ] || continue
+		[ "$(read_uevent_property "$entry/uevent" PARTNAME || true)" = dstack-data ] || continue
+		is_verity_volume_disk "$(basename "$(dirname "$(readlink -f "$entry")")")" && continue
+		if [ -n "$found" ]; then
+			log "Error: more than one dstack-data partition: $found /dev/$(basename "$entry")"
+			return 2
+		fi
+		found="/dev/$(basename "$entry")"
+	done
+	[ -n "$found" ] || return 1
+	printf "%s" "$found"
+}
+
 resolve_block_spec() {
 	local spec="$1"
 	local device=""
@@ -158,9 +188,15 @@ has_partition_table() {
 	return 1
 }
 
+# Look for the magic of either LUKS2 header copy. Returns 1 if there is none, 2
+# if the disk cannot be read; cryptsetup isLuks exits with 1 in both cases, but
+# also finds a second copy that is not at 16 KiB.
 has_luks_header() {
-	cryptsetup isLuks "$1" 2>/dev/null && return 0
-	return 1
+	local first second
+	first=$(od -An -tx1 -N6 "$1") || return 2
+	second=$(od -An -tx1 -j16384 -N6 "$1") || return 2
+	[ "$first" = " 4c 55 4b 53 ba be" ] || [ "$second" = " 53 4b 55 4c ba be" ] ||
+		cryptsetup isLuks "$1" 2>/dev/null || return 1
 }
 
 create_data_partition() {
@@ -203,8 +239,9 @@ choose_data_device() {
 	fi
 
 	# 2. Try to find partition with PARTLABEL=dstack-data
-	local data_disk
-	data_disk=$(resolve_block_spec "PARTLABEL=dstack-data" || true)
+	local data_disk rc=0
+	data_disk=$(find_data_partition) || rc=$?
+	[ "$rc" -ne 2 ] || return 1
 	if [ -n "$data_disk" ]; then
 		echo "$data_disk"
 		return 0
@@ -217,7 +254,13 @@ choose_data_device() {
 	fi
 
 	# 3.1. Check if /dev/vdb has LUKS header (0.5.x upgrade path)
-	if has_luks_header /dev/vdb; then
+	rc=0
+	has_luks_header /dev/vdb || rc=$?
+	if [ "$rc" -eq 2 ]; then
+		log "Error: cannot read /dev/vdb, not creating a partition table"
+		return 1
+	fi
+	if [ "$rc" -eq 0 ]; then
 		log "Detected LUKS on /dev/vdb (dstack 0.5.x upgrade), using whole disk"
 		echo /dev/vdb
 		return 0
@@ -326,11 +369,13 @@ if ((${#init_scripts[@]} > 5)); then
 fi
 if ((${#init_scripts[@]} > 0)); then
 	dstack-util notify-host -e "boot.progress" -d "init-script" || true
+	trap '[ $? = 0 ] || dstack-util notify-host -e "boot.error" -d "init script [$i] failed" || true' EXIT
 	for i in "${!init_scripts[@]}"; do
 		log "Running init script [$i]"
 		# shellcheck disable=SC1090
 		source <(printf '%s' "${init_scripts[$i]}" | base64 -d)
 	done
+	trap - EXIT
 fi
 
 RUNNER=$(jq -r '.runner' app-compose.json)

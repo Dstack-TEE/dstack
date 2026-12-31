@@ -160,13 +160,13 @@ When using the verbose list command (`lsvm -v`), the GPUs column will show:
 
 Example output:
 ```
-┌──────────────────────┬─────────┬──────────┬─────────┬─────────┬──────┬─────────┬───────┬─────────────┬────────────────────┐
-│ VM ID                │ App ID  │ Name     │ Status  │ Uptime  │ vCPU │ Memory  │ Disk  │ Image       │ GPUs               │
-├──────────────────────┼─────────┼──────────┼─────────┼─────────┼──────┼─────────┼───────┼─────────────┼────────────────────┤
-│ abc123...            │ xyz789  │ ml-model │ running │ 2h 30m  │ 8    │ 32GB    │ 500GB │ dstack-0.5.3│ 18:00.0, 9a:00.0  │
-│ def456...            │ uvw012  │ web-app  │ running │ 1h 15m  │ 2    │ 4GB     │ 50GB  │ dstack-0.5.3│ -                  │
-│ ghi789...            │ rst345  │ ai-train │ running │ 45m     │ 16   │ 64GB    │ 1TB   │ dstack-0.5.3│ All GPUs           │
-└──────────────────────┴─────────┴──────────┴─────────┴─────────┴──────┴─────────┴───────┴─────────────┴────────────────────┘
+┌──────────────────────┬─────────┬──────────┬─────────┬─────────┬──────┬─────────┬───────┬───────────────┬────────────────────┐
+│ VM ID                │ App ID  │ Name     │ Status  │ Uptime  │ vCPU │ Memory  │ Disk  │ Image         │ GPUs               │
+├──────────────────────┼─────────┼──────────┼─────────┼─────────┼──────┼─────────┼───────┼───────────────┼────────────────────┤
+│ abc123...            │ xyz789  │ ml-model │ running │ 2h 30m  │ 8    │ 32GB    │ 500GB │ dstack-0.5.16 │ 18:00.0, 9a:00.0   │
+│ def456...            │ uvw012  │ web-app  │ running │ 1h 15m  │ 2    │ 4GB     │ 50GB  │ dstack-0.5.16 │ -                  │
+│ ghi789...            │ rst345  │ ai-train │ running │ 45m     │ 16   │ 64GB    │ 1TB   │ dstack-0.5.16 │ All GPUs           │
+└──────────────────────┴─────────┴──────────┴─────────┴─────────┴──────┴─────────┴───────┴───────────────┴────────────────────┘
 ```
 
 ## VM Management
@@ -231,12 +231,14 @@ First, create an application composition file that describes your application:
 - `--name`: Friendly name for your application
 - `--docker-compose`: Path to your Docker Compose file
 - `--prelaunch-script`: Optional script to run before starting containers. It runs after dockerd, so containers restored by a Docker restart policy may already be running; do not put security gates here (see [security best practices](./security/security-best-practices.md#security-semantics-must-not-depend-on-pre_launch_script-running-first))
+- `--init-script`: Optional Bash script to run before dockerd starts. Repeat it for up to 5 scripts, which run in order; several scripts set `manifest_version` to `"3"`, which guests before 0.6.0 reject. For a one-line script, Bash process substitution saves a file: `--init-script <(echo 'sysctl -w net.core.somaxconn=4096')`
 - `--kms`: Enable Key Management Service for secrets
 - `--gateway`: Enable dstack-gateway for external access
 - `--local-key-provider`: Use local key provider
-- `--public-logs`: Make logs publicly accessible
-- `--public-sysinfo`: Make system info publicly accessible
+- `--public-logs`: Let the guest agent serve container logs on port 8090, to callers with the `guest:logs` [scope](./guest-api-auth.md#scopes)
+- `--public-sysinfo`: Let the guest agent serve system and GPU metrics on port 8090, to callers with the `guest:metrics` [scope](./guest-api-auth.md#scopes)
 - `--env-file`: File with environment variables to encrypt
+- `--env-spec`: Allow an environment variable, as `NAME`, or also constrain its value, as `NAME: SPEC`, e.g. `--env-spec 'PORT: int(1..=65535)'`; repeat for more variables. See [environment value specs](./security/cvm-boundaries.md#environment-value-specs). Variables of `--env-file` that no `--env-spec` names are allowed without a spec
 - `--no-instance-id`: Disable unique instance identification
 - `--no-storage-discard`: Keep deleted data-disk blocks instead of returning them to the host. Required by `deploy --disk-prealloc falloc|full`, and it also keeps filesystem allocation and deletion patterns from the host. The cost is that the image only ever grows: space freed inside the guest is never given back
 
@@ -259,7 +261,7 @@ Deploy your application with the compose file:
 ```bash
 ./vmm-cli.py deploy \
   --name "my-app-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 2 \
   --memory 2G \
@@ -293,6 +295,33 @@ Deploy your application with the compose file:
 - `--kms-url`: KMS server URL
 - `--gateway-url`: Gateway server URL
 - `--stopped`: Create VM in stopped state (requires dstack-vmm >= 0.5.4)
+- `--launch-ticket-file`: File holding the launch ticket the guest presents to the KMS (see below)
+- `--app-epoch`: Pin the app key epoch the guest requests from the KMS; `update --app-epoch N` changes the pin and `update --no-app-epoch` removes it (see [app key epochs](app-key-epochs.md#measurement))
+
+#### Launch Tickets
+
+When the app's `DstackApp` contract requires a launch ticket, the KMS releases
+keys only to a CVM presenting a ticket whose hash the contract allows. Create a
+fresh ticket per deployment, allow its hash on chain, and deploy with it:
+
+```bash
+./vmm-cli.py launch-ticket new ./prod.ticket   # writes the ticket (mode 0600), prints its hash
+# addLaunchTicket(<hash>, "prod") on the DstackApp contract, then:
+./vmm-cli.py deploy ... --launch-ticket-file ./prod.ticket
+```
+
+`launch-ticket hash FILE` prints the hash of an existing ticket, for
+`addLaunchTicket` or, for a KMS onboarding ticket, `addKmsLaunchTicket`. A KMS
+takes its ticket in the `Onboard` request rather than from
+`--launch-ticket-file`, so deploy a KMS CVM without it. `update
+--launch-ticket-file FILE` replaces the ticket of a VM and `update
+--no-launch-ticket` removes it. The VMM keeps the ticket and writes it to the
+guest's sys-config at every boot; it returns only its hash, which `info` shows.
+The host holds the ticket, so remove that hash from the contract once the host
+stops serving the app. Tickets need dstack-vmm, the KMS and the auth backend at
+0.6.5 or later, and a guest OS at 0.6.5 or later, or 0.5.15 or later on 0.5.x.
+See
+[launch tickets](../dstack/kms/README.md#launch-tickets).
 
 #### Port Mapping
 
@@ -388,7 +417,7 @@ EOF
 # Deploy the VM
 ./vmm-cli.py deploy \
   --name "test-vm" \
-  --image "dstack-dev-0.5.3" \
+  --image "dstack-dev-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 2 \
   --memory 4G \
@@ -403,7 +432,7 @@ EOF
 ```bash
 ./vmm-cli.py deploy \
   --name "web-server" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 4 \
   --memory 4G \
@@ -412,7 +441,7 @@ EOF
   --port tcp:8443:443 \
   --gpu "0" --gpu "1" \
   --env-file ./production.env \
-  --kms-url http://kms-server:9000
+  --kms-url https://kms-server:9000
 ```
 
 ##### High-Performance ML Workload with All GPUs
@@ -453,7 +482,7 @@ EOF
 # Deploy VM in stopped state with user config
 ./vmm-cli.py deploy \
   --name "configured-vm" \
-  --image "dstack-0.5.4" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --vcpu 4 \
   --memory 8G \
@@ -500,7 +529,7 @@ Lines starting with `#` are ignored as comments.
 # During deployment
 ./vmm-cli.py deploy \
   --name "my-app-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --env-file ./secrets.env
 ```
@@ -524,21 +553,15 @@ Manage trusted KMS public keys for enhanced security:
 ./vmm-cli.py kms remove 0x1234567890abcdef...
 ```
 
-The whitelist is stored in `~/.dstack-vmm/kms-whitelist.json`.
+The whitelist is stored in `~/.dstack-vmm/kms-whitelist.json`; set `DSTACK_VMM_KMS_WHITELIST_PATH` to use a different file.
+
+After a KMS root rotation, first remove the old signer with `kms remove`, then
+add the new one with `kms add`. The whitelist is a flat set and the CLI cannot
+tell which epoch is current, so a signer left in it stays trusted: anyone
+holding the rotated, possibly leaked, root can sign env public keys that the
+CLI accepts, whatever root epoch the response claims.
 
 ### Updating Running VMs
-
-#### Update Environment Variables
-
-```bash
-./vmm-cli.py update-env <vm-id> --env-file ./new-secrets.env
-```
-
-#### Update Application Compose
-
-```bash
-./vmm-cli.py update-app-compose <vm-id> ./new-app-compose.json
-```
 
 #### Update User Configuration
 
@@ -564,13 +587,11 @@ Use the all-in-one `update` command to update multiple VM aspects in a single op
   --vcpu 4 \
   --memory 8G \
   --disk 100G \
-  --image "dstack-0.5.4"
+  --image "dstack-0.5.16"
 
 # Update application configuration
 ./vmm-cli.py update <vm-id> \
-  --compose ./new-docker-compose.yml \
-  --prelaunch-script ./setup.sh \
-  --swap 4G \
+  --compose ./new-app-compose.json \
   --env-file ./new-secrets.env \
   --user-config ./new-config.json
 
@@ -591,9 +612,7 @@ Use the all-in-one `update` command to update multiple VM aspects in a single op
   --vcpu 8 \
   --memory 16G \
   --disk 200G \
-  --compose ./new-docker-compose.yml \
-  --prelaunch-script ./init.sh \
-  --swap 8G \
+  --compose ./new-app-compose.json \
   --env-file ./new-secrets.env \
   --port tcp:8080:80 \
   --ppcie
@@ -601,7 +620,7 @@ Use the all-in-one `update` command to update multiple VM aspects in a single op
 
 **Available Options:**
 - **Resource changes** (requires VM to be stopped): `--vcpu`, `--memory`, `--disk`, `--image`
-- **Application updates**: `--compose` (docker-compose file), `--prelaunch-script`, `--swap`, `--env-file`, `--user-config`
+- **Application updates**: `--compose` (an app-compose.json made by `compose`, sent unchanged), `--env-file`, `--user-config`. To change the Docker Compose file, scripts or swap, run `compose` again and pass its output. `--env-file` refuses variables missing from the compose's `allowed_envs` and an `APP_LAUNCH_TOKEN` that does not match its `launch_token_hash`; pass a compose made with the same `--env-file`
 - **Networking** (mutually exclusive):
   - `--port <mapping>` (can be used multiple times)
   - `--no-ports` (remove all port mappings)
@@ -611,7 +630,7 @@ Use the all-in-one `update` command to update multiple VM aspects in a single op
   - `--ppcie` (attach all available GPUs)
   - `--no-gpus` (detach all GPUs)
   - _No GPU flag: GPU configuration remains unchanged_
-- **KMS**: `--kms-url` (for environment encryption)
+- **KMS**: `--kms-url` replaces the VM's KMS URLs and also encrypts `--env-file`; `--kms-encrypt-url` only encrypts `--env-file` and leaves the KMS URLs as they are
 
 **Notes:**
 - Resource changes (vCPU, memory, disk, image) require the VM to be stopped
@@ -628,7 +647,7 @@ For better performance on multi-socket systems:
 ```bash
 ./vmm-cli.py deploy \
   --name "high-perf-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --pin-numa
 ```
@@ -640,7 +659,7 @@ Enable huge pages for memory-intensive applications:
 ```bash
 ./vmm-cli.py deploy \
   --name "memory-intensive-vm" \
-  --image "dstack-0.5.3" \
+  --image "dstack-0.5.16" \
   --compose ./app-compose.json \
   --hugepages
 ```

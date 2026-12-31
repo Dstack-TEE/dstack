@@ -36,10 +36,10 @@ pub fn derive_key(
 
 /// Derives a key using HKDF-SHA256 under an explicit salt.
 ///
-/// A distinct salt gives a genuinely separate derivation tree: two callers using
-/// different salts cannot land on the same key however their `context_data`
-/// happens to be built, which a shared salt cannot promise when one caller's
-/// context is attacker-chosen.
+/// A distinct salt gives a separate derivation tree: callers using different salts
+/// cannot land on the same key however their `context_data` happens to be built,
+/// which a shared salt cannot promise when one caller's context is attacker-chosen.
+/// Trailing zero bytes do not make a salt distinct, because HMAC zero-pads it.
 pub fn derive_key_with_salt(
     salt: &[u8],
     input_key_material: &[u8],
@@ -59,7 +59,7 @@ pub fn derive_key_with_salt(
 pub fn derive_p256_key_pair(from: &KeyPair, context_data: &[&[u8]]) -> Result<KeyPair> {
     let der_bytes = from.serialized_der();
     let sk = p256::SecretKey::from_pkcs8_der(der_bytes).context("failed to decode secret key")?;
-    let sk_bytes = sk.as_scalar_primitive().to_bytes();
+    let sk_bytes = sk.to_bytes();
     derive_p256_key_pair_from_bytes(&sk_bytes, context_data)
 }
 

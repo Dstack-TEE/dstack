@@ -8,7 +8,7 @@
 
 use thiserror::Error;
 
-use crate::{Result, TdxReport, TdxReportData};
+use crate::{Result, TdxMeasurements, TdxReport, TdxReportData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum TdxAttestError {
@@ -32,6 +32,8 @@ pub enum TdxAttestError {
     Busy,
     #[error("device failure")]
     DeviceFailure,
+    #[error("key derivation failure")]
+    KeyFailure,
     #[error("invalid RTMR index")]
     InvalidRtmrIndex,
     #[error("unsupported attestation key ID")]
@@ -46,8 +48,16 @@ pub fn get_report(_report_data: &TdxReportData) -> Result<TdxReport> {
     Err(TdxAttestError::NotSupported)
 }
 
+pub fn get_key(_request: &[u8; 128]) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    Err(TdxAttestError::NotSupported)
+}
+
 pub fn extend_rtmr(_index: u32, _event_type: u32, _digest: [u8; 48]) -> Result<()> {
     Err(TdxAttestError::NotSupported)
+}
+
+pub fn read_measurements() -> Result<Option<TdxMeasurements>> {
+    Ok(None)
 }
 
 pub fn is_tdx_available() -> bool {

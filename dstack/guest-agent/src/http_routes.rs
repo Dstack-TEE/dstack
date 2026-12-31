@@ -4,11 +4,13 @@
 
 use std::time::Duration;
 
+use crate::api_auth::EffectiveScopes;
 use crate::config::Config;
 use crate::guest_api_service::{list_containers, GuestApiHandler};
 use crate::rpc_service::{AppState, ExternalRpcHandler};
 use anyhow::Result;
 use docker_logs::parse_duration;
+use dstack_api_auth::jwt;
 use dstack_guest_agent_rpc::v0::{worker_server::WorkerRpc, AppInfo};
 use guest_api::guest_api_server::GuestApiRpc;
 use ra_rpc::{CallContext, RpcCall};
@@ -28,14 +30,33 @@ pub fn external_routes(config: &Config) -> Vec<Route> {
     routes
 }
 
+/// The dashboard, filtered by what this caller was granted.
+///
+/// Access to the page is `guest:dashboard` (enforced by the fairing); what it
+/// *shows* is narrowed block by block. Two independent gates: the app's
+/// measured `public_*` switches decide whether the logs, sysinfo and TCB blocks
+/// are shown at all, and the caller's scopes decide whether this caller may see
+/// them. A scope can only hide a block, never reveal one the app kept private.
+/// The identity block and the container table have a scope but no switch.
 #[get("/")]
-async fn index(state: &State<AppState>) -> Result<RawHtml<String>, String> {
+async fn index(
+    state: &State<AppState>,
+    scopes: EffectiveScopes,
+) -> Result<RawHtml<String>, String> {
     let public_logs = state.config().app_compose.public_logs;
     let public_sysinfo = state.config().app_compose.public_sysinfo;
     let public_tcbinfo = state.config().app_compose.public_tcbinfo;
+    let show_identity = scopes.allows(jwt::scope::INFO);
+    let show_sysinfo = public_sysinfo && scopes.allows(jwt::scope::METRICS);
+    let show_containers = scopes.allows(jwt::scope::CONTAINERS);
+    let show_logs = public_logs && scopes.allows(jwt::scope::LOGS);
+    let show_tcb = public_tcbinfo && show_identity;
     let context = CallContext::builder().state(&**state).build();
-    let handler = ExternalRpcHandler::construct(context.clone())
-        .map_err(|e| format!("Failed to construct RPC handler: {}", e))?;
+    // `Info` costs a boot attestation (and may start a demo-cert request), so
+    // it is only asked for when the identity block -- and with it the TCB
+    // block, which requires `guest:info` too -- will be rendered.
+    // `guest:dashboard` is the one scope an anonymous visitor is most likely
+    // to be given, and on its own it renders every block hidden.
     let AppInfo {
         app_name,
         app_id,
@@ -50,15 +71,21 @@ async fn index(state: &State<AppState>) -> Result<RawHtml<String>, String> {
         vm_config: _,
         cloud_vendor,
         cloud_product,
-    } = handler
-        .info()
-        .await
-        .map_err(|e| format!("Failed to get worker info: {}", e))?;
+    } = if show_identity || show_tcb {
+        let handler = ExternalRpcHandler::construct(context.clone())
+            .map_err(|e| format!("Failed to construct RPC handler: {}", e))?;
+        handler
+            .info()
+            .await
+            .map_err(|e| format!("Failed to get worker info: {}", e))?
+    } else {
+        Default::default()
+    };
 
     // Only collected when the page will actually render it. Collecting
     // otherwise would scan every process and disk, and spawn a GPU collector,
     // on guests that keep their sysinfo private.
-    let (system_info, gpu_info) = if public_sysinfo {
+    let (system_info, gpu_info) = if show_sysinfo {
         let handler = GuestApiHandler::construct(context)
             .map_err(|e| format!("Failed to construct RPC handler: {}", e))?;
         (
@@ -69,7 +96,13 @@ async fn index(state: &State<AppState>) -> Result<RawHtml<String>, String> {
         Default::default()
     };
 
-    let containers = list_containers().await.unwrap_or_default().containers;
+    // Skipped, not merely hidden: the listing walks every container on a
+    // page an anonymous caller may be allowed to reach.
+    let containers = if show_containers {
+        list_containers().await.unwrap_or_default().containers
+    } else {
+        Vec::new()
+    };
     let model = crate::models::Dashboard {
         app_name,
         app_id,
@@ -79,9 +112,11 @@ async fn index(state: &State<AppState>) -> Result<RawHtml<String>, String> {
         tcb_info,
         containers,
         system_info,
-        public_sysinfo,
-        public_logs,
-        public_tcbinfo,
+        show_identity,
+        show_sysinfo,
+        show_containers,
+        show_logs,
+        show_tcb,
         cloud_vendor,
         cloud_product,
         gpu_info,
@@ -218,9 +253,9 @@ mod docker_logs {
 
         let seconds = match unit {
             "s" => value,
-            "m" => value * 60,
-            "h" => value * 3600,
-            "d" => value * 24 * 3600,
+            "m" => value.saturating_mul(60),
+            "h" => value.saturating_mul(3600),
+            "d" => value.saturating_mul(24 * 3600),
             _ => {
                 anyhow::bail!("Invalid time unit. Use s, m, h, or d");
             }
@@ -231,10 +266,22 @@ mod docker_logs {
         Ok(now.as_secs().saturating_sub(seconds) as i64)
     }
 
+    fn validate_container_name(name: &str) -> Result<()> {
+        let mut chars = name.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid {
+            anyhow::bail!("invalid container name");
+        }
+        Ok(())
+    }
+
     pub fn get_logs(
         container_name: &str,
         config: LogConfig,
     ) -> Result<impl Stream<Item = Result<String, bollard::errors::Error>>> {
+        // bollard interpolates the name into the request path without escaping it
+        validate_container_name(container_name)?;
         let LogConfig {
             since,
             until,
@@ -296,6 +343,33 @@ mod docker_logs {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         #[test]
+        fn test_validate_container_name() {
+            for name in [
+                "test/json?",
+                "test/json#",
+                "../info?",
+                "test%2Fjson%3F",
+                "/test",
+                ".",
+                "..",
+                "test\\name",
+                "test name",
+                "tést",
+                "",
+            ] {
+                assert!(validate_container_name(name).is_err(), "{name}");
+            }
+            for name in [
+                "test",
+                "dstack-gateway-1",
+                "Test_1.local",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ] {
+                assert!(validate_container_name(name).is_ok(), "{name}");
+            }
+        }
+
+        #[test]
         fn test_parse_duration_empty() {
             assert_eq!(parse_duration("").unwrap(), 0);
         }
@@ -332,6 +406,19 @@ mod docker_logs {
                 parse_duration_inner("1d", now).unwrap(),
                 now_secs - (24 * 3600)
             );
+        }
+
+        #[test]
+        fn an_oversized_duration_reaches_back_to_the_epoch() {
+            let now = SystemTime::now();
+            for unit in ["s", "m", "h", "d"] {
+                let duration = format!("{}{unit}", u64::MAX);
+                assert_eq!(
+                    parse_duration_inner(&duration, now).unwrap(),
+                    0,
+                    "{duration}"
+                );
+            }
         }
 
         #[test]

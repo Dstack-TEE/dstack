@@ -18,8 +18,9 @@ and endpoint identity.
 - The dstack monorepo sources pinned at the exact release revision, for the
   reproducible rebuild.
 - A dstack verifier built from this repository.
-- The production auth policy backend: `auth-simple`, auth-eth contracts, or an
-  equivalent verifier-controlled service.
+- The production auth policy backend: auth-eth contracts or an equivalent
+  verifier-controlled service. `dstack-auth` is for development, testing and
+  evaluation only.
 - For public services, the endpoint's RA-TLS certificate.
 
 ## 1. Verify Release Evidence
@@ -62,7 +63,7 @@ Run the hardening audit against the release kernel config and rootfs; it must
 exit zero with `failures=0`:
 
 ```bash
-os/yocto/tools/aws/audit-aws-ec2-image-hardening.sh \
+os/common/scripts/audit-aws-ec2-image-hardening.sh \
   --kernel-config <kernel .config> \
   --rootfs-manifest <rootfs package manifest> \
   --rootfs-squashfs <rootfs squashfs>
@@ -198,7 +199,7 @@ The relying party should then check `details.boot_info` against its auth policy.
 
 For AWS NitroTPM, the policy must require:
 
-- accepted `tcbStatus` (`UpToDate` by default, matching the normalized value);
+- accepted `tcbStatus` (`UpToDate`, matching the normalized value);
 - accepted `osImageHash` (unified `sha256(sha256sum.txt)`; `aws_measurement`
   is required and must bind the attested boot PCRs);
 - accepted app `composeHash` and `appId`;
@@ -209,8 +210,35 @@ For AWS NitroTPM, the policy must require:
   `instance-id`, `key-provider`);
 - a `report_data` challenge for external verifier flows that need liveness.
 
-For GPU workloads, PCR14 also contains `gpu-policy-hash` immediately after
-`compose-hash`. Its 32-byte payload must equal
+When evaluating with `dstack-auth`, note that the TCB status and advisories are
+checked only when the allowlist sets them, so set both explicitly:
+
+```json
+{
+  "allowedTcbStatuses": ["UpToDate"],
+  "allowedAdvisoryIds": [],
+  "osImages": ["0x<aws-os-image-hash>"],
+  "kms": {
+    "mrAggregated": ["0x<kms-early-mr-aggregated>"],
+    "devices": [],
+    "allowAnyDevice": true
+  },
+  "apps": {
+    "0x<app-id>": {
+      "composeHashes": ["0x<app-compose-hash>"],
+      "devices": [],
+      "allowAnyDevice": true
+    }
+  }
+}
+```
+
+dstack-auth authorizes the canonical `BootInfo` the KMS derives after verifying
+the NitroTPM evidence; it does not verify raw NitroTPM evidence itself. See
+[dstack-auth operations](./dstack-auth-operations.md) for the remaining fields.
+
+Every launch, with or without a GPU, has `gpu-policy-hash` in PCR14 right after
+`compose-hash` and any `init-script-hash` events. Its 32-byte payload must equal
 `SHA-256(JCS(requirements.gpu_policy))`, using `{}` when the policy is omitted.
 Because the verifier replays the event chain against the signed NitroTPM
 Attestation Document, this validates `gpu_policy_hash` on AWS. A successful GPU

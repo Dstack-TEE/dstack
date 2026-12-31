@@ -15,16 +15,27 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+dstack-attest.workspace = true
 dstack-cli-core.workspace = true
+dstack-kms-rpc.workspace = true
+dstack-verifier.workspace = true
 hex = { workspace = true, features = ["alloc"] }
+ra-rpc = { workspace = true, features = ["client"] }
+ra-tls.workspace = true
 rand.workspace = true
 # reqwest (+ rustls/hyper) is already linked via dstack-cli-core's prpc client,
 # so using it for http here adds ~no binary cost and drops the curl dependency.
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sev-snp-qvl.workspace = true
 sha2.workspace = true
+sha3.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+x509-parser = { workspace = true, features = ["verify"] }
 
 [dev-dependencies]
+dstack-mr.workspace = true
+dstack-types.workspace = true
+mock-attestation = { path = "../mock-attestation" }
 tempfile.workspace = true

@@ -11,6 +11,10 @@
 
 use anyhow::{anyhow, Context, Result};
 use ra_rpc::{CallContext, ErrorExt, RpcCall};
+use ra_tls::{
+    oids::{PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO},
+    rcgen::{CertificateParams, CustomExtension, KeyPair},
+};
 use rocket::local::asynchronous::Client;
 
 /// A foreign error type that keeps its source in the chain, like `thiserror`.
@@ -144,6 +148,17 @@ async fn an_unknown_method_is_reported_as_not_found() {
 }
 
 #[tokio::test]
+async fn a_repeated_service_prefix_is_not_stripped() {
+    // Exactly one prefix goes, so a caller cannot spell `Echo` in a path the
+    // routes do not name -- a front-end that keys a check on the route would
+    // otherwise let the request through.
+    let client = client().await;
+    let (status, body) = post(&client, "Demo.Demo.Echo", r#"{"text":"hello"}"#).await;
+    assert_eq!(status, 404, "{body}");
+    assert!(body.contains("Service not found: Demo.Echo"), "{body}");
+}
+
+#[tokio::test]
 async fn a_malformed_body_is_reported_as_a_bad_request() {
     let client = client().await;
     let (status, _) = post(&client, "Demo.Echo", "{not json").await;
@@ -267,4 +282,22 @@ async fn a_rejection_does_not_echo_the_whole_offending_value() {
     );
     assert!(body.contains("invalid type"), "{body}");
     assert!(body.contains("expected a sequence"), "{body}");
+}
+
+#[tokio::test]
+async fn a_malformed_cert_extension_does_not_fail_a_method_that_ignores_it() {
+    let mut params = CertificateParams::default();
+    params.custom_extensions = [PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO]
+        .map(|oid| CustomExtension::from_oid_content(oid, b"not der".to_vec()))
+        .into();
+    let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+
+    let client = client().await;
+    let response = client
+        .post("/Demo.Echo?json")
+        .identity(cert.pem().as_bytes())
+        .body("{}")
+        .dispatch()
+        .await;
+    assert_eq!(response.status().code, 200);
 }

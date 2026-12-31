@@ -10,6 +10,7 @@ TREE=${1:?mkosi root tree required}
 KERNEL_TREE=${2:?kernel staging tree required}
 OUT=${3:?artifact output directory required}
 FLAVOR=${4:?flavor required}
+: "${DSTACK_IMAGE_NAME:?}" "${DSTACK_IS_DEV:?}"
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:?}
 export SOURCE_DATE_EPOCH TZ=UTC LC_ALL=C
 mkdir -p "$OUT/files"
@@ -17,7 +18,7 @@ mkdir -p "$OUT/files"
 kernel="$KERNEL_TREE/usr/lib/modules/$KERNEL_VERSION-dstack/vmlinuz"
 install -m0644 "$kernel" "$OUT/files/bzImage"
 
-# Combined squashfs + dm-verity tree, matching Yocto's separate-hash=0 output.
+# Combined squashfs + dm-verity tree: the hash tree follows the data in one file.
 rootfs="$OUT/files/rootfs.squashfs.verity"
 # mksquashfs -noappend overwrites its filesystem but does not reliably remove
 # a longer dm-verity tail left by a previous invocation.
@@ -32,12 +33,14 @@ truncate -s 0 "$rootfs"
 # it: its two legs deliberately run with different job counts, so a worker-count
 # dependency in this output fails the check rather than hiding in it.
 # Serializing it instead costs ~285 s of a ~500 s incremental build.
+# mksquashfs ignores the mode of the tar's own "." entry and makes / 0777, which
+# sshd's StrictModes rejects.
 (cd "$TREE" && tar --sort=name --format=gnu \
   --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
   --mode=g-s --hard-dereference -cf - .) | \
   env -u SOURCE_DATE_EPOCH mksquashfs - "$rootfs" -tar \
     -noappend -all-root -no-progress -exports -no-hardlinks -no-tailends \
-    -no-xattrs -processors "${JOBS:-1}" -comp zstd -mkfs-time "$SOURCE_DATE_EPOCH" \
+    -no-xattrs -root-mode 0755 -processors "${JOBS:-1}" -comp zstd -mkfs-time "$SOURCE_DATE_EPOCH" \
     -all-time "$SOURCE_DATE_EPOCH" >/dev/null
 data_size=$(stat -c %s "$rootfs")
 data_size=$(( (data_size + 4095) / 4096 * 4096 ))
@@ -89,7 +92,7 @@ while read -r lib; do
   fi
   install -Dm0755 "$lib" "$ird$rel"
 done <<< "$lddtree_out"
-install -m0755 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/images/dstack-initscript/init" "$ird/init"
+install -m0755 "$ROOT/os/common/initramfs/init" "$ird/init"
 find "$ird" -print0 | xargs -0 touch -h -d "@$SOURCE_DATE_EPOCH"
 (cd "$ird" && find . -print0 | sort -z | \
   cpio --null -o --format=newc --reproducible --owner=0:0 2>/dev/null) \
@@ -122,21 +125,18 @@ ukify build --efi-arch=x64 --stub="$stub" --linux="$kernel" \
   --output="$OUT/files/dstack-uki.efi"
 touch -d "@$SOURCE_DATE_EPOCH" "$OUT/files/"*
 
-is_dev=false; name=dstack
-if [[ $FLAVOR == dev ]]; then is_dev=true; name=dstack-dev; fi
-
-# The kernel build tree is archived beside, not inside, the measured payload.
+# The kernel build tree is also archived beside the measured payload.
 kernel_devel_artifact=
 if [[ ${DSTACK_TAR_RELEASE:-1} == 1 ]]; then
   tar -C "$KERNEL_TREE" --sort=name --mtime="@$SOURCE_DATE_EPOCH" \
     --owner=0 --group=0 --numeric-owner \
-    --transform="s|^kernel-devel|$name-$DSTACK_VERSION-kernel-devel|" \
+    --transform="s|^kernel-devel|$DSTACK_IMAGE_NAME-$DSTACK_VERSION-kernel-devel|" \
     -czf "$OUT/files/kernel-devel.tar.gz" kernel-devel
   touch -d "@$SOURCE_DATE_EPOCH" "$OUT/files/kernel-devel.tar.gz"
   kernel_devel_artifact=files/kernel-devel.tar.gz
 fi
 
-python3 - "$OUT/artifact-manifest.json" "$name" "$FLAVOR" "$is_dev" \
+python3 - "$OUT/artifact-manifest.json" "$DSTACK_IMAGE_NAME" "$FLAVOR" "$DSTACK_IS_DEV" \
   "${DSTACK_SOURCE_REVISION:?}" "$root_hash" "$data_size" "$DSTACK_VERSION" "$OVMF_VARIANT" \
   "$kernel_devel_artifact" <<'PY'
 import json, sys

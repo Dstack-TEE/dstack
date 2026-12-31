@@ -7,7 +7,7 @@ Attestation is cryptographic proof that your app runs in genuine TEE hardware wi
 When you verify a dstack deployment, you're checking three things:
 
 1. **Genuine platform** - Vendor signatures confirm real attested hardware or platform generated the proof (Intel TDX, AMD SEV-SNP, AWS NitroTPM, Nitro Enclave, or NVIDIA CC)
-2. **Correct code** - The compose-hash matches your docker-compose configuration
+2. **Correct code** - The compose-hash matches your `app-compose.json`, which contains the docker-compose file
 3. **Secure environment** - OS and firmware measurements show no tampering
 
 If any of these fail, the cryptographic proof won't verify.
@@ -20,7 +20,7 @@ If any of these fail, the cryptographic proof won't verify.
 
 - [dstack-verifier](https://github.com/Dstack-TEE/dstack/tree/next/dstack/verifier) - HTTP service with `/verify` endpoint, also runs as CLI
 - [dcap-qvl](https://github.com/Phala-Network/dcap-qvl) - Open source quote verification library (Rust, Python, JS/WASM, CLI)
-- [SDKs](../sdk/) - JavaScript and Python SDKs include `replayRtmrs()` for local RTMR verification
+- [SDKs](../sdk/) - Client SDKs plus verification helpers such as [`sdk/go/ratls`](../sdk/go/ratls/) (Go RA-TLS and RTMR3 verification) and [`sdk/verifier-wasm`](../sdk/verifier-wasm/README.md) (TDX Lite OS measurement verification)
 
 ## Platform-Specific Verification
 

@@ -4,12 +4,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt::Display, net::SocketAddr, path::PathBuf};
+use std::{fmt::Display, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 use prpc::{codec::encode_message_to_vec, server::Service as PrpcService};
-use ra_tls::attestation::AppInfo;
+use ra_tls::{attestation::AttestationVerifier, traits::CertExt};
 use tracing::{error, info};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 pub use ra_tls::attestation::{Attestation, VerifiedAttestation};
 
@@ -24,6 +25,13 @@ pub mod client;
 
 #[cfg(feature = "openapi")]
 pub mod openapi;
+
+/// Installs aws-lc-rs as the process-wide rustls provider so TLS built from the
+/// default negotiates the hybrid post-quantum `X25519MLKEM768` group.
+#[cfg(any(feature = "rocket", feature = "client"))]
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnixPeerCred {
@@ -53,13 +61,101 @@ pub enum RemoteEndpoint {
     Other(String),
 }
 
+/// RA-TLS client-certificate attestation verified on demand.
+///
+/// Quote verification talks to PCCS/KDS, so handlers that do not read the
+/// client quote leave this unverified. Successful verification is cached for the
+/// lifetime of the request; failures are not cached.
+#[derive(Clone, Default)]
+pub struct ClientAttestation(Arc<ClientAttestationInner>);
+
+#[derive(Default)]
+struct ClientAttestationInner {
+    source: Option<PendingCert>,
+    verified: tokio::sync::OnceCell<Option<VerifiedAttestation>>,
+}
+
+struct PendingCert {
+    cert_der: Vec<u8>,
+    pubkey: Vec<u8>,
+    verifier: Arc<AttestationVerifier>,
+}
+
+impl ClientAttestation {
+    pub fn new(cert_der: Vec<u8>, pubkey: Vec<u8>, verifier: Arc<AttestationVerifier>) -> Self {
+        Self(Arc::new(ClientAttestationInner {
+            source: Some(PendingCert {
+                cert_der,
+                pubkey,
+                verifier,
+            }),
+            verified: Default::default(),
+        }))
+    }
+
+    pub fn from_verified(verified: VerifiedAttestation) -> Self {
+        Self(Arc::new(ClientAttestationInner {
+            source: None,
+            verified: tokio::sync::OnceCell::new_with(Some(Some(verified))),
+        }))
+    }
+
+    /// Decode and verify the client certificate's attestation on first call,
+    /// caching a successful result for the lifetime of this request.
+    pub async fn resolve(&self) -> Result<Option<&VerifiedAttestation>> {
+        let inner = &self.0;
+        let verified = inner
+            .verified
+            .get_or_try_init(|| async {
+                let Some(source) = &inner.source else {
+                    return Ok(None);
+                };
+                let Some(attestation) =
+                    ra_tls::attestation::from_der(&source.cert_der).map_err(|err| {
+                        classify_quote_error(anyhow::Error::new(
+                            ra_tls::attestation::QuoteVerdict::new(err),
+                        ))
+                    })?
+                else {
+                    return Ok(None);
+                };
+                let verified = attestation
+                    .into_v1()
+                    .verify_with_ra_pubkey(&source.pubkey, &source.verifier)
+                    .await
+                    .map_err(classify_quote_error)?;
+                Ok::<_, anyhow::Error>(Some(verified))
+            })
+            .await?;
+        Ok(verified.as_ref())
+    }
+}
+
 #[derive(Clone, bon::Builder)]
 pub struct CallContext<'a, State> {
     pub state: &'a State,
-    pub attestation: Option<VerifiedAttestation>,
+    #[builder(default)]
+    pub attestation: ClientAttestation,
     pub remote_endpoint: Option<RemoteEndpoint>,
-    pub remote_app_id: Option<Vec<u8>>,
-    pub remote_app_info: Option<AppInfo>,
+    pub client_cert: Option<ClientCert>,
+}
+
+/// DER of the TLS client certificate. Extensions are parsed on demand and are
+/// only as trustworthy as the issuer check of the listener that accepted it.
+#[derive(Clone)]
+pub struct ClientCert(Vec<u8>);
+
+impl ClientCert {
+    pub fn new(der: Vec<u8>) -> Self {
+        Self(der)
+    }
+}
+
+impl CertExt for ClientCert {
+    fn get_extension_der(&self, oid: &[u64]) -> Result<Option<Vec<u8>>> {
+        let (_, cert) = X509Certificate::from_der(&self.0)?;
+        cert.get_extension_der(oid)
+    }
 }
 
 /// An RPC error carrying a status code, so a failure can be reported as
@@ -172,6 +268,15 @@ pub fn code_of(err: &anyhow::Error) -> Option<u16> {
         .next()
 }
 
+/// moka shares a failed init as `Arc<anyhow::Error>`; keep its text and status code.
+pub fn from_shared(err: Arc<anyhow::Error>) -> anyhow::Error {
+    let flat = anyhow::anyhow!("{err:#}");
+    match code_of(&err) {
+        Some(code) => flat.with_code(code),
+        None => flat,
+    }
+}
+
 /// Whether `method` is one the service actually implements.
 ///
 /// `prpc-build` generates the method table and the dispatcher's match arms from
@@ -184,8 +289,44 @@ fn is_known_method<S: PrpcService>(method: &str) -> bool {
 pub const CODE_BAD_REQUEST: u16 = 400;
 /// Status code reported when a requested method does not exist.
 pub const CODE_NOT_FOUND: u16 = 404;
+/// Status code reported when the caller is not authorized.
+pub const CODE_FORBIDDEN: u16 = 403;
 /// Status code reported when the request body exceeds the configured limit.
 pub const CODE_PAYLOAD_TOO_LARGE: u16 = 413;
+/// Status code reported for a quote failure marked as a
+/// [`QuoteVerdict`](ra_tls::attestation::QuoteVerdict), such as a report data
+/// mismatch or runtime events that do not replay to the quoted register.
+/// Retrying will not help; guests match this rather than parsing error text.
+pub const CODE_UNPROCESSABLE: u16 = 422;
+/// Status code reported for a failure that may be transient (PCCS, chain RPC,
+/// network), and for every quote failure not marked as a verdict, a bad
+/// signature included.
+pub const CODE_UNAVAILABLE: u16 = 503;
+
+/// Map a quote verification failure to 422 if it is marked as a verdict, and to
+/// 503 otherwise.
+pub fn classify_quote_error(err: anyhow::Error) -> anyhow::Error {
+    if ra_tls::attestation::quote_is_verdict(&err) {
+        err.context("invalid quote").with_code(CODE_UNPROCESSABLE)
+    } else {
+        err.context("quote verification unavailable")
+            .with_code(CODE_UNAVAILABLE)
+    }
+}
+
+/// A pRPC call failed with an HTTP status other than 200.
+#[derive(Debug, Clone, Copy)]
+pub struct RpcStatusError {
+    pub status: u16,
+}
+
+impl Display for RpcStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request failed with status {}", self.status)
+    }
+}
+
+impl std::error::Error for RpcStatusError {}
 
 pub trait RpcCall<State>: Sized {
     type PrpcService: PrpcService + From<Self> + Send + 'static;
@@ -425,5 +566,78 @@ mod coded_error_tests {
         let err = outer().unwrap_err();
         assert_eq!(code_of(&err), Some(503));
         assert_eq!(format!("{err:#}"), "outer failed: db down");
+    }
+}
+
+#[cfg(test)]
+mod client_attestation_tests {
+    use super::ClientAttestation;
+    use ra_tls::{
+        attestation::{Attestation, AttestationQuote, AttestationVerifier, TdxQuote},
+        cert::CertRequest,
+        rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256},
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn resolve_returns_none_without_cert_or_extension() {
+        assert!(ClientAttestation::default()
+            .resolve()
+            .await
+            .unwrap()
+            .is_none());
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = CertRequest::builder()
+            .subject("plain-cert")
+            .key(&key)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let att = ClientAttestation::new(cert.der().to_vec(), key.public_key_der(), verifier);
+        assert!(att.resolve().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_rejects_bad_quote() {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let bad_att = Attestation {
+            quote: AttestationQuote::DstackTdx(TdxQuote {
+                quote: vec![1, 2, 3],
+                event_log: vec![],
+            }),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let cert = CertRequest::builder()
+            .subject("bad-quote")
+            .key(&key)
+            .attestation(&bad_att)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let bad = ClientAttestation::new(cert.der().to_vec(), key.public_key_der(), verifier);
+        assert!(bad.resolve().await.is_err());
+    }
+
+    #[test]
+    fn classify_quote_error_maps_verdict_to_422_and_other_to_503() {
+        let verdict = anyhow::Error::new(ra_tls::attestation::QuoteVerdict::new(anyhow::anyhow!(
+            "bad report_data"
+        )));
+        assert_eq!(
+            super::code_of(&super::classify_quote_error(verdict)),
+            Some(super::CODE_UNPROCESSABLE)
+        );
+        let transient = anyhow::anyhow!("pccs timeout");
+        assert_eq!(
+            super::code_of(&super::classify_quote_error(transient)),
+            Some(super::CODE_UNAVAILABLE)
+        );
     }
 }

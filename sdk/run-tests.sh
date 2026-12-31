@@ -25,17 +25,20 @@ cargo run --example dstack_client_usage
 cargo test -p dstack-sdk-types --test no_std_test --no-default-features
 popd
 
-pushd "$ROOT_DIR/go"
+pushd "$ROOT_DIR/go/dstack"
 go clean -testcache
-go test -v ./dstack
-DSTACK_SIMULATOR_ENDPOINT=$TAPPD_SIMULATOR_ENDPOINT go test -v ./tappd
+go test -v .
+popd
+
+pushd "$ROOT_DIR/go/tappd"
+go test -v .
 popd
 
 pushd "$ROOT_DIR/python"
 # Ensure PDM is installed
 if ! command -v pdm &> /dev/null; then
     echo "Installing PDM..."
-    pip install pdm
+    pip install pdm 'unearth<0.19' 'hishel<2'
 fi
 # Install dependencies and setup environment using PDM
 pdm install --dev
@@ -48,4 +51,5 @@ popd
 pushd "$ROOT_DIR/js"
 npm install
 npm run test -- --run
+npm run build
 popd

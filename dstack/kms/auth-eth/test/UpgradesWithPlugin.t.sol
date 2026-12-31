@@ -24,6 +24,178 @@ contract UpgradesWithPluginTest is Test {
         Upgrades.upgradeProxy(proxy, "contracts/test-utils/DstackAppV2.sol:DstackAppV2", "");
     }
 
+    /// Deployed releases; their sources are kept verbatim in contracts/test-utils/reference.
+    string[2] internal kmsReleases = ["DstackKmsV059.sol:DstackKms", "DstackKmsV060.sol:DstackKms"];
+    string[3] internal appReleases =
+        ["DstackAppV059.sol:DstackApp", "DstackAppV060.sol:DstackApp", "DstackAppV067.sol:DstackApp"];
+
+    function test_ReleasedStorageLayoutsUpgradeToTheCurrentContracts() public {
+        Options memory opts;
+        for (uint256 i = 0; i < kmsReleases.length; ++i) {
+            opts.referenceContract = kmsReleases[i];
+            Upgrades.validateUpgrade("DstackKms.sol", opts);
+        }
+        for (uint256 i = 0; i < appReleases.length; ++i) {
+            opts.referenceContract = appReleases[i];
+            Upgrades.validateUpgrade("DstackApp.sol", opts);
+        }
+    }
+
+    bytes32 internal constant TICKET_HASH = bytes32(uint256(0x7c));
+
+    // A v0.6.7 app at app epoch 1, restricting devices, TEE variants and launch
+    // tickets, with a request it admits.
+    function deployV067App() internal returns (DstackApp app, AuthorizationRequest memory request) {
+        string[] memory variants = new string[](1);
+        variants[0] = "dstack-tdx";
+        app = DstackApp(
+            Upgrades.deployUUPSProxy(
+                appReleases[2],
+                abi.encodeWithSignature(
+                    "initialize(address,bool,bool,bool,bytes32,bytes32)",
+                    owner,
+                    false,
+                    true,
+                    false,
+                    bytes32(uint256(0xd0)),
+                    bytes32(uint256(0xc0))
+                )
+            )
+        );
+        app.advanceAppEpoch(0);
+        app.addComposeHashAtEpoch(1, bytes32(uint256(0xc1)));
+        app.addDeviceAtEpoch(1, bytes32(uint256(0xd1)));
+        app.setAllowedTeeVariants(variants);
+        app.setAllowAnyTeeVariant(false);
+        app.addLaunchTicket(TICKET_HASH, "ticket");
+        app.setRequireLaunchTicket(true);
+
+        request.appInfo.appId = address(app);
+        request.appInfo.composeHash = bytes32(uint256(0xc1));
+        request.appInfo.deviceId = bytes32(uint256(0xd1));
+        request.appInfo.osImageHash = bytes32(uint256(0x1a));
+        request.appInfo.tcbStatus = "UpToDate";
+        request.operation = AuthorizationOperation.APP_GET_KEY;
+        request.teeVariant = "dstack-tdx";
+        request.launchTicketHash = TICKET_HASH;
+    }
+
+    // A v0.6.7 app proxy keeps every policy across the upgrade, and admits any
+    // OS image the KMS admits until its owner restricts it.
+    function test_V067AppProxyKeepsItsPolicyAndAdmitsAnyOsImageAfterUpgrade() public {
+        vm.startPrank(owner);
+        (DstackApp app, AuthorizationRequest memory request) = deployV067App();
+        bytes memory before = abi.encode(app.authorizeApp(request));
+        assertTrue(app.authorizeApp(request).authorized);
+        Options memory opts;
+        opts.referenceContract = appReleases[2];
+        Upgrades.upgradeProxy(address(app), "DstackApp.sol", "", opts);
+        vm.stopPrank();
+
+        assertEq(app.owner(), owner);
+        assertTrue(app.requireTcbUpToDate());
+        assertFalse(app.allowAnyDevice());
+        assertEq(app.currentAppEpoch(), 1);
+        assertTrue(app.allowedComposeHashes(bytes32(uint256(0xc0))));
+        assertTrue(app.allowedDeviceIds(bytes32(uint256(0xd0))));
+        assertTrue(app.allowedComposeHashesAtEpoch(1, bytes32(uint256(0xc1))));
+        assertTrue(app.allowedDeviceIdsAtEpoch(1, bytes32(uint256(0xd1))));
+        assertFalse(app.allowAnyTeeVariant());
+        assertEq(app.allowedTeeVariants()[0], "dstack-tdx");
+        assertTrue(app.requireLaunchTicket());
+        assertEq(app.launchTickets()[0], TICKET_HASH);
+
+        assertTrue(app.allowAnyOsImage());
+        assertFalse(app.allowedOsImagesAtEpoch(1, request.appInfo.osImageHash));
+        assertEq(abi.encode(app.authorizeApp(request)), before);
+    }
+
+    function test_ReleasedAppProxyKeepsItsAllowlistAfterUpgrade() public {
+        bytes32 composeHash = bytes32(uint256(0xc0));
+        bytes32 deviceId = bytes32(uint256(0xd0));
+        vm.startPrank(owner);
+        address proxy = Upgrades.deployUUPSProxy(
+            "DstackAppV059.sol:DstackApp",
+            abi.encodeWithSignature(
+                "initialize(address,bool,bool,bool,bytes32,bytes32)", owner, false, true, false, deviceId, composeHash
+            )
+        );
+        Options memory opts;
+        opts.referenceContract = appReleases[0];
+        Upgrades.upgradeProxy(proxy, "DstackApp.sol", "", opts);
+        vm.stopPrank();
+        DstackApp app = DstackApp(proxy);
+        assertEq(app.owner(), owner);
+        assertTrue(app.requireTcbUpToDate());
+        assertTrue(app.allowedComposeHashes(composeHash));
+        assertTrue(app.allowedDeviceIds(deviceId));
+        assertFalse(app.allowAnyDevice());
+        assertEq(app.currentAppEpoch(), 0);
+        assertTrue(app.allowedComposeHashesAtEpoch(0, composeHash));
+        assertTrue(app.allowedDeviceIdsAtEpoch(0, deviceId));
+
+        // The upgraded app keeps admitting any OS image until its owner restricts it.
+        IAppAuth.AppInfo memory info;
+        info.appId = proxy;
+        info.composeHash = composeHash;
+        info.deviceId = deviceId;
+        info.osImageHash = bytes32(uint256(0x1a));
+        info.tcbStatus = "UpToDate";
+        assertTrue(app.allowAnyOsImage());
+        (bool allowed,) = app.isAppAllowed(info);
+        assertTrue(allowed);
+        vm.startPrank(owner);
+        app.setAllowAnyOsImage(false);
+        (allowed,) = app.isAppAllowed(info);
+        assertFalse(allowed);
+        app.addOsImageHashAtEpoch(0, info.osImageHash);
+        vm.stopPrank();
+        (allowed,) = app.isAppAllowed(info);
+        assertTrue(allowed);
+    }
+
+    function test_ReleasedKmsDeploysAppsOnceItsAppImplementationIsCurrent() public {
+        vm.startPrank(owner);
+        address releasedApp = deployCode("DstackAppV060.sol:DstackApp");
+        address proxy = Upgrades.deployUUPSProxy(
+            "DstackKmsV060.sol:DstackKms", abi.encodeWithSignature("initialize(address,address)", owner, releasedApp)
+        );
+        Options memory opts;
+        opts.referenceContract = kmsReleases[1];
+        Upgrades.upgradeProxy(proxy, "DstackKms.sol", "", opts);
+        DstackKms kms = DstackKms(proxy);
+
+        // A released DstackApp has no deployProxy.
+        vm.expectRevert(bytes(""));
+        kms.deployAndRegisterApp(owner, false, false, true, bytes32(0), bytes32(0));
+
+        // UpgradeKms points the upgraded proxy at a current one in the upgrade call.
+        Upgrades.upgradeProxy(
+            proxy, "DstackKms.sol", abi.encodeCall(DstackKms.setAppImplementation, (address(new DstackApp()))), opts
+        );
+        vm.recordLogs();
+        address appId =
+            kms.deployAndRegisterApp(owner, false, true, false, bytes32(uint256(0xd0)), bytes32(uint256(0xc0)));
+        vm.stopPrank();
+        assertTrue(kms.registeredApps(appId));
+        // The KMS still initializes the app, so its initial policy events name the KMS.
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 appPolicyEvents;
+        for (uint256 i = 0; i < logs.length; ++i) {
+            if (logs[i].emitter == appId && logs[i].topics[0] == DstackApp.PolicyChanged.selector) {
+                assertEq(logs[i].topics[1], bytes32(uint256(uint160(proxy))));
+                ++appPolicyEvents;
+            }
+        }
+        assertGt(appPolicyEvents, 0);
+        assertEq(DstackApp(appId).owner(), owner);
+        assertTrue(DstackApp(appId).requireTcbUpToDate());
+
+        // An app proxy does not deploy proxies.
+        vm.expectRevert(UUPSUpgradeable.UUPSUnauthorizedCallContext.selector);
+        DstackApp(appId).deployProxy();
+    }
+
     function attemptKmsUpgrade(address proxy) external {
         Upgrades.upgradeProxy(proxy, "contracts/test-utils/DstackKmsV2.sol:DstackKmsV2", "");
     }
@@ -85,7 +257,7 @@ contract UpgradesWithPluginTest is Test {
         // Set some state to verify it's preserved
         kms.setGatewayAppId("original-gateway");
         bytes32 mrAggregated = bytes32(uint256(123));
-        kms.addKmsAggregatedMr(mrAggregated);
+        kms.addKmsAggregatedMrAtEpochs(0, 0, mrAggregated);
 
         // Upgrade to new implementation using plugin
         Upgrades.upgradeProxy(kmsProxy, "DstackKmsV2.sol", "");
@@ -114,8 +286,8 @@ contract UpgradesWithPluginTest is Test {
         // Set some state to verify it's preserved
         bytes32 deviceId = bytes32(uint256(456));
         bytes32 composeHash = bytes32(uint256(789));
-        app.addDevice(deviceId);
-        app.addComposeHash(composeHash);
+        app.addDeviceAtEpoch(0, deviceId);
+        app.addComposeHashAtEpoch(0, composeHash);
         app.setAllowAnyDevice(true);
 
         // Upgrade to new implementation using plugin
@@ -266,8 +438,8 @@ contract UpgradesWithPluginTest is Test {
         bytes32 osImageHash = bytes32(uint256(0xA1));
         bytes32 composeHash = bytes32(uint256(0xA2));
         bytes32 mrAggregated = bytes32(uint256(0xA3));
-        kms.addOsImageHash(osImageHash);
-        kms.addKmsAggregatedMr(mrAggregated);
+        kms.addOsImageHashAtEpochs(0, 0, osImageHash);
+        kms.addKmsAggregatedMrAtEpochs(0, 0, mrAggregated);
 
         address appId = kms.deployAndRegisterApp(
             owner,
@@ -284,7 +456,7 @@ contract UpgradesWithPluginTest is Test {
         assertTrue(app.allowAnyDevice());
         assertTrue(app.allowedComposeHashes(composeHash));
 
-        IAppAuth.AppBootInfo memory bootInfo = IAppAuth.AppBootInfo({
+        IAppAuth.AppInfo memory bootInfo = IAppAuth.AppInfo({
             appId: appId,
             composeHash: composeHash,
             instanceId: address(0),
@@ -320,8 +492,8 @@ contract UpgradesWithPluginTest is Test {
         bytes32 osImageHash = bytes32(uint256(0xB1));
         bytes32 composeHash = bytes32(uint256(0xB2));
         bytes32 mrAggregated = bytes32(uint256(0xB3));
-        kms.addOsImageHash(osImageHash);
-        kms.addKmsAggregatedMr(mrAggregated);
+        kms.addOsImageHashAtEpochs(0, 0, osImageHash);
+        kms.addKmsAggregatedMrAtEpochs(0, 0, mrAggregated);
 
         address appId = kms.deployAndRegisterApp(
             owner,
@@ -335,7 +507,7 @@ contract UpgradesWithPluginTest is Test {
         assertFalse(app.requireTcbUpToDate());
 
         // Outdated TCB still allowed when flag is off
-        IAppAuth.AppBootInfo memory bootInfo = IAppAuth.AppBootInfo({
+        IAppAuth.AppInfo memory bootInfo = IAppAuth.AppInfo({
             appId: appId,
             composeHash: composeHash,
             instanceId: address(0),
@@ -380,8 +552,8 @@ contract UpgradesWithPluginTest is Test {
         bytes32 osImageHash = bytes32(uint256(789));
         bytes32 mrAggregated = bytes32(uint256(101_112));
 
-        kms.addOsImageHash(osImageHash);
-        kms.addKmsAggregatedMr(mrAggregated);
+        kms.addOsImageHashAtEpochs(0, 0, osImageHash);
+        kms.addKmsAggregatedMrAtEpochs(0, 0, mrAggregated);
         kms.setGatewayAppId("complex-test-gateway");
 
         // Upgrade both contracts
@@ -399,7 +571,7 @@ contract UpgradesWithPluginTest is Test {
         assertEq(app.owner(), owner);
 
         // Test the full flow still works
-        IAppAuth.AppBootInfo memory bootInfo = IAppAuth.AppBootInfo({
+        IAppAuth.AppInfo memory bootInfo = IAppAuth.AppInfo({
             appId: appId,
             composeHash: composeHash,
             instanceId: address(0),

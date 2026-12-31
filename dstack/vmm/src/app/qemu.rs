@@ -45,6 +45,19 @@ struct AmdSevSnpLaunchParams {
     reduced_phys_bits: u32,
 }
 
+fn amd_sev_snp_guest_arg(
+    host_data: &str,
+    params: AmdSevSnpLaunchParams,
+    secure_tsc: bool,
+) -> String {
+    format!(
+        "sev-snp-guest,id=sev0,policy=0x30000,sev-device=/dev/sev,kernel-hashes=on,host-data={host_data},cbitpos={},reduced-phys-bits={}{}",
+        params.cbitpos,
+        params.reduced_phys_bits,
+        if secure_tsc { ",secure-tsc=on" } else { "" }
+    )
+}
+
 fn parse_amd_sev_snp_qmp_capabilities(stdout: &[u8]) -> Result<AmdSevSnpLaunchParams> {
     let stdout = std::str::from_utf8(stdout).context("QMP output is not valid UTF-8")?;
     let mut qmp_error = None;
@@ -142,7 +155,6 @@ pub struct VmConfig {
     pub manifest: Manifest,
     pub image: Image,
     pub cid: u32,
-    pub workdir: PathBuf,
     pub gateway_enabled: bool,
 }
 
@@ -265,6 +277,7 @@ struct PreparedQemuLaunch {
     tdx_mr_config_id: Option<String>,
     snp_host_data: Option<String>,
     snp_launch_params: Option<AmdSevSnpLaunchParams>,
+    snp_secure_tsc: bool,
 }
 
 impl PreparedQemuLaunch {
@@ -367,6 +380,7 @@ impl PreparedQemuLaunch {
             tdx_mr_config_id,
             snp_host_data,
             snp_launch_params,
+            snp_secure_tsc: app_compose.secure_time,
         })
     }
 }
@@ -664,7 +678,11 @@ impl QemuCommandBuilder<'_> {
         let mut command = Command::new(&self.cfg.qemu_path);
         command.arg("-accel").arg("kvm");
         command.arg("-cpu").arg(if self.is_amd_sev_snp() {
-            "EPYC-v4"
+            // A named model gets QEMU's default 40 phys-bits (1 TiB), too small
+            // for the 64-bit MMIO window of large-BAR GPUs; `-cpu host` (TDX)
+            // already takes the host's. The CPUID page is not part of the SNP
+            // launch measurement, so this does not change it.
+            "EPYC-v4,host-phys-bits=on"
         } else {
             "host"
         });
@@ -1100,7 +1118,14 @@ impl VmConfig {
                 let launch_params = prepared.snp_launch_params.context(
                     "snp launch parameters should be detected during launch preparation",
                 )?;
-                self.configure_amd_sev_snp_guest(command, cfg, mem, host_data, launch_params);
+                self.configure_amd_sev_snp_guest(
+                    command,
+                    cfg,
+                    mem,
+                    host_data,
+                    launch_params,
+                    prepared.snp_secure_tsc,
+                );
             }
         }
         Ok(())
@@ -1159,14 +1184,14 @@ impl VmConfig {
         mem: u32,
         host_data: &str,
         snp_params: AmdSevSnpLaunchParams,
+        secure_tsc: bool,
     ) {
         command
             .arg("-object")
             .arg(amd_sev_snp_memory_backend_arg(mem));
-        command.arg("-object").arg(format!(
-            "sev-snp-guest,id=sev0,policy=0x30000,sev-device=/dev/sev,kernel-hashes=on,host-data={host_data},cbitpos={},reduced-phys-bits={}",
-            snp_params.cbitpos, snp_params.reduced_phys_bits
-        ));
+        command
+            .arg("-object")
+            .arg(amd_sev_snp_guest_arg(host_data, snp_params, secure_tsc));
         command.arg("-machine").arg(
             "q35,kernel-irqchip=split,confidential-guest-support=sev0,memory-backend=ram1,hpet=off",
         );
@@ -1252,10 +1277,10 @@ mod tests {
     use crate::vm_launcher::SidecarChannel;
 
     use super::{
-        amd_sev_snp_memory_backend_arg, create_hd, fs, nic_fd_layout,
+        amd_sev_snp_guest_arg, amd_sev_snp_memory_backend_arg, create_hd, fs, nic_fd_layout,
         parse_amd_sev_snp_qmp_capabilities, prepare_data_disk, qemu_img_create_args,
-        virtio_pci_device, Command, Path, PreparedQemuLaunch, PreparedVolume, QemuCommandBuilder,
-        VmConfig,
+        virtio_pci_device, AmdSevSnpLaunchParams, Command, Path, PreparedQemuLaunch,
+        PreparedVolume, QemuCommandBuilder, VmConfig,
     };
     use crate::app::image::{Image, ImageInfo};
     use crate::app::{needs_swtpm, GpuConfig, GpuSpec, Manifest, PortMapping, VmVolume, VmWorkDir};
@@ -1290,6 +1315,19 @@ mod tests {
     }
 
     #[test]
+    fn amd_sev_snp_guest_arg_enables_secure_tsc_on_request() {
+        let params = AmdSevSnpLaunchParams {
+            cbitpos: 51,
+            reduced_phys_bits: 1,
+        };
+        assert_eq!(
+            amd_sev_snp_guest_arg("aa", params, false),
+            "sev-snp-guest,id=sev0,policy=0x30000,sev-device=/dev/sev,kernel-hashes=on,host-data=aa,cbitpos=51,reduced-phys-bits=1"
+        );
+        assert!(amd_sev_snp_guest_arg("aa", params, true).ends_with(",secure-tsc=on"));
+    }
+
+    #[test]
     fn amd_sev_snp_qmp_capabilities_extracts_launch_params() {
         let stdout = br#"{"QMP":{"version":{"qemu":{"major":10,"minor":0,"micro":2}}}}
 {"return":{}}
@@ -1299,6 +1337,32 @@ mod tests {
         let params = parse_amd_sev_snp_qmp_capabilities(stdout).unwrap();
         assert_eq!(params.cbitpos, 51);
         assert_eq!(params.reduced_phys_bits, 1);
+    }
+
+    #[test]
+    fn amd_sev_snp_cpu_takes_host_phys_bits() {
+        let (config, mut vm, mut prepared) = test_launch_fixture();
+        vm.manifest.no_tee = false;
+        prepared.platform = CvmPlatform::AmdSevSnp;
+        prepared.snp_host_data = Some("00".repeat(32));
+        prepared.snp_launch_params = Some(AmdSevSnpLaunchParams {
+            cbitpos: 51,
+            reduced_phys_bits: 1,
+        });
+
+        let process = QemuCommandBuilder {
+            vm: &vm,
+            cfg: &config.cvm,
+            gpus: &GpuConfig::default(),
+            prepared: &prepared,
+        }
+        .build()
+        .unwrap();
+
+        assert!(process
+            .args
+            .windows(2)
+            .any(|args| args == ["-cpu", "EPYC-v4,host-phys-bits=on"]));
     }
 
     #[test]
@@ -1484,9 +1548,13 @@ mod tests {
                 }],
                 disk_prealloc: DiskPrealloc::Off,
                 annotations: Default::default(),
+                launch_ticket: None,
+                app_epoch: None,
             },
             image: Image {
                 info: ImageInfo {
+                    sealed_env: false,
+                    app_epoch_pin: false,
                     cmdline: Some("console=hvc0".into()),
                     kernel: "kernel".into(),
                     initrd: "initrd".into(),
@@ -1515,7 +1583,6 @@ mod tests {
                 gcp_tpm_replay: None,
             },
             cid: 100,
-            workdir: PathBuf::from("/does-not-exist/vm-1"),
             gateway_enabled: false,
         };
         let prepared = PreparedQemuLaunch {
@@ -1534,6 +1601,7 @@ mod tests {
             tdx_mr_config_id: None,
             snp_host_data: None,
             snp_launch_params: None,
+            snp_secure_tsc: false,
         };
         (config, vm, prepared)
     }

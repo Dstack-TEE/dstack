@@ -8,7 +8,10 @@ on:
   push:
     branches: [ next, 'release/**' ]
   pull_request:
-    branches: [ next, 'release/**' ]
+    branches: [ next, 'release/**', 'feat/**' ]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,10 +23,11 @@ jobs:
       run:
         working-directory: dstack
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
       with:
         # The change detection below diffs against the base commit.
         fetch-depth: 0
+        persist-credentials: false
 
     # Which files changed, decided here rather than with a workflow-level
     # `paths:` filter.
@@ -53,9 +57,11 @@ jobs:
         fi
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@1.92.0
+      uses: dtolnay/rust-toolchain@v1
       with:
+        toolchain: 1.92.0
         components: clippy, rustfmt
+        targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl
 
     # The largest job in the repository was compiling the workspace from nothing
     # on every run. `simulator-release.yml` already caches this way; this brings
@@ -70,6 +76,10 @@ jobs:
       with:
         workspaces: dstack
 
+    - name: Lint offline SEV-SNP verification for WebAssembly
+      if: steps.changes.outputs.relevant == 'true'
+      run: cargo clippy --locked -p sev-snp-qvl --no-default-features --target wasm32-unknown-unknown -- -D warnings
+
     - name: Run Clippy
       if: steps.changes.outputs.relevant == 'true'
       run: cargo clippy -- -D warnings -D clippy::expect_used -D clippy::unwrap_used --allow unused_variables
@@ -78,6 +88,20 @@ jobs:
       if: steps.changes.outputs.relevant == 'true'
       run: cargo fmt --check --all
 
+    # The LUKS tests in dstack-util skip and pass when cryptsetup is missing.
+    # Fail here instead, so a runner without it cannot hide them.
+    - name: Require cryptsetup
+      if: steps.changes.outputs.relevant == 'true'
+      run: cryptsetup --version
+
     - name: Run tests
       if: steps.changes.outputs.relevant == 'true'
       run: ./run-tests.sh
+
+    # The guest image ships dstack-util built for musl.
+    - name: Run dstack-util tests on musl
+      if: steps.changes.outputs.relevant == 'true'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends musl-tools
+        cargo test --locked --target x86_64-unknown-linux-musl -p dstack-util -p tdx-attest -p sev-snp-attest

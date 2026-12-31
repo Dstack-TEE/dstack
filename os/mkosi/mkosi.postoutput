@@ -16,9 +16,7 @@ DSTACK_TAR_RELEASE="${DSTACK_TAR_RELEASE:-1}" \
 TAR_OPTIONS="--sort=name --mtime=@$SOURCE_DATE_EPOCH --owner=0 --group=0 --numeric-owner" \
   "$ROOT/os/image/assemble.sh" --manifest "$WORK/artifacts/artifact-manifest.json"
 
-release_name=dstack
-[[ $FLAVOR == dev ]] && release_name=dstack-dev
-"$SELF/tests/check-output.sh" "$OUTPUTDIR/$release_name-$DSTACK_VERSION" "$FLAVOR"
+"$SELF/tests/check-output.sh" "$OUTPUTDIR/$DSTACK_IMAGE_NAME-$DSTACK_VERSION"
 
 # mkosi's own rootfs tar is removed by build.sh once mkosi has finished, not
 # here: build_image() calls print_output_size() on it after the postoutput

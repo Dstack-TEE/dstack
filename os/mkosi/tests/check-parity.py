@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verify Yocto-visible functional parity in an assembled mkosi tree."""
+"""Verify the required functional content of an assembled mkosi tree."""
 
 import glob
 import json
@@ -38,7 +38,7 @@ def resolves_in_rootfs(root: str, path: str) -> bool:
     return resolve_in_rootfs(root, path) is not None
 
 
-spec_path, rootfs, kernel_tree, flavor = sys.argv[1:]
+spec_path, rootfs, kernel_tree = sys.argv[1:]
 with open(spec_path, encoding="utf-8") as f:
     spec = json.load(f)
 missing = []
@@ -51,6 +51,8 @@ for component, patterns in spec.get("required_rootfs_globs", {}).items():
         if not glob.glob(os.path.join(rootfs, pattern)):
             missing.append(f"{component}:/{pattern}")
 for component, patterns in spec["required_kernel_globs"].items():
+    if component == "zfs" and os.environ["DSTACK_ZFS_MODULE"] != "true":
+        continue
     for pattern in patterns:
         if not glob.glob(os.path.join(kernel_tree, pattern)):
             missing.append(f"{component}: kernel module ({pattern})")
@@ -65,7 +67,7 @@ else:
         effective = f"# {symbol} is not set" if value == "n" else setting
         if effective not in config:
             missing.append(f"kernel-config: {setting}")
-if flavor == "dev":
+if os.environ["DSTACK_IS_DEV"] == "true":
     for path in spec["dev_only_paths"]:
         if not resolves_in_rootfs(rootfs, path):
             missing.append(f"dev:/{path}")
@@ -75,13 +77,29 @@ else:
     for path in spec.get("prod_forbidden_paths", []):
         if os.path.lexists(os.path.join(rootfs, path)):
             missing.append(f"prod contains forbidden path:/{path}")
+    # Generators run as root before any unit and act on whatever they find, so
+    # prod pins the exact set: a package upgrade that ships a new one fails the
+    # build instead of silently widening what the host can influence.
+    generators = {
+        os.path.basename(path)
+        for pattern in (
+            "usr/lib/systemd/system-generators/*",
+            "usr/local/lib/systemd/system-generators/*",
+            "etc/systemd/system-generators/*",
+        )
+        for path in glob.glob(os.path.join(rootfs, pattern))
+    }
+    allowed = set(spec["prod_allowed_generators"])
+    for name in sorted(generators - allowed):
+        missing.append(f"prod contains unexpected generator: {name}")
+    for name in sorted(allowed - generators):
+        missing.append(f"prod is missing allowed generator: {name}")
 for path, expected in spec.get("required_symlink_resolutions", {}).items():
     # Which netfilter frontend the image programs is decided by a symlink, and
     # on this backend that symlink comes from the distribution's default rather
     # than from anything dstack states. That default is what silently put the
     # two guest images on different rulesets, so assert it instead of
-    # inheriting it: os/yocto builds the equivalent links explicitly in
-    # iptables_%.bbappend, and here the build fails if Debian ever flips.
+    # inheriting it: the build fails if Debian ever flips.
     resolved = resolve_in_rootfs(rootfs, path)
     if resolved is None:
         missing.append(f"netfilter frontend missing or dangling:/{path}")
@@ -119,5 +137,5 @@ for path in spec.get("runtime_link_paths", []):
     if result.returncode or "not found" in output or "did not match" in output:
         missing.append(f"runtime linkage:/{path}")
 if missing:
-    raise SystemExit("Yocto parity check failed:\n  " + "\n  ".join(missing))
-print("Yocto functional parity paths accepted")
+    raise SystemExit("image parity check failed:\n  " + "\n  ".join(missing))
+print("image parity paths accepted")

@@ -9,6 +9,7 @@ use dcap_qvl::quote::{
 };
 use dcap_qvl::QuoteCollateralV3;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
@@ -54,11 +55,7 @@ struct DeterministicP256KeyPair {
 
 impl DeterministicP256KeyPair {
     fn new(key: SigningKey) -> Self {
-        let public_key = key
-            .verifying_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec();
+        let public_key = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
         Self { key, public_key }
     }
 }
@@ -218,8 +215,8 @@ impl TdxGenerator {
         mrtd: [u8; 48],
         rtmrs: [[u8; 48]; 4],
     ) -> Result<TdxEvidence> {
-        let auth_key = SigningKey::random(&mut rand::thread_rng());
-        let auth_pub = auth_key.verifying_key().to_encoded_point(false);
+        let auth_key = SigningKey::generate();
+        let auth_pub = auth_key.verifying_key().to_sec1_point(false);
         let auth_pub: [u8; 64] = auth_pub.as_bytes()[1..]
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid P-256 public key length"))?;

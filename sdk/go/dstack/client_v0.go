@@ -3,7 +3,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Provides a dstack SDK client and related utilities
 package dstack
 
 import (
@@ -57,6 +56,9 @@ func (r *GetTlsKeyResponse) AsUint8Array(maxLength ...int) ([]byte, error) {
 type GetKeyResponse struct {
 	Key            string   `json:"key"`
 	SignatureChain []string `json:"signature_chain"`
+	// Key epochs the key was derived from; nil from agents older than these fields.
+	RootEpoch *uint32 `json:"root_epoch,omitempty"`
+	AppEpoch  *uint32 `json:"app_epoch,omitempty"`
 }
 
 // DecodeKey returns the key as bytes
@@ -351,6 +353,15 @@ func (c *DstackClientV0) ensureAlgorithmSupported(ctx context.Context, algorithm
 
 // Gets a key from the dstack service.
 func (c *DstackClientV0) GetKey(ctx context.Context, path string, purpose string, algorithm string) (*GetKeyResponse, error) {
+	return c.getKey(ctx, path, purpose, algorithm, nil, nil)
+}
+
+// GetKeyAtEpochs selects the two independent key epochs. Nil means current.
+func (c *DstackClientV0) GetKeyAtEpochs(ctx context.Context, path, purpose, algorithm string, rootEpoch, appEpoch *uint32) (*GetKeyResponse, error) {
+	return c.getKey(ctx, path, purpose, algorithm, rootEpoch, appEpoch)
+}
+
+func (c *DstackClientV0) getKey(ctx context.Context, path, purpose, algorithm string, rootEpoch, appEpoch *uint32) (*GetKeyResponse, error) {
 	if err := c.ensureAlgorithmSupported(ctx, algorithm); err != nil {
 		return nil, err
 	}
@@ -358,6 +369,12 @@ func (c *DstackClientV0) GetKey(ctx context.Context, path string, purpose string
 		"path":      path,
 		"purpose":   purpose,
 		"algorithm": algorithm,
+	}
+	if rootEpoch != nil {
+		payload["root_epoch"] = *rootEpoch
+	}
+	if appEpoch != nil {
+		payload["app_epoch"] = *appEpoch
 	}
 
 	data, err := c.sendRPCRequest(ctx, "/GetKey", payload)
@@ -369,7 +386,14 @@ func (c *DstackClientV0) GetKey(ctx context.Context, path string, purpose string
 	if err := json.Unmarshal(data, &response); err != nil {
 		return nil, err
 	}
+	if epochDiffers(rootEpoch, response.RootEpoch) || epochDiffers(appEpoch, response.AppEpoch) {
+		return nil, fmt.Errorf("GetKey returned different epochs than requested")
+	}
 	return &response, nil
+}
+
+func epochDiffers(requested, got *uint32) bool {
+	return requested != nil && (got == nil || *got != *requested)
 }
 
 // Gets a TDX quote from the dstack service. Needs Intel TDX: on a platform
@@ -597,14 +621,16 @@ func (c *DstackClientV0) TdxQuote(ctx context.Context, reportData []byte, hashAl
 // callers expect the v0.5.11 method set, and v1 has no equivalent for the
 // tappd-era methods overridden below.
 //
-// Deprecated: Use DstackClient instead.
+// Deprecated: Use DstackClientV0 for legacy dstack.sock methods or migrate to
+// DstackClient (v1) for new applications.
 type TappdClient struct {
 	*DstackClientV0
 }
 
 // NewTappdClient creates a new deprecated TappdClient.
 //
-// Deprecated: Use NewDstackClient instead.
+// Deprecated: Use NewDstackClientV0 for legacy dstack.sock methods or
+// NewDstackClient for v1.
 func NewTappdClient(opts ...DstackClientOption) *TappdClient {
 	// Create a modified option to use TAPPD_SIMULATOR_ENDPOINT
 	tappdOpts := make([]DstackClientOption, 0, len(opts)+1)
@@ -625,20 +651,74 @@ func NewTappdClient(opts ...DstackClientOption) *TappdClient {
 	tappdOpts = append(tappdOpts, opts...)
 
 	client := NewDstackClientV0(tappdOpts...)
-	client.logger.Warn("TappdClient is deprecated, please use DstackClient instead")
+	client.logger.Warn("TappdClient is deprecated; use DstackClientV0 on dstack.sock for legacy methods or migrate to v1")
 
 	return &TappdClient{
 		DstackClientV0: client,
 	}
 }
 
+func (tc *TappdClient) Info(ctx context.Context) (*InfoResponse, error) {
+	data, err := tc.sendRPCRequest(ctx, "/prpc/Tappd.Info", map[string]interface{}{})
+	if err != nil {
+		return nil, err
+	}
+	var result InfoResponse
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+func (tc *TappdClient) GetVersion(ctx context.Context) (*VersionResponse, error) {
+	data, err := tc.sendRPCRequest(ctx, "/prpc/Tappd.Version", map[string]interface{}{})
+	if err != nil {
+		return nil, err
+	}
+	var result VersionResponse
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+func (tc *TappdClient) Version(ctx context.Context) (*VersionResponse, error) {
+	return tc.GetVersion(ctx)
+}
+func (tc *TappdClient) IsReachable(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	_, err := tc.Info(ctx)
+	return err == nil
+}
+func tappdUnsupported() error {
+	return fmt.Errorf("unsupported on tappd.sock; use DstackClientV0 on dstack.sock")
+}
+func (tc *TappdClient) GetKey(context.Context, string, string, string) (*GetKeyResponse, error) {
+	return nil, tappdUnsupported()
+}
+func (tc *TappdClient) GetQuote(context.Context, []byte) (*GetQuoteResponse, error) {
+	return nil, tappdUnsupported()
+}
+func (tc *TappdClient) GetTlsKey(context.Context, ...TlsKeyOption) (*GetTlsKeyResponse, error) {
+	return nil, tappdUnsupported()
+}
+func (tc *TappdClient) Attest(context.Context, []byte) (*AttestResponse, error) {
+	return nil, tappdUnsupported()
+}
+func (tc *TappdClient) Sign(context.Context, string, []byte) (*SignResponse, error) {
+	return nil, tappdUnsupported()
+}
+func (tc *TappdClient) Verify(context.Context, string, []byte, []byte, []byte) (*VerifyResponse, error) {
+	return nil, tappdUnsupported()
+}
+func (tc *TappdClient) EmitEvent(context.Context, string, []byte) error { return tappdUnsupported() }
+
 // Override deprecated methods to use proper tappd RPC paths
 
-// DeriveKey is deprecated. Use GetKey instead.
+// DeriveKey is deprecated.
 //
-// Deprecated: Use GetKey instead.
+// Deprecated: For legacy dstack.sock methods, use DstackClientV0.
 func (tc *TappdClient) DeriveKey(ctx context.Context, path string, subject string, altNames []string) (*GetTlsKeyResponse, error) {
-	tc.logger.Warn("deriveKey is deprecated, please use GetKey instead")
+	tc.logger.Warn("deriveKey is deprecated; use DstackClientV0 on dstack.sock for legacy methods")
 
 	if subject == "" {
 		subject = path
@@ -664,11 +744,11 @@ func (tc *TappdClient) DeriveKey(ctx context.Context, path string, subject strin
 	return &response, nil
 }
 
-// TdxQuote is deprecated. Use GetQuote instead.
+// TdxQuote is deprecated.
 //
-// Deprecated: Use GetQuote instead.
+// Deprecated: For legacy dstack.sock methods, use DstackClientV0.GetQuote.
 func (tc *TappdClient) TdxQuote(ctx context.Context, reportData []byte, hashAlgorithm string) (*GetQuoteResponse, error) {
-	tc.logger.Warn("tdxQuote is deprecated, please use GetQuote instead")
+	tc.logger.Warn("tdxQuote is deprecated; use DstackClientV0.GetQuote on dstack.sock for legacy quotes")
 
 	if hashAlgorithm == "raw" {
 		if len(reportData) > 64 {

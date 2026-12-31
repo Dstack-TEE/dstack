@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -50,6 +51,39 @@ const fullAppCompose = `{
     "gpu_policy": {"attest_gpu": true, "rego": "package policy", "allow_devtools": true}
   }
 }`
+
+func TestComposeHashFixture(t *testing.T) {
+	data, err := os.ReadFile("../../tests/compose-hash-fixture.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Cases []struct {
+			Name       string          `json:"name"`
+			AppCompose json.RawMessage `json:"app_compose"`
+			SHA256     string          `json:"sha256"`
+			Normalize  bool            `json:"normalize"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var compose AppCompose
+			if err := json.Unmarshal(tc.AppCompose, &compose); err != nil {
+				t.Fatal(err)
+			}
+			got, err := GetComposeHash(compose, tc.Normalize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.SHA256 {
+				t.Fatalf("got %s want %s", got, tc.SHA256)
+			}
+		})
+	}
+}
 
 func hashOfRawJSON(t *testing.T, raw string) string {
 	t.Helper()
@@ -139,6 +173,25 @@ func TestHTMLCharactersAreNotEscaped(t *testing.T) {
 	// Written out rather than derived, so this pins the bytes and not the code
 	// that produced them.
 	canonical := `{"docker_compose_file":"services:\n  w:\n    image: x && y\n","runner":"docker-compose"}`
+	sum := sha256.Sum256([]byte(canonical))
+	if want := hex.EncodeToString(sum[:]); got != want {
+		t.Fatalf("the canonical form diverged from the other SDKs.\n got=%s\nwant=%s", got, want)
+	}
+}
+
+// encoding/json escapes U+2028 and U+2029 even with HTML escaping off; the
+// other SDKs write them raw. The fixture also carries the six characters
+// `\u2028`, whose backslash is escaped, so they must come out as `\\u2028`.
+func TestLineSeparatorsAreNotEscaped(t *testing.T) {
+	compose := AppCompose{
+		Runner:            "docker-compose",
+		DockerComposeFile: "a\u2028b\u2029c \\u2028",
+	}
+	got, err := GetComposeHash(compose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical := "{\"docker_compose_file\":\"a\u2028b\u2029c \\\\u2028\",\"runner\":\"docker-compose\"}"
 	sum := sha256.Sum256([]byte(canonical))
 	if want := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("the canonical form diverged from the other SDKs.\n got=%s\nwant=%s", got, want)

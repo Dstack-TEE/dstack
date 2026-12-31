@@ -7,6 +7,942 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Migrate existing `sev-snp` and `tdx-seal` CVMs before upgrading the VMM.**
+  Guest OS releases 0.6.4 to 0.6.8 need the sealing parameters stored in
+  `.instance_info` to unlock their disk. The new VMM does not keep them, so
+  these CVMs can fail to start after the VMM upgrade, and rolling the VMM back
+  does not restore the parameters. Move their state, such as KMS roots, to a
+  new CVM on the new guest OS first. Changing the OS image of an existing CVM
+  in place changes its key and does not unlock the old disk.
+- **The guest formats an encrypted data disk only if it is blank.** If the
+  `dstack-data` partition has no valid LUKS header and its first 32 KiB are not
+  all zeros, the boot now stops instead of formatting it. Restore the header
+  from a backup, to the partition or, for a disk created by 0.5.x, to the whole
+  disk. To give the data up, zero the first 32 KiB of the partition, not of the
+  disk. Disks with `requirements.ephemeral_data_disk` are still formatted on
+  every boot.
+- **New CVMs need guest OS 0.5.6 or later.** The VMM refuses to create one on
+  an older image, or to start one that has no instance ID seed yet. Existing
+  CVMs on those images still start if they finished their first boot. Move a
+  CVM that has never booted to a newer image.
+- **Let CVMs finish their first boot before upgrading the VMM.** The new VMM
+  generates the instance ID seed itself and no longer stores one reported by a
+  guest. A CVM still in its first boot during the upgrade gets another seed on
+  its next start and cannot unlock its disk.
+- **A CVM does not start if its stored app ID differs from its manifest.**
+
+### Security
+
+- **`sev-snp` and `tdx-seal` always seal to the current TCB.** The guest
+  derived its seed for TCB SVNs stored in host-controlled `.instance_info`, so
+  a host could make a new disk look initialized and have it sealed to an older
+  TCB. The guest now reads the SVNs from its own report on every boot and no
+  longer stores them (GHSA-r4xv-86gh-2vwg). A microcode, TDX module or SNP
+  firmware update that raises the TCB now changes the key; migrate state off
+  these CVMs before such an update.
+
+### Added
+
+- **HGX H200 Protected PCIe boots under the default GPU policy.** The guest
+  attests the 8 GPUs and 4 NVSwitches and accepts CC off only if the signed
+  claims show PPCIe mode, locked NVSwitches and one complete fabric. The
+  measured `gpu-attestation` event has `version: 4` and `cc_mode: "ppcie"`, and
+  the boot evidence uses the new format
+  `nvidia-nvattest-boottime-ppcie-json-v1`. CC launches are unchanged.
+
+### Changed
+
+- guest: with storage encryption on, `requirements.ephemeral_data_disk`
+  encrypts the data disk with a random per-boot key instead of the app's disk
+  key, and a boot that turns the option off initializes the disk again. A disk
+  last formatted by 0.6.3 to 0.6.8 still opens with its old data; boot this
+  release once with the option on before turning it off.
+- Guest: a data disk key epoch migration
+  (`requirements.unsafe_allow_disk_migration`) changes the validated in-memory
+  copy of the LUKS header and writes it to the disk, instead of changing the
+  header on the disk and reading it again.
+- **`dstack-util` in the guest OS is statically linked**, so it also runs in
+  containers with another libc. The parts that need NVML moved to a new
+  `dstack-gpu` binary, and `dstack-util gpu-info` is now `dstack-gpu info`.
+  A script run through `dstack-util exec-with-env` now needs a `#!` line.
+- **The instance ID is stable with `key_provider: none`.** The VMM stores the
+  seed on the first launch and the guest keeps it, instead of picking a new one
+  on every boot.
+
+## [0.6.8] - 2026-12-10
+
+### Upgrade notes
+
+- **Gateway kTLS offloads TLS 1.3 only on Linux 6.14+.** The gateway now
+  offers TLS 1.3 by default, and an offloaded TLS 1.3 connection has to follow
+  the client's key updates, which takes a kernel that can replace kTLS keys.
+  With `[core.proxy.ktls]` on an older kernel, TLS 1.3 connections are served
+  by rustls and startup logs a warning; TLS 1.2 is still offloaded.
+- **`dstackup` deploys KMS 0.6.6 or later.** `dstackup install` renders the
+  0.6 listener layout in `kms.toml`, defaults to the digest-pinned
+  `dstack-kms:0.6.7` image and rejects older `--kms-image` tags. After the KMS
+  CVM bootstraps it verifies the KMS attestation and records
+  `kmsContractAddr` and root epoch 0 in `auth-allowlist.json`. An existing
+  pre-0.6.6 KMS VM is kept with its keys and needs its root epoch registered
+  by hand; see
+  [Upgrading the local KMS to root epochs](docs/onboarding.md#upgrading-the-local-kms-to-root-epochs). `--allow-unpinned-image` no longer has
+  an effect with a KMS.
+
+### Added
+
+- **Gateway counts declined kTLS offloads.** A client that half-closes or
+  resets before the handover is served in userspace and counted in the new
+  `ktls_offload_declined` field of the `Status` RPC and
+  `dstack_gateway_ktls_offload_declined_total`, not in `ktls_offload_failed`.
+- **Gateway counts post-quantum TLS handshakes.** `/metrics` exports
+  `dstack_gateway_tls_handshakes_total{kx="post_quantum"|"classical"}` for
+  TLS handshakes the gateway terminates for apps, so operators can see how
+  much ingress traffic still uses a classical-only key exchange.
+- Guest OS releases publish a GitHub build provenance attestation for
+  `os_image_hash`; see `docs/building-guest-os.md` to verify it.
+- **Apps can restrict the OS images they boot on.** `DstackApp` keeps a
+  per-app-epoch OS image list (`addOsImageHashAtEpoch(s)`,
+  `removeOsImageHashAtEpoch(s)`, `allowedOsImagesAtEpoch`) that applies once
+  the owner calls `setAllowAnyOsImage(false)`, so an app can refuse images the
+  `DstackKms` allowlist still admits, such as development or vulnerable
+  releases. `allowAnyOsImage` is on by default and after upgrading a proxy, so
+  existing apps keep their decisions; the KMS allowlist applies either way.
+  `dstack-auth` takes the same narrowing as an optional `apps.<appId>.osImages`.
+- **GPUs report their PCIe Device Serial Number.** `GpuInfo` carries
+  `pci_dsn`, and the guest `/metrics` exports
+  `dstack_gpu_info{index, uuid, pci_bus_id, pci_dsn}`, so guest GPU telemetry
+  can be joined with host-side telemetry of the same card.
+
+### Changed
+
+- **Guest-OS releases are tagged `os-v<version>`**, like the `kms-v` and
+  `gateway-v` components, instead of `mkosi-os-v<version>`. The 0.6.0 through
+  0.6.7 releases keep their `mkosi-os-v` tags. `dstackup` tries `os-v`, then
+  `mkosi-os-v` and `guest-os-v`; `dstack-cloud`, `tools/dev-stack.sh` and the
+  docs pick `mkosi-os-v` up to 0.6.7 and `os-v` after, instead of the
+  `guest-os-v` tag they asked for, which was never published.
+- **KMS and gateway RPC endpoints prefer post-quantum TLS key exchange.** They
+  use the `aws-lc-rs` rustls provider, so `X25519MLKEM768` is negotiated with
+  peers that support it and classical groups remain for older ones. The
+  gateway's own outbound RA-TLS calls switch too. The gateway's app-facing TLS
+  proxy is unchanged: the hybrid group needs TLS 1.3, which it gains with
+  #1712. KMS installs the provider process-wide, so its Rocket TLS listeners
+  now ignore `tls.ciphers` (no shipped config sets it).
+- **Gateway offers TLS 1.3 on the TLS proxy.** The built-in default and the
+  dstack-app entrypoint set `tls_versions = ["1.2", "1.3"]`, so clients that
+  support it negotiate TLS 1.3 and, with the default `aws-lc-rs` provider,
+  the hybrid `X25519MLKEM768` group. Configs that set `tls_versions` keep
+  what they set. With `[core.proxy.ktls]`, an offloaded TLS 1.3 connection
+  follows client key updates, answers one that requests an update, and
+  refreshes its send key before AES-GCM's record limit, as rustls does.
+- Packing a dm-verity volume shares extents with `FICLONERANGE` on
+  copy-on-write filesystems such as XFS and Btrfs, instead of copying the
+  filesystem image twice.
+
+### Fixed
+
+- **Gateway kTLS no longer reads a client alert as the end of the request.**
+  On a spliced kTLS connection, any non-data record from the client was taken
+  as an orderly end of its stream, so a fatal alert reached the app as a
+  complete request. Only `close_notify` ends the stream now; other alerts fail
+  the connection. A TLS 1.2 connection handed to the kernel is also closed
+  before AES-GCM's record limit, as rustls closes it, instead of encrypting
+  past it.
+- **SEV-SNP hosts with firmware 1.58 or later.** Their version 5 attestation
+  reports failed to parse, so guests did not boot and the KMS could not verify
+  them. Report versions 3 to 5 are accepted now.
+- **SEV-SNP guests can map large GPU BARs**, such as the 256 GiB BAR1 of an
+  NVIDIA B200. The VMM gives them the host's physical address width, and the
+  SEV-SNP OVMF is built with 1 GiB page tables, which changes `ovmf-sev.fd`
+  and the SEV-SNP launch measurement. TDX firmware is unchanged.
+- **Guest `Info` reports the real `device_id`** on TDX, GCP TDX, Nitro Enclave
+  and AWS NitroTPM, the one dstack-verifier and the KMS derive, instead of
+  `sha256("")`.
+- On single-node hosts the VMM asks the host `kms_url` for the current SEV-SNP
+  app epoch before the guest-only `cvm.kms_urls`, and `dstackup` sets it.
+  `vmm-cli deploy` accepts `--env-file` with only `--kms-encrypt-url`.
+- `dstackup` fixes: `WorkingDirectory=` in its units is accepted by systemd
+  259, the VMM unit loads `vhost_vsock`, `image pull` ignores
+  `*-kernel-devel.tar.gz`, and `dstack deploy` picks host ports inside the
+  VMM port-mapping range.
+
+
+### Removed
+
+- **The Yocto guest-OS backend.** `os/yocto/`, its submodules, the
+  `os-yocto`, `os-deps`, `os-image-yocto` and `os-repro-check-yocto` make
+  targets and `./os/build.sh --backend yocto` are gone; build with
+  `make os-image`. The patches and files the mkosi build used from the Yocto
+  layers now live in `os/common/`, unchanged, so the OS image measurements do
+  not change. A checkout that ran `make os-deps` keeps the submodule
+  directories after pulling, and the mkosi build refuses to run with them as
+  untracked files: delete `os/yocto/` and `.git/modules/os/yocto/`.
+
+## [0.6.7] - 2026-12-01
+
+### Upgrade notes
+
+- **`secure_time` refuses a clock the host controls.** `secure_time` is on
+  unless the app compose sets it to `false`, so this applies to every app
+  that leaves it out. Such an app no longer boots on AWS, nor when the
+  clocksource is not `tsc`. On AMD SEV-SNP the VMM launches it with Secure
+  TSC, which needs QEMU >= 11.2 (not released yet), host kernel >= 6.18 and a
+  CPU that supports it; an older QEMU exits at startup on the unknown
+  `secure-tsc` property. Such a guest also needs a KMS and verifier of this
+  release. Apps with `secure_time: false` launch as before.
+- **RTMR3 of KMS apps changes.** Guests of this release add an `app-epoch`
+  runtime event, so the runtime RTMR3 (PCR14 on TPM platforms) of every app with
+  KMS keys differs from earlier images. Boot-time measurements are unchanged.
+- **Certificates follow the measured app epoch.** `SignCert` signs under the
+  app epoch the CVM's attestation records, so after an app epoch rotation a
+  running CVM of this release keeps getting certificates from the old epoch,
+  under that epoch's policy row, until it restarts; once that row is revoked,
+  its certificate renewals are denied until then. Where nothing records it
+  (older guests, Nitro Enclave) the current epoch is used as before.
+- **SEV-SNP apps with KMS keys: upgrade the KMS, gateways and verifiers
+  first.** SEV-SNP has no runtime register, so the VMM now binds the app epoch
+  in MrConfigV3 at every launch, asking the KMS for the current one when no pin
+  is set, and the guest refuses to boot without it. Older KMS, gateways and
+  verifiers reject such a document, so upgrade them before the VMM and the
+  guest images. The VMM binds the epoch only for images whose `metadata.json`
+  sets `app_epoch_pin`, so older images launch as before. A new SEV-SNP image
+  does not boot under an older VMM, and the VMM must reach the VM's KMS URLs at
+  every cold start and automatic restart.
+- **GPU apps: accept claims version `4.0`.** nvattest 2026.11.23 reports
+  `x-nvidia-gpu-claims-version: "4.0"`, so app Rego that pins the claims
+  version fails until it accepts it.
+
+### Added
+
+- **Landlock in the guest kernel.** `CONFIG_SECURITY_LANDLOCK` is now built in,
+  so unprivileged sandboxes that rely on Landlock run inside CVMs. This
+  changes the guest kernel and therefore the OS image measurements.
+- **Secure TSC for AMD SEV-SNP guests.** The VMM launches an SNP guest with
+  Secure TSC when `secure_time` is on, so the host cannot skew the guest
+  clock.
+- `vmm-cli compose --init-script` sets `init_script` in the app compose file.
+- **The app key epoch is measured.** A guest with KMS keys records its app
+  epoch in an `app-epoch` runtime event after `key-provider`, and certificates
+  from the KMS `SignCert` carry it in the `PHALA_RATLS_APP_EPOCH` extension. A
+  deployment can pin the app epoch with the MrConfigV3 field `app_epoch`
+  (`vmm-cli deploy --app-epoch` or the VMM web UI), and `GetSealedEnvPubKey`
+  takes an optional `app_epoch` to seal an env for such a VM. dstack-verifier
+  reports the measured epoch as `app_epoch`. Older guests refuse a document
+  with the field; on SEV-SNP, older KMS and verifiers do too. See
+  [Measurement](docs/app-key-epochs.md#measurement).
+- **`allowed_envs` entries can constrain values.** An entry may be `NAME: spec`,
+  such as `PORT: int(1..=65535)` or `NETWORK: /mainnet|testnet/`, and the guest
+  refuses to boot when a value does not match. `dstack-util validate-env`
+  applies the same specs from an `init_script`, and `dstack-util import-env`
+  takes variables from `.user-config` under them. `vmm-cli compose --env-spec`
+  and the VMM web UI set them, and the VMM rejects malformed `int` and
+  `float` specs at deployment. See
+  [Environment value specs](docs/security/cvm-boundaries.md#environment-value-specs).
+- **The KMS auth-eth server can require several RPC providers to agree.**
+  `ETH_RPC_URLS` with `ETH_RPC_QUORUM=n/m` answers a read only with what n of
+  the m endpoints return alike, and `ETH_MAX_BLOCK_AGE`, required with several
+  endpoints, rejects a stale block.
+  `dstack-app/deploy-to-vmm.sh` reads the endpoints from `rpc.json` and keeps
+  API keys out of the measured compose file. See [Multiple RPC providers](dstack/kms/auth-eth/README.md#multiple-rpc-providers).
+- **`key_provider: tdx-seal` derives keys from TDX hardware sealing.** The
+  guest derives its seed with `TDG.MR.KEY.GET`, bound to the OS, VM
+  configuration and app identity, so a CVM on a TDX host can recover its disk
+  without a KMS or SGX. See [TDX Hardware Key Provider](docs/tdx-seal-key-provider.md).
+- **The KMS auth-eth server can delegate app authorization.** With
+  `APP_AUTH_URL` set, `/authorizeApp` and `GET /app/:appId` go to that service
+  after `DstackKms` has checked the policy it owns (operation scope, root
+  epoch, OS image), and the root epoch fields still come from the chain. A
+  delegate failure is HTTP 503, not a denial. Upgrade `DstackKms` to an
+  implementation with `checkKmsAppPolicy` before setting it. See
+  [delegated app authorization](dstack/kms/auth-eth/README.md#delegated-app-authorization) (#1648).
+- **`GetMeta` forwards the auth backend's info.** `auth_api_info` carries what
+  the auth API reports as `authApiInfo`, unchanged; auth-eth reports its
+  contract, chain, RPC URL without credentials, block tag, finality
+  confirmations and policy block, so clients can tell when a policy change
+  takes effect. `kms_contract_address`, `chain_id` and
+  `app_auth_implementation` are deprecated in its favor (#1639).
+- **The guest image ships the NVIDIA open modules' headers.** They are under
+  `/usr/src/nvidia-<driver>` with the modules' `Module.symvers`, and in
+  `kernel-devel.tar.gz` and the kernel-builder image at `$NVIDIA_HEADERS`, so
+  out-of-tree modules that call into `nvidia.ko` can be built. See
+  [Kernel headers for out-of-tree modules](docs/building-guest-os.md#kernel-headers-for-out-of-tree-modules) (#1655).
+
+### Security
+
+- **A new `sev-snp` disk is sealed to the running TCB.** The guest used
+  sealing parameters the host had already stored in `.instance_info`, so a host
+  could seal a new disk to an older TCB that stays able to derive its key.
+- **Sysbox is updated to 0.7.2.** It fixes read-only bind mounts being made
+  writable from inside a Sysbox container, and host files being reachable
+  through symlinks while Sysbox syncs special volumes. See the
+  [upstream release](https://github.com/nestybox/sysbox/releases/tag/v0.7.2)
+  for the advisories.
+- **Sysbox is built with grpc 1.83.2.** Upstream sysbox-mgr and sysbox-runc
+  require grpc 1.75.1, which is affected by CVE-2026-33186 (#1634).
+- **CNI plugins are updated to 1.10.0.** 1.3.0 was built with Go 1.20.4,
+  which accounts for 36 of the 52 fixable critical Go findings in the 0.6.5
+  guest image (#1634).
+- **stargz-snapshotter is updated to 0.19.1.** 0.18.2 was built with Go
+  1.25.6, below the fix for CVE-2025-68121 (#1634).
+- **The guest authenticates the KMS before it sends a launch ticket.** First
+  contact and every failover are pinned to the compose `key_provider_id` and
+  a `kms:rpc` certificate during the handshake, and a supplied KMS CA also
+  requires a directly signed `kms:rpc` leaf, so the request never reaches a
+  server that is not the intended KMS (#1656).
+
+### Changed
+
+- **TDX quotes go to QGS over vsock first.** When `/etc/tdx-attest.conf`
+  sets a port, `tdx-attest` asks QGS directly and falls back to configfs only
+  if that fails, or uses configfs alone when `DCAP_TDX_QUOTE_CONFIGFS_PATH` is
+  set. The kernel's configfs path polls once a second, so a quote took about
+  1 s there and takes about 5 ms over vsock.
+- **Breaking:** guest: a data disk left at older KMS key epochs is no longer
+  migrated after a key rotation; boot stops instead. Start such apps from a
+  fresh data disk. Migration keeps the volume key, which the old root and any
+  copy of the old LUKS header reveal, so a migrated disk stays readable and
+  writable by whoever holds them. `requirements.unsafe_allow_disk_migration`
+  restores migration and is strongly discouraged; it has to be set in a new
+  compose approved in the old and the current app epoch rows.
+- **`vmm-cli update --compose` takes an app compose file.** It sends the
+  `app-compose.json` written by `vmm-cli compose` unchanged instead of a Docker
+  Compose file patched into the stored one, and `--prelaunch-script` and
+  `--swap` are gone from `update`: run `compose` again to change them.
+  `update --env-file` no longer rewrites `allowed_envs` or `launch_token_hash`
+  and refuses variables the compose does not allow or an `APP_LAUNCH_TOKEN` it
+  does not pin; render them with `compose --env-file`, which now also writes
+  `launch_token_hash`, changing the compose hash when the env file sets
+  `APP_LAUNCH_TOKEN`. `update-env` and
+  `update-app-compose` are removed in favor of `update --env-file` and
+  `update --compose`.
+  `update --kms-encrypt-url` encrypts `--env-file` without replacing the VM's
+  KMS URLs, which `--kms-url` does.
+- **`app-compose.service` rejects environment variables outside
+  `allowed_envs`.** It used to pass on whatever `.decrypted-env.json` held, so
+  an `init_script` that adds variables to that file must now have them listed
+  in `allowed_envs`. An `allowed_envs` entry that contains a `:` must now be
+  a valid `NAME: spec`; such an entry used to be a name no variable could
+  have, and now stops the boot.
+- **The KMS auth-eth server pins contract reads to a block hash.** Each
+  request reads the block it resolved by hash (EIP-1898) rather than by number,
+  so the RPC endpoint must accept a block hash in `eth_call`, which the server
+  checks at startup. HTTP redirects from the endpoint are refused. The server
+  no longer falls back to `http://localhost:8545`: it exits unless
+  `ETH_RPC_URL` or `ETH_RPC_URLS` is set.
+- A failing `init_script` is reported to the VMM as a boot error.
+- **Go SDK module moves to `github.com/Dstack-TEE/dstack/sdk/go/dstack`.**
+  `go get` now targets the module rooted at the `dstack` package, so pkg.go.dev
+  lists it under its product name instead of "go". The `dstack` package import
+  path is unchanged — importers only update the module line in `go.mod`. The
+  retired tappd client becomes its own module at its unchanged path
+  (`sdk/go/tappd`), frozen and deprecated. The old `sdk/go` module is
+  deprecated and contains no packages from v0.6.1; both new modules require
+  that version, so `go get` upgrades an existing v0.6.0 pin instead of failing
+  with an ambiguous import. A consumer importing both `dstack` and `tappd`
+  must `go get` both new modules; the frozen tappd gets a one-time
+  `sdk/go/tappd/v0.6.1` tag for exactly that. Releases tag `sdk/go/dstack/v*`
+  or `sdk/go/ratls/v*`, gated by a new release workflow that also warms
+  pkg.go.dev indexing.
+- **AMD SEV-SNP on bare metal is no longer experimental.** The docs list it
+  next to Intel TDX, GPU workloads included: the measured, fail-closed GPU gate
+  gives SNP the same boot-time guarantee, and an SNP verifier checks the GPU
+  requirement in the policy bound by `compose_hash` instead of the
+  `gpu-attestation` event. SEV-SNP in public clouds stays unsupported.
+- **nvattest is updated to 2026.11.23.** GPU drivers from CUDA 13.5 use an
+  evidence format only this release parses. GPU claims now report
+  `x-nvidia-gpu-claims-version: "4.0"` and add fields, so app Rego that pins
+  the claims version must accept `4.0`; `measres` now fails when a device's
+  firmware SVN is below the minimum its RIM declares (#1646).
+
+### Fixed
+
+- **`ports:` works under the `nerdctl-compose` runner.** The mkosi guest
+  kernel now builds `xt_multiport`, which the CNI portmap plugin needs, and
+  the runner accepts DNATed connections that Docker's `FORWARD` policy
+  dropped, so published ports are reachable from outside the CVM. The kernel
+  change alters the OS image measurements (#1690).
+- The guest agent answers legacy `Info` without a quote on TDX guests whose
+  kernel exposes the TSM measurement sysfs, so `Info` no longer queues behind
+  quote callers. Callers that wait more than 10 seconds for the attestation
+  queue receive HTTP 503 and can retry.
+- A guest agent restart, such as a crash or a watchdog kill, no longer stops
+  and restarts the app containers. The app, docker and containerd still do not
+  start until the guest agent has come up, so containers with a restart policy
+  no longer start before it under the `nerdctl-compose` runner either.
+- The KMS auth-eth server reads the app epoch for env public keys at the
+  `latest` block, so a newly registered app gets its env key at once instead
+  of after finality, and an advanced app epoch never hands out the retired key.
+  Key release still reads the policy block (#1644).
+
+## [0.6.6] - 2026-11-20
+
+### Upgrade notes
+
+- **KMS state moves to `/var/lib/kms`.** The root keys of every epoch move out
+  of `cert_dir` into the new `core.keyring_dir` (default
+  `/var/lib/kms/keyring`), as `epochs/<n>/` with `root-epoch` marking the
+  newest. `cert_dir` and the default listener TLS paths move from
+  `/etc/kms/certs` to `/var/lib/kms/certs`. A deployment that persists
+  `/etc/kms/certs` and relies on the defaults must persist `/var/lib/kms` or
+  set both paths. The on-disk layout is not read from older versions, so
+  upgrade by onboarding a new KMS, as before.
+
+- **SEV-SNP verification fetches AMD's CRL.** Every SNP verification now
+  needs AMD KDS, or the configured mirror, to serve `<product>/crl`, including
+  evidence that carries its own certificates and used to verify offline. A
+  mirror that serves only `cert_chain` and VCEKs fails every SNP verification
+  as unavailable collateral until it serves the CRL too.
+
+- **SEV-SNP needs a published TCB list.** The KMS judges an SEV-SNP TCB
+  against the minimum TCB governance publishes for its CPU, and refuses an
+  SEV-SNP request, its own self-authorization included, while it cannot:
+  upgrade `DstackKms` and the auth API, then publish the list with
+  `setSevSnpTcbRequirements` (or `sevSnpTcbRequirements` for `dstack-auth`)
+  before upgrading the KMS. A KMS can cover the CPUs governance leaves out
+  with `core.attestation.sev_snp_tcb_requirements_file`, and `dstack-verifier`
+  judges against the same JSON in `attestation.sev_snp_tcb_requirements_file`. A host whose firmware still emits version 2
+  reports, which do not name the CPU, is refused. See
+  [AMD SEV-SNP](docs/amd-sev-snp.md).
+
+- **`DstackKms` deploys apps through `appImplementation`.** The app proxy is
+  now created by `DstackApp.deployProxy` and initialized by `DstackKms`, which
+  keeps the proxy's creation code out of `DstackKms`, close to the 24 KB
+  contract size limit. After upgrading `DstackKms`, point `setAppImplementation`
+  at a current `DstackApp`, as `Upgrade.s.sol:UpgradeKms` now does. With a
+  released `DstackApp` there, `deployAndRegisterApp` reverts.
+
+- **Gateway WireGuard key proofs are off until you turn them on.** A CVM now
+  proves it holds the WireGuard key it registers. Old CVMs and gateways keep
+  working, and a missing proof is logged only at `debug` level. Once [every CVM
+  sends one](docs/dstack-gateway.md#check-that-every-cvm-sends-a-proof), require
+  proofs with `SetWgKeyProofConfig`. The squatting it stops is closed only once
+  every gateway node runs 0.6.6, proofs are required, and the [unproven records
+  from before](docs/dstack-gateway.md#records-from-before-the-policy) are
+  removed (#1615).
+
+- **The guest agent logs every API request to the serial console**: socket,
+  caller pid and uid, method, status and latency, never the arguments. Whoever
+  can read the console sees which internal APIs an app calls and how often
+  (#1626).
+
+### Added
+
+- Guest agent: v0 `GetKey` takes optional `root_epoch` and `app_epoch` and
+  reports the epochs it derived from, so an app can still reach a v0 key from
+  before a KMS key rotation. Unset means the current epochs, as before.
+  `Tappd.DeriveK256Key` shares `GetKeyArgs` and honours them too. The 0.5 line
+  gets the same in 0.5.16 (#1630, #1631).
+- `dstack-key-recovery`, a tool that recovers an application key from an older
+  KMS root epoch for guests that cannot select one (#1632, #1633).
+- KMS and verifier: the SEV-SNP TCB is judged against per-CPU minimums taken
+  from the AMD security bulletins, published through the auth API or loaded
+  from a JSON file (#1621, #1627, #1628).
+- Gateway: CVMs prove possession of their WireGuard key at registration
+  (#1615).
+- Guest agent: an access log line per API request on the serial console
+  (#1626).
+- `formal/`: Lean 4 models and machine-checked proofs of KMS, gateway and guest
+  OS logic, built in CI (#1597).
+
+### Changed
+
+- KMS: each root epoch keeps the attestation produced when its keys were
+  generated (`epochs/<n>/root-attestation`), and key handover carries it in
+  `KmsKeys.attestation`, so joined and rotated nodes keep the evidence of every
+  epoch. The receiver archives it without verifying it; relying parties verify
+  it. `bootstrap-info.json` is gone: `GetMeta.bootstrap_info` reports the served
+  epoch's attestation. Auto-bootstrap now records the attestation too (#539).
+- **Breaking:** SDKs: the SealedEnv helpers take the app epoch with no
+  default. `sealEnv`/`seal_env`/`SealEnv` and
+  `verifySealedEnvPublicKey`/`verify_sealed_env_public_key`/`VerifySealedEnvPublicKey`
+  take `root_epoch, app_epoch` in that order, and Go's `SealEnvAtEpochs` and
+  `VerifySealedEnvPublicKeyAtEpochs` and Rust's `seal_env_at_epochs` and
+  `verify_sealed_env_public_key_at_epochs` are folded into them. The app epoch
+  used to default to 0, so a key fetched after an app key rotation produced an
+  envelope the guest could not decrypt at boot. Pass both epochs
+  `GetSealedEnvPubKey` returns.
+- sdk/rust (breaking): `TcbInfo` fields `mrtd` and `rtmr0`-`rtmr3` changed from `String` to `Option<String>` because the server emits null on non-TDX backends; new public fields on `TlsKeyConfig`, `EventLog` and `InfoResponse` break struct-literal construction
+- sdk/rust (breaking): `TappdTcbInfo` fields `mrtd` and `rtmr0`-`rtmr3` are now
+  `Option<String>` to support non-TDX guests. Persisted Borsh values must be
+  decoded with the old layout before re-encoding. Rust v0 now requires an
+  agent with the `Version` RPC (dstack 0.5.7 or newer) to request Ed25519 keys,
+  certificate validity overrides, or application info in TLS certificates.
+  Default requests are unchanged.
+- sdk/js (breaking): v0 and Tappd `TcbInfo` measurement fields `mrtd` and
+  `rtmr0`-`rtmr3` are typed as `string | null`, matching non-TDX responses.
+  Check for `null` before using them as hex strings.
+- sdk/python (breaking): `TcbInfo` fields `mrtd` and `rtmr0`-`rtmr3` are now `Optional[str]`
+- sdk/rust (breaking): v0 and v1 `get_key` take a `GetKeyConfig` built with
+  `GetKeyConfig::builder()`, which also carries the optional `root_epoch` and
+  `app_epoch`, and for v0 the `algorithm`. Replace v0 `get_key(Some(path), None)` with
+  `get_key(GetKeyConfig::builder().path(path).build())`, and v1
+  `get_key(domain, algorithm)` with
+  `get_key(GetKeyConfig::builder().domain(domain).algorithm(algorithm).build())`.
+- SDKs: the Python, JS and Go compose-hash helpers follow one rule, taken from
+  the `dstack-types` serde attributes, and agree on every app-compose vmm-cli
+  and the VMM UI emit. Go's hash of such files changes, since it used to differ
+  from the other SDKs. Hand-built inputs holding `null` or `false` values can
+  hash differently than before: Python and Go now keep a top-level `null`,
+  and JS drops `requirements.health_check: false` and similar defaults (#1508).
+- SDKs: a v1 `GetKey` that selects an epoch fails if the response omits it, as
+  the v0 clients do: an agent older than the epoch fields ignores the
+  selectors (#1508).
+- sdk/go: `ratls` verifies the versioned attestation current dstack writes,
+  replays V2 runtime events, accepts only TDX quotes, and gains a `WithVerify`
+  policy hook (#1508).
+- sdk/go (breaking): `AppCompose.InitScript` and `AppCompose.SwapSize` changed to the named types `*InitScripts` and `*SwapSize`. Explicit empty compose slices now encode as `[]`; use nil to reproduce hashes that omitted them.
+
+### Removed
+
+- **Breaking:** Go and Rust SDKs: `GetKeyAtRootEpoch` and
+  `get_key_at_root_epoch`. Use `GetKeyAtEpochs(ctx, domain, algorithm,
+  &rootEpoch, nil)` or `get_key` with `GetKeyConfig::builder().root_epoch(n)`.
+
+### Fixed
+
+- Guest agent: the watchdog probe no longer reuses an idle connection the
+  agent may be closing, which logged `Connection reset by peer` every few
+  minutes on 0.6.5 (#1625).
+- KMS: refuses to serve from an empty keyring instead of serving epoch
+  `u32::MAX` (#1618).
+- VMM: a dropped start request no longer leaves two QEMUs; stop, power-off and
+  load recheck their state under the launch lock; the VM manifest and state
+  are written atomically; a reload no longer tears down a VM created while it
+  scans; and a VM that fails to load at startup is kept running instead of
+  stopped as an orphan (#1609-#1614, #1616, #1617).
+- Gateway: a lock or lease that is no longer held cannot delete a successor's
+  or commit writes, and one stamped beyond the clock drift bound counts as
+  expired; an IP stays allocated while another instance holds it; a peer
+  gateway address inside this node's pool is warned about; wavekv 2.2 fixes two
+  replication divergences (#1598-#1601, #1605, #1606).
+- Guest: warns on an `instance_id_seed` that is not 20 bytes (#1607).
+- SDKs: Tappd clients call only routes `tappd.sock` serves, and Python's
+  `tdx_quote` pads short raw report data instead of failing; JS validates hex
+  and handles truncated responses; Python and Rust decode `Info` with null
+  registers (#1508).
+
+### Security
+
+- sev-snp-qvl: binds a supplied VCEK to the chip and TCB the report claims,
+  and rejects ASKs revoked by AMD's CRL (#1620, #1622).
+- cc-eventlog: rejects V1 runtime event names containing `:`, whose digests
+  were not injective (#1596).
+- Gateway: SNI sniffing honours the declared record lengths, and a CVM can no
+  longer register with a gateway node's WireGuard key (#1602, #1603, #1604).
+
+## [0.6.5] - 2026-11-15
+
+### Upgrade notes
+
+- **The contracts are not compatible with 0.6.4.** `AuthorizationRequest` gains
+  `launchTicketHash` (see Changed), which changes the selectors of
+  `authorizeApp` and `authorizeKms` and the `IAppEpochAuth` interface ID
+  (`0xd33835bd` to `0xc396c1b0`). Upgrade `DstackKms`, every `DstackApp` proxy
+  (and `setAppImplementation`) and auth-eth together: a 0.6.4 auth-eth with a
+  0.6.5 `DstackKms`, or the reverse, denies every request, and a 0.6.5
+  `DstackKms` treats a 0.6.4 `DstackApp` as a legacy policy, limited to app
+  epoch 0 through `isAppAllowed`.
+- **Upgrade the auth backend before the KMS.** A joining KMS needs the auth
+  backend's `GET /` to report `rootCaPubkey` and an `https://` source URL.
+- **Upgrade every KMS instance before `setRequireKmsLaunchTicket(true)`.**
+  Older instances authorize serving through `isKmsAllowed`, which a required
+  ticket refuses, so they stop serving every app.
+- **KMS refuses its old listener settings.** Move `[rpc]`, `[core.admin]`,
+  `[core.onboard]` `address`/`port`/`tls`, `[default]` and top-level Rocket
+  settings to `[listeners.*]` (see Changed) when upgrading the KMS image.
+- **Gateway refuses its old listener settings.** A hand-written `gateway.toml`
+  must move its top-level listener settings, `[tls]`, `[core.admin]` and
+  `[core.debug]` (see Changed) when upgrading the gateway.
+
+### Added
+
+- KMS: an optional `[listeners.public]` listener, off by default, serving only
+  `GetMeta`, `GetAppEnvEncryptPubKey` and `GetSealedEnvPubKey`, so the guest
+  listener, which releases keys, can be restricted to CVMs (#1580).
+- KMS, gateway: `proxy_protocol = true` on a listener requires a PROXY v1/v2
+  header on every connection and logs its source address as the client. The
+  header is trusted as sent, so the listener must be reachable only through the
+  proxy. prpc request logs now carry the client address as `remote` (#1582).
+- Launch tickets: key release can require a secret ticket the host presents at
+  launch, checked by the contract before the KMS releases anything, without
+  changing the compose hash. `DstackApp.setRequireLaunchTicket`,
+  `addLaunchTicket(hash, label)`, `removeLaunchTicket` and `launchTickets()`
+  gate `GetAppKey` and `SignCert` at every app epoch; `DstackKms` has the same
+  for KMS instances, gating only `kms_import_keys`. The hash is
+  `sha256("dstack-launch-ticket/v1:" || ticket)`. The VMM stores the ticket,
+  writes it to the guest's sys-config at every boot and returns only
+  `VmInfo.launch_ticket_hash`; `vmm-cli launch-ticket new|hash`, `deploy
+  --launch-ticket-file`, `update --launch-ticket-file|--no-launch-ticket`,
+  `dstack-util get-keys --launch-ticket-file` and the web UI set it. A joining
+  KMS takes its ticket in `Onboard`. Guests need OS 0.6.5, or 0.5.15 or later
+  on 0.5.x. See `dstack/kms/README.md#launch-tickets` (#1577).
+- auth-eth, dstack-auth: `GET /` reports `rootCaPubkey`, the CA key of the
+  current root epoch (#1577).
+- KMS: refused `GetAppKey`, `SignCert` and `GetKmsKey` requests are logged as
+  `key release denied` on `dstack_kms::audit`, with the app, instance, caller
+  and error, and `GetAppEnvEncryptPubKey`/`GetSealedEnvPubKey` as `env public
+  key served` or `refused` (#1583).
+- Gateway: every state-changing admin RPC and every CVM registration logs one
+  line on `dstack_gateway::audit` with the operation, caller and subject
+  (#1588), and every proxied connection one line on `dstack_gateway::access`
+  with client, SNI, route, app, bytes and duration; disable it with
+  `RUST_LOG=info,dstack_gateway::access=off` (#1589).
+- vmm-cli: `DSTACK_VMM_KMS_WHITELIST_PATH` overrides the KMS whitelist path,
+  `~/.dstack-vmm/kms-whitelist.json` by default (#1591).
+- `dstack-verifier-wasm` (`@phala/dstack-verifier-wasm`): the TDX lite OS check
+  as a self-contained wasm package for JS/TS verifiers, released separately as
+  `verifier-wasm-v*` (#1555).
+
+### Changed
+
+- **Breaking:** KMS: listener settings move to `[listeners.*]`:
+  `[listeners.default]` (`tls`, `proxy_protocol`, Rocket settings, inherited
+  by every listener), `[listeners.guest]` (was `[rpc]`), `[listeners.admin]`
+  (was `[core.admin]`, credentials included), `[listeners.public]` and
+  `[listeners.onboard]` (`address`/`port`, was in `[core.onboard]`). The KMS
+  refuses a config that still sets an old location, naming the new one. The
+  old `[default]` section was never read; only `ident` moves, so responses now
+  carry `Server: DStack KMS` (#1585).
+- **Breaking:** gateway: listener settings move to `[listeners.*]`:
+  `[listeners.default]` (Rocket settings and `proxy_protocol`, was the top
+  level, now inherited by the admin and debug listeners too),
+  `[listeners.guest]` (`address`, `tls`, was the top level), `[listeners.admin]`
+  (was `[core.admin]`) and `[listeners.debug]` (`enabled`, was `[core.debug]
+  insecure_enable_debug_rpc`). `insecure_localhost_backend` moves to
+  `[core.proxy]`. The gateway refuses a config that still sets an old location,
+  naming the new one; the gateway image's entrypoint writes the new one (#1587).
+- **Breaking:** `IAppEpochAuth.AuthorizationRequest` gains `launchTicketHash`,
+  forwarded by auth-eth and checked by dstack-auth. A required ticket refuses
+  the legacy `isAppAllowed` and `isKmsAllowed` (#1577).
+- KMS: onboarding pins the source's RPC certificate to the current root CA
+  from its own auth backend and refuses `http://` sources, so the ticket and
+  `source_token` are sent only to a KMS holding the registered roots (#1577).
+- VMM: VM work directories are created with mode 0700 (#1577).
+- verifier: `details.acpi_tables_verified` is `false` on an MR mismatch;
+  `is_valid` is unchanged (#1555).
+- mkosi OS releases no longer publish `image-hashes.txt`; MRTD, `uki_auth` and
+  `boot_pcr_digest` are in the release notes table (#1573).
+- dstack-auth is documented as development, testing and evaluation only: the
+  host operator controls its policy file (#1576).
+
+### Fixed
+
+- dstack-util: `get-keys` verifies the KMS with the guest's collateral service
+  and trust anchors, as system setup does, instead of the production defaults
+  (#1565).
+- VMM: a guest with `simulated_tee = dstack-tdx` gets the vm_config and
+  measurement document of a TDX guest, so a KMS no longer refuses it with an
+  MRTD mismatch (#1590).
+- auth-eth: bump hono to 4.13.16 for GHSA-4m76-xfj5-7975, GHSA-h7mg-cq63-vhpq,
+  GHSA-46wx-v44x-9hh2 and GHSA-4h7h-rv7c-7m2v (#1578).
+
+## [0.6.4] - 2026-11-12
+
+### Upgrade notes
+
+- **Deployment order for key epochs:** upgrade the `DstackKms` and `DstackApp`
+  proxies and the auth backend, register the existing roots as root epoch 0
+  (`registerRootEpoch`), then roll out the KMS nodes, then guests. Keep root and
+  app epochs at 0 until every KMS and guest is upgraded. See
+  `dstack/kms/README.md` and `docs/deployment.md`.
+- **Auth backends must serve `GET /app/:appId`**, which reports an app's current
+  app epoch. The KMS reads it for `GetAppEnvEncryptPubKey` and
+  `GetSealedEnvPubKey`. `auth-eth` and `dstack-auth` serve it; custom webhook
+  backends must add it.
+- **Upgrade KMS before guests.** 0.6.4 guests mint self-issued RA-TLS client
+  certificates for KMS calls and need a 0.6.4 KMS that accepts them.
+- **KMS needs a key handover path to start:** configure the admin listener
+  with TLS and an admin token, or set `core.onboard.public_key_handover = true`
+  (see Changed).
+
+### Added
+
+- DstackKms, DstackApp: TEE platform allowlists. `AuthorizationRequest` of
+  `IAppEpochAuth` (the epoch-aware policy interface) carries `teeVariant`, the
+  platform name the KMS reports (`dstack-tdx`, `dstack-amd-sev-snp`, ...),
+  passed through unchanged by auth-eth. Each contract allows any platform until
+  its owner calls `setAllowAnyTeeVariant(false)`; it then allows only the names
+  set by `setAllowedTeeVariants`, from the platforms `TeeVariantPolicy` knows
+  (setting an unknown one reverts). The policy covers every epoch, and a
+  restricted one refuses unknown platforms and the legacy `isAppAllowed` and
+  `isKmsAllowed`, whose callers report no platform. auth-eth requires
+  `teeVariant` on `/authorizeKms` and `/authorizeApp`.
+- KMS root and application key epochs, epoch-scoped authorization, SealedEnv
+  HPKE encryption, automatic environment migration, and epoch-aware SDK key
+  selection.
+- dstack-auth: opt-in `allowedTcbStatuses` and `allowedAdvisoryIds` allowlists,
+  applied to app and KMS requests on `/authorize*` and `/bootAuth/*`. When set,
+  a `tcbStatus` outside the list, or any advisory ID outside the list, denies;
+  when absent, neither is checked. `GET /` reports the configured `chainId` and
+  `appImplementation`, and each decision is logged with the device ID,
+  measurements and TCB status.
+- guest: `key_provider: sev-snp` derives a hardware-bound seed inside an AMD
+  SEV-SNP guest, so a KMS CVM on an AMD host can recover its disk and stored
+  root keys after restart without SGX (#1526).
+
+### Changed
+
+- KMS: a KMS requires a key handover path and otherwise refuses to start,
+  before onboarding or bootstrap, naming the missing setting: unless
+  `core.onboard.public_key_handover = true`, set `[core.admin] enabled = true`
+  and `[core.admin.tls]` with `key` and `certs`. There is no opt-out, dev auth
+  included. The built-in config now enables the admin listener with TLS on the
+  RPC key and certificate, so a KMS on it needs an admin token to start:
+  `core.admin.auth_token`, `DSTACK_KMS_ADMIN_TOKEN`, or the new
+  `core.admin.auth_token_hash` (hex SHA-256), which keeps the token out of a
+  public app compose; the hash is then public, so use a high-entropy random
+  token such as `openssl rand -hex 32`. When upgrading, add the admin TLS and a token, or enable
+  the public handover. The `dstack-app` composes and `dstackup` generate the
+  token and configure its hash; the deploy scripts publish the admin listener
+  when `KMS_ADMIN_ADDR` is set.
+- KMS: `core.onboard.public_key_handover` defaults to `false`, so
+  `KMS.GetKmsKey` is no longer served on the public port. Onboard through the
+  source's admin listener with `source_token`; a source that still onboards
+  0.5.x KMS nodes must set the option to `true` until they are upgraded.
+- KMS: onboarding refuses a source whose certificate carries no OS image hash,
+  which drops the fallback for KMS 0.5.x sources. Join only from a 0.6+ source;
+  upgrade a 0.5.x cluster to 0.6.x first.
+- dstack-auth: an empty `devices` list no longer allows any device; set
+  `allowAnyDevice: true` for that. An empty `osImages` list now denies every
+  app instead of skipping the OS image check. Allowlists generated by
+  `dstack-cli` already set both explicitly.
+- Auth backends: once a root epoch other than 0 is activated, `/bootAuth/kms`
+  denies a KMS that reports no root epoch, as `/bootAuth/app` already did, so
+  KMS binaries predating root epochs stop serving at activation. Upgrade every
+  KMS before activating a new root epoch.
+- auth-eth: policy is read at the `finalized` block by default instead of
+  `latest`, so on-chain changes, including revocations, take effect only once
+  finalized. Set `ETH_BLOCK_TAG=latest` (or `safe`) to override; an OP-stack
+  chain read through the Helios light client requires `latest`. Only
+  `finalized` protects policy from reorgs: with `latest` or `safe`, a reorg can
+  roll back an activation or a revocation the KMS has already acted on. The
+  server refuses to start if the RPC cannot serve the configured tag.
+  `ETH_FINALITY_CONFIRMATIONS` now counts back from that block.
+- DstackKms, DstackApp: material approvals are per epoch. A request is decided
+  on the row of the epoch it selects, so a value is revoked only once every row
+  allowing it is cleared. Material setters name their rows:
+  `*AtEpochs(from, to, value)` writes a range, and in `DstackApp`
+  `*AtEpoch(epoch, value)` one epoch (in `DstackKms`, pass the epoch twice);
+  `remove*AtEpochs(0, latest root epoch, value)` in `DstackKms` and
+  `remove*AtEpochs(0, currentAppEpoch, value)` in `DstackApp` revoke a value
+  everywhere. `DstackApp` reports its setters as the new ERC-165 interface
+  `IAppEpochManagement` (`0x8c0524c4`). The `Manage.s.sol` scripts require
+  `ROOT_EPOCH` or `APP_EPOCH`, or a `FROM_*`/`TO_*` range. `DstackApp`'s
+  `allowAnyDevice` stays a single switch: `setAllowAnyDevice(bool)` covers every
+  app epoch, so dropping the device restriction cannot leave an older epoch
+  open to any host.
+- App contracts deployed before app epochs (v0.5.x, v0.6.0) keep working with
+  the upgraded `DstackKms` and KMS, which authorize them for app epoch 0 only.
+  `Manage.s.sol` detects them by interface ID and calls their epoch-less
+  setters. Upgrading one to the current `DstackApp` keeps its compose hashes and
+  devices as app epoch 0, and its `allowAnyDevice` for every app epoch.
+- DstackKms, DstackApp: ownership transfers take two steps for proxies upgraded
+  from v0.5.9: `transferOwnership` nominates, and the new owner must call
+  `acceptOwnership`.
+- dstack-auth: `kms_export_keys` and `kms_import_keys` accept a registered
+  pending root epoch, so KMS nodes can onboard a new epoch before
+  `currentRootEpoch` is raised, as with the contract backend. Key-issuing
+  operations stay limited to the current epoch.
+- KMS: retain `GetTempCaCert`, temporary CA files and legacy handover fields so
+  KMS nodes can be upgraded before existing OS images.
+- dstack-util, cert-client: guests mint self-issued RA-TLS client
+  certificates for KMS calls instead of fetching the temp CA and minting from
+  it; the KMS authenticates the quote inside the certificate, not its issuer.
+  Guests fetch the root CA with the key response and bind it to the attested
+  RPC certificate, without a metadata preflight. Provider pins and the
+  `key-provider` launch event (RTMR3/PCR14) retain the root identity binding.
+  The new flow requires an attested KMS that accepts self-issued certificates.
+- dstack-types: `KeyProvider::Kms` drops `tmp_ca_key` and `tmp_ca_cert`, so
+  `.appkeys.json` no longer carries them. Files written by older images still
+  parse, but out-of-tree readers that require those fields fail on new files.
+- KMS: `auth-eth-bun` is renamed to `auth-eth`. The Bun webhook server moves
+  from `dstack/kms/auth-eth-bun` into `dstack/kms/auth-eth`, next to the
+  contracts. New releases are tagged `kms-auth-eth-v*` and published as
+  `ghcr.io/dstack-tee/dstack-kms-auth-eth`; images already published as
+  `ghcr.io/dstack-tee/dstack-kms-auth-eth-bun` remain available. Update image
+  references and source paths in deployments.
+- **Breaking:** DstackKms: reverts with custom errors such as
+  `UnknownRootEpoch()` instead of revert strings, to stay under the EIP-170
+  size limit. This includes `registerApp`, `setAppImplementation` and
+  `deployAndRegisterApp`, whose v0.6.0 strings (`Invalid app ID`, `Invalid
+  implementation address`, `DstackApp implementation not set`, `Invalid owner
+  address`) become `InvalidAppId()`, `InvalidImplementationAddress()`,
+  `AppImplementationNotSet()` and `InvalidOwnerAddress()`; tooling that
+  matches the strings must decode the errors. Authorization rejection reasons
+  are unchanged.
+
+### Removed
+
+- DstackKms: the epoch-less `addOsImageHash`, `removeOsImageHash`,
+  `addKmsAggregatedMr`, `removeKmsAggregatedMr`, `addKmsDevice` and
+  `removeKmsDevice`. Use the `*AtEpochs` forms; before any rotation,
+  `addOsImageHashAtEpochs(0, 0, hash)` is the old call.
+- **Breaking:** DstackApp: the epoch-less `addComposeHash`, `removeComposeHash`,
+  `addDevice` and `removeDevice`, and with them
+  `IAppAuthBasicManagement`: an upgraded app no longer reports interface ID
+  `0x8fd37527`, and calls to those functions revert. Use the `*AtEpoch` or
+  `*AtEpochs` forms (`IAppEpochManagement`); at app epoch 0,
+  `addComposeHashAtEpoch(0, hash)` is the old call.
+- DstackKms: `setKmsInfo`, `setKmsQuote` and `setKmsEventlog`. Root keys are
+  set with `registerRootEpoch`, and each epoch's attestation lives at its
+  `evidenceUrl`.
+- KMS: the `auth-mock` webhook backend. For development, use the built-in
+  `[core.auth_api] type = "dev"`, which allows everything.
+- `auth-simple` (`dstack/kms/auth-simple`). Use `dstack-auth`, which reads the
+  same config file. Differences: the TCB status and advisories are not checked
+  unless `allowedTcbStatuses` / `allowedAdvisoryIds` are set (auth-simple
+  defaulted to `["UpToDate"]` and `[]`); `/authorize*` requires
+  `kmsContractAddr`; KMS requests are not matched against `osImages`; the
+  config path and port are `--config` / `--port` flags instead of
+  `AUTH_CONFIG_PATH` / `PORT`, and it binds to `127.0.0.1` by default. See
+  `docs/dstack-auth-operations.md#migrating-from-auth-simple`.
+- KMS: the Node `auth-eth` webhook server (`dstack/kms/auth-eth/src`) is
+  removed. Use the Bun server (formerly `auth-eth-bun`, now in the same
+  directory, see Changed), which serves the same webhook API and reads the
+  same environment variables, except that it binds all interfaces and ignores
+  `HOST`, and `PORT` defaults to 3000 from source (8000 in its image). The
+  `DstackKms`/`DstackApp` contracts, Foundry tests and deployment scripts stay
+  in `dstack/kms/auth-eth`. `kms/dstack-app/compose-dev.yaml` now builds
+  the Bun server.
+
+### Fixed
+
+- kms: onboarding with or without `source_token` verifies the source's
+  attestation on the connection that returns the root keys and checks local
+  policy before using them. Legacy sources requiring temp-CA-issued clients
+  must be upgraded.
+- ra-rpc: check the TLS handshake signature when CA verification is skipped;
+  `tls_no_check` is renamed to `tls_skip_ca_verification` (#1522).
+- vmm: write `.instance_info` atomically, so a failed write or power loss can no
+  longer drop the instance ID seed and lose the VM's disk key (#1553).
+- KMS, Gateway, Verifier, auth-eth images: set explicit file modes and
+  normalize timestamps so image digests no longer depend on the clone-time
+  umask (#1512).
+
+## [0.6.3] - 2026-11-01
+
+### Upgrade notes
+
+- **Upgrade every Gateway node before deploying the new guest image.** The
+  guest-agent external API now requires scoped access. Older Gateways cannot
+  authenticate health probes and drop new guests from rotation; mixed-version
+  clusters can also lose guest tokens during replication. See
+  [Guest Agent API access control](docs/guest-api-auth.md).
+- **New guest image.** Register the 0.6.3 `os_image_hash` on chain before
+  deploying it. The guest kernel, rootfs, and their measurements have changed.
+- **KMS always verifies the OS image hash.** The `[core.image] verify` option
+  has been removed; a leftover key is ignored (#1497).
+
+### Security
+
+- guest OS: disable automatic GPT partition discovery and host-supplied system
+  credentials on the measured kernel command line. Remove production systemd
+  generators that act on host-controlled, unmeasured input; pin the allowed
+  generator set and assert the hardening configuration during builds. Includes
+  the unreleased 0.6.2 fixes for GHSA-c79w-3x5w-gmm5.
+- guest-agent: gate every external API route by scopes granted through signed
+  Ed25519 JWTs or `[cvm.guest_agent_api].anonymous_scopes`. No scopes are
+  anonymous by default; app SDKs keep using the internal Unix socket. The
+  measured `public_logs`, `public_sysinfo`, and `public_tcbinfo` settings still
+  control what may leave the TEE (#1469).
+- KMS: always verify `os_image_hash`, including its policy and identity-event
+  bindings (#1497).
+- TPM: bound allocations and loops driven by TPM replies, reject undersized
+  response headers, and handle non-progressing handle enumeration (#1477,
+  #1481).
+- guest OS, service images, KMS auth backends, and SDK locks: update CA trust
+  stores and TLS dependencies for emSign distrust; remove the obsolete KMS
+  compose file that pinned vulnerable images (#1463–#1467, #1470, #1492).
+- guest OS: update the mkosi kernel to 6.18.59; update Rust and npm dependencies
+  for published security advisories (#1473, #1493–#1496, #1502).
+
+### Added
+
+- guest: `requirements.ephemeral_data_disk` starts every boot with an empty
+  data disk, formatted before app code runs (#1461).
+- guest OS: ship the kernel build tree under `/usr/src/linux-headers-<release>`
+  with `/lib/modules/<release>/build` pointing to it (#1501).
+- guest OS: enable transparent huge pages with the `madvise` default, read-only
+  file THP, opt-in Multi-Gen LRU and BBR, and deferred page initialization
+  (#1503, #1504).
+- guest OS: enable EROFS, ublk, and alternative streamed container-layer
+  backends (#1509).
+- KMS: publish the Bun-based auth-eth backend image (#1452).
+
+### Fixed
+
+- guest: keep verity volumes out of data-disk discovery, including volumes
+  created by older releases, and use distinct partition labels (#1459).
+- guest OS: update Sysbox to 0.7.1 and use idmapped overlay mounts so container
+  rootfs writes persist across restarts and failed starts do not corrupt
+  ownership (#1489).
+- SEV-SNP: coalesce concurrent endorsement-certificate fetches and return HTTP
+  503 for unavailable AMD endorsements rather than declaring quotes invalid
+  (#1484).
+- KMS: recover onboarding after repeated clicks or lost provisioning responses,
+  clear measurement cache entries by their actual filenames, and increase the
+  Bun auth webhook idle timeout (#1453, #1460, #1471).
+- guest-agent: saturate oversized log durations instead of overflowing (#1478).
+- vmm/verifier: measure guest NUMA nodes without PXB expanders; validate image
+  names before writing VM manifests (#1458, #1476).
+- gateway: require canonical port numbers in SNI; validate gateway WireGuard
+  fields before rendering configuration (#1451, #1472).
+- TDX: add read/write timeouts for QGS vsock requests (#1454).
+- Go SDK: match compose hashing for U+2028 and U+2029 (#1479).
+
+### Changed
+
+- vmm: enable the QMP socket by default for newly started CVMs; set
+  `qmp_socket = false` to opt out (#1450).
+- vmm: disable GPU `sanitize_on_attach` by default (#1455).
+- guest OS: decompress squashfs file data directly into the page cache using
+  per-CPU decompressors (#1506).
+- gateway: use a guest-issued, ten-year API token that remains valid while
+  registration is unavailable (#1499, #1500).
+- dependencies: update dcap-qvl to 0.7.0; build JS and Python SDK releases from
+  locked dependencies (#1480, #1498).
+
+## [0.6.1] - 2026-10-12
+
+dstack 0.6.1 is a security release. Upgrade the guest OS, KMS, and verifier.
+
+### Upgrade notes
+
+- **New guest image.** Register the 0.6.1 `os_image_hash` on chain before
+  deploying 0.6.1 images
+
+### Security
+
+- guest-agent: `/logs/<container_name>` rejects names that are not valid Docker
+  container names, so a crafted name can no longer reach a different Docker
+  API endpoint (#1442)
+- KMS and verifier: a request `vm_config` must match the attested copy, and a
+  config has one layout. On AMD SEV-SNP the competing copies let a `SignCert`
+  request pass authorization with one `os_image_hash` and obtain a certificate
+  claiming another (#1430)
+
+### Added
+
+- verifier: measure multi-node NUMA layouts of hugepage VMs through
+  `vm_config.numa_nodes`; the VMM orders guest NUMA nodes by host node and
+  records the memory QEMU actually allocates, so such VMs now verify (#1418)
+- verifier: `vm_config.extra_root_devices` describes root-bus devices that a
+  `qemu_path` wrapper appends, so their DSDT entries can be measured (#1424)
+- vmm: `passt` networking is back. Each passt runs as a sidecar of the VM
+  launcher and talks to QEMU over a socketpair; see
+  `docs/passt-networking.md` (#1422, #1423)
+- vmm: per-VM `annotations` for host-side tooling, stored in the VM manifest
+  and never passed to the guest or measured (#1419, #1421)
+
+### Changed
+
+- sdk/simulator: use the GHCR openssh installer image (#1417)
+- dependency updates: rustls 0.23.45 in the Rust SDK, hickory-resolver 0.26.2,
+  and npm packages in KMS auth-eth and the VMM UI (#1429, #1432, #1434, #1436,
+  #1438, #1439, #1440)
+
 ## [0.6.0] - 2026-09-28
 
 > [!IMPORTANT]
@@ -1655,7 +2591,8 @@ New contributors in this release:
 * @Leechael made their first contribution
 * @nanometerzhu made their first contribution
 * @h4x3rotab made their first contribution
-[unreleased]: https://github.com/Dstack-TEE/dstack/compare/v0.6.0..HEAD
+[unreleased]: https://github.com/Dstack-TEE/dstack/compare/v0.6.1..HEAD
+[0.6.1]: https://github.com/Dstack-TEE/dstack/compare/v0.6.0..v0.6.1
 [0.6.0]: https://github.com/Dstack-TEE/dstack/compare/v0.5.11..v0.6.0
 [0.5.5]: https://github.com/Dstack-TEE/dstack/compare/v0.5.4..v0.5.5
 [0.5.4]: https://github.com/Dstack-TEE/dstack/compare/v0.5.3..v0.5.4

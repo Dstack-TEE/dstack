@@ -32,6 +32,8 @@ fn key_provider_kind_byte(key_provider: KeyProviderKind) -> u8 {
         KeyProviderKind::Local => 1,
         KeyProviderKind::Kms => 2,
         KeyProviderKind::Tpm => 3,
+        KeyProviderKind::SevSnp => 4,
+        KeyProviderKind::TdxSeal => 5,
     }
 }
 
@@ -127,6 +129,10 @@ pub struct MrConfigV3 {
     /// field disables this check; an empty list requires no init scripts.
     #[serde(default, with = "crate::init_script_hashes::option")]
     pub init_script_hashes: Option<Vec<Vec<u8>>>,
+    /// Optional app key epoch pin. The guest requests the keys of this app
+    /// epoch from the KMS instead of the current one.
+    #[serde(default)]
+    pub app_epoch: Option<u32>,
 }
 
 impl MrConfigV3 {
@@ -147,11 +153,17 @@ impl MrConfigV3 {
             key_provider_id: (!key_provider_id.is_empty()).then_some(key_provider_id),
             instance_id: (!instance_id.is_empty()).then_some(instance_id),
             init_script_hashes: None,
+            app_epoch: None,
         }
     }
 
     pub fn with_init_script_hashes(mut self, init_script_hashes: Vec<Vec<u8>>) -> Self {
         self.init_script_hashes = Some(init_script_hashes);
+        self
+    }
+
+    pub fn with_app_epoch(mut self, app_epoch: Option<u32>) -> Self {
+        self.app_epoch = app_epoch;
         self
     }
 
@@ -194,18 +206,46 @@ impl MrConfigV3 {
     }
 
     pub fn key_provider_name(&self) -> &'static str {
-        match self.key_provider {
-            KeyProviderKind::None => "none",
-            KeyProviderKind::Local => "local-sgx",
-            KeyProviderKind::Kms => "kms",
-            KeyProviderKind::Tpm => "tpm",
-        }
+        self.key_provider.measurement_name()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sev_snp_provider_is_distinct_without_changing_legacy_codes() {
+        let providers = [
+            KeyProviderKind::None,
+            KeyProviderKind::Local,
+            KeyProviderKind::Kms,
+            KeyProviderKind::Tpm,
+            KeyProviderKind::SevSnp,
+            KeyProviderKind::TdxSeal,
+        ];
+        for (code, provider) in providers.into_iter().enumerate() {
+            assert_eq!(key_provider_kind_byte(provider), code as u8);
+        }
+        let snp = MrConfigV3::new(
+            vec![1; 20],
+            vec![2; 32],
+            None,
+            KeyProviderKind::SevSnp,
+            vec![],
+            vec![3; 20],
+        );
+        let mut other = snp.clone();
+        other.key_provider = KeyProviderKind::None;
+        assert_eq!(snp.key_provider_name(), "sev-snp");
+        let document = snp.to_canonical_json();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&document).unwrap()["key_provider"],
+            "sev-snp"
+        );
+        assert_eq!(MrConfigV3::from_document(&document).unwrap(), snp);
+        assert_ne!(snp.to_snp_host_data(), other.to_snp_host_data());
+    }
 
     #[test]
     fn mr_config_v3_hash_changes_with_app_identity() {
@@ -281,6 +321,26 @@ mod tests {
             ..config.clone()
         };
         assert_ne!(config.to_snp_host_data(), reordered.to_snp_host_data());
+        Ok(())
+    }
+
+    #[test]
+    fn mr_config_v3_binds_app_epoch() -> Result<(), Box<dyn Error>> {
+        let config = MrConfigV3::new(
+            vec![0x11; 20],
+            vec![0x22; 32],
+            None,
+            KeyProviderKind::Kms,
+            vec![0x33; 32],
+            vec![0x44; 20],
+        );
+        assert!(!config.to_canonical_json().contains("app_epoch"));
+        let pinned = config.clone().with_app_epoch(Some(0));
+        let document = pinned.to_canonical_json();
+
+        assert!(document.contains(r#""app_epoch":0"#));
+        assert_eq!(MrConfigV3::from_document(&document)?, pinned);
+        assert_ne!(config.to_snp_host_data(), pinned.to_snp_host_data());
         Ok(())
     }
 

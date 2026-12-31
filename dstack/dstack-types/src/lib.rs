@@ -14,6 +14,8 @@ use size_parser::human_size;
 /// infrastructure-provider initialization stages.
 pub const MAX_INIT_SCRIPTS: usize = 5;
 
+pub mod authorization;
+
 pub mod init_script_hashes {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_human_bytes::ByteBuf;
@@ -395,6 +397,10 @@ pub const DEFAULT_GPU_POLICY: &str = "{}";
 /// Path containing the complete output of the NVIDIA GPU attestation command.
 pub const GPU_ATTESTATION_OUTPUT: &str = "/run/nvidia-gpu-attestation/attestation.out";
 
+/// Path of the PPCIe boot record, which wraps the GPU and NVSwitch outputs of
+/// that command. Only present after a PPCIe launch.
+pub const PPCIE_ATTESTATION_OUTPUT: &str = "/run/nvidia-gpu-attestation/ppcie-attestation.out";
+
 /// Computes the SHA-256 digest of the JCS-canonicalized raw
 /// `requirements.gpu_policy` JSON value. An absent policy is equivalent to
 /// the default empty object.
@@ -421,16 +427,18 @@ pub struct GpuPolicy {
     /// array. It must define the boolean rule `data.policy.nv_match`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rego: Option<String>,
-    /// Permit NVIDIA DevTools mode. This defaults to false because DevTools
-    /// disables the GPU memory-confidentiality guarantees expected in
-    /// production.
+    /// Skip the NVML DevTools check. Defaults to false. A DevTools GPU still
+    /// fails attestation because DevTools changes its signed measurements.
     #[serde(default)]
     pub allow_devtools: bool,
     /// Permit claims whose GPU attestation debug status is `enabled`. Defaults
-    /// to false.
+    /// to false. No effect with current nvattest, which reports `disabled`
+    /// whenever `measres` is `success`.
     #[serde(default)]
     pub allow_debug: bool,
     /// Permit claims that do not assert GPU secure boot. Defaults to false.
+    /// No effect with current nvattest, which asserts it whenever `measres`
+    /// is `success`.
     #[serde(default)]
     pub allow_insecure_boot: bool,
 }
@@ -447,6 +455,22 @@ impl GpuPolicy {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
+}
+
+/// Host-reported GPU state, as `dstack-gpu state` reports it to
+/// `dstack-util setup`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GpuState {
+    /// Whether the system runs in multi-GPU Protected PCIe mode.
+    pub ppcie: bool,
+    pub devices: Vec<GpuDeviceState>,
+}
+
+/// Confidential-computing state of one GPU.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct GpuDeviceState {
+    pub cc_enabled: bool,
+    pub devtools: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -477,11 +501,11 @@ pub struct Requirements {
     /// field is parsed and measured as the default empty policy `{}`.
     ///
     /// Its original JSON value is JCS-canonicalized and its SHA-256 digest is
-    /// emitted as the `gpu-policy-hash` launch event immediately after
-    /// `compose-hash`. When the field is absent, `{}` is measured. An explicitly
-    /// present default-valued field remains part of the raw measurement.
-    /// Rego receives an empty claims array when no GPU attestation is produced,
-    /// allowing applications to enforce an expected GPU count.
+    /// emitted as the `gpu-policy-hash` launch event, right after `compose-hash`
+    /// and any `init-script-hash` events. When the field is absent, `{}` is
+    /// measured. An explicitly present default-valued field remains part of the raw
+    /// measurement. Rego receives an empty claims array when no GPU attestation is
+    /// produced, allowing applications to enforce an expected GPU count.
     #[serde(default, skip_serializing_if = "GpuPolicy::is_default")]
     pub gpu_policy: GpuPolicy,
     /// Whether the gateway should gate this app's traffic on its health, i.e.
@@ -533,6 +557,16 @@ pub struct Requirements {
     /// on chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_status_file: Option<String>,
+    /// Start every boot with an empty data disk. The guest formats the data
+    /// disk before any app code runs, discarding what earlier boots left on it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral_data_disk: bool,
+    /// Let the guest re-key a data disk left at older KMS key epochs instead
+    /// of refusing to boot on it. Strongly discouraged: re-keying keeps the
+    /// volume key, which the old root and any copy of the old LUKS header
+    /// reveal, so whoever holds them can read and modify the disk for good.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unsafe_allow_disk_migration: bool,
 }
 
 impl Requirements {
@@ -543,6 +577,8 @@ impl Requirements {
             && self.gpu_policy.is_default()
             && !self.health_check
             && self.health_status_file.is_none()
+            && !self.ephemeral_data_disk
+            && !self.unsafe_allow_disk_migration
     }
 }
 
@@ -562,9 +598,9 @@ impl Requirements {
 ///   treat as a line break. That is the log-forging that stripping `\n` was
 ///   meant to prevent.
 /// - The bidirectional formatting characters (`U+202A`..`U+202E`,
-///   `U+2066`..`U+2069`, `U+200E`, `U+200F`) and `U+FEFF`. `U+202E` reverses
-///   the rendering of everything after it, so an attacker controls how the
-///   rest of the line reads in a terminal without controlling its bytes.
+///   `U+2066`..`U+2069`, `U+200E`, `U+200F`, `U+061C`) and `U+FEFF`. `U+202E`
+///   reverses the rendering of everything after it, so an attacker controls how
+///   the rest of the line reads in a terminal without controlling its bytes.
 ///
 /// Truncation is by bytes, and it says so when it happens: a bound that
 /// silently cuts a reason is worse than a short one, because the reader cannot
@@ -595,6 +631,7 @@ fn is_unsafe_to_log(ch: char) -> bool {
             ch,
             '\u{2028}'
                 | '\u{2029}'
+                | '\u{061C}'
                 | '\u{200E}'
                 | '\u{200F}'
                 | '\u{202A}'..='\u{202E}'
@@ -758,9 +795,36 @@ pub enum KeyProviderKind {
     Kms,
     Local,
     Tpm,
+    #[serde(rename = "sev-snp")]
+    SevSnp,
+    #[serde(rename = "tdx-seal")]
+    TdxSeal,
+}
+
+/// Instance identity shared by the VMM and guest.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct InstanceInfo {
+    #[serde(default, with = "hex_bytes")]
+    pub instance_id_seed: Vec<u8>,
+    #[serde(default, with = "hex_bytes")]
+    pub instance_id: Vec<u8>,
+    #[serde(default, with = "hex_bytes")]
+    pub app_id: Vec<u8>,
 }
 
 impl KeyProviderKind {
+    /// Stable name used in measurements and key-provider events.
+    pub fn measurement_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Local => "local-sgx",
+            Self::Kms => "kms",
+            Self::Tpm => "tpm",
+            Self::SevSnp => "sev-snp",
+            Self::TdxSeal => "tdx-seal",
+        }
+    }
+
     pub fn is_none(&self) -> bool {
         matches!(self, KeyProviderKind::None)
     }
@@ -799,6 +863,18 @@ impl AppCompose {
 
     pub fn kms_enabled(&self) -> bool {
         self.key_provider().is_kms()
+    }
+
+    pub fn ephemeral_data_disk(&self) -> bool {
+        self.requirements
+            .as_ref()
+            .is_some_and(|requirements| requirements.ephemeral_data_disk)
+    }
+
+    pub fn unsafe_allow_disk_migration(&self) -> bool {
+        self.requirements
+            .as_ref()
+            .is_some_and(|requirements| requirements.unsafe_allow_disk_migration)
     }
 
     pub fn key_provider(&self) -> KeyProviderKind {
@@ -1243,8 +1319,49 @@ pub struct SysConfig {
     /// string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mr_config: Option<String>,
+    /// Access control for the guest agent's external listener. Absent means
+    /// nothing anonymous and no external issuers.
+    ///
+    /// Host-supplied, and deliberately not measured: it decides who may *ask*
+    /// the agent. Whether logs, sysinfo and the app-compose document are served
+    /// at all stays with the measured `public_logs`/`public_sysinfo`/
+    /// `public_tcbinfo` switches in app-compose, which a token here cannot widen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_agent_api: Option<GuestAgentApiConfig>,
+    /// Launch ticket the guest presents to the KMS, which checks its hash
+    /// against the app's on-chain allowlist before releasing keys. A secret
+    /// the host holds: unlike `vm_config`, it is never embedded in an
+    /// attestation or returned by the guest agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_ticket: Option<String>,
     // JSON serialized VmConfig
     pub vm_config: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GuestAgentApiConfig {
+    /// Scopes granted to a caller that presents no token.
+    ///
+    /// Empty by default: an app that wants its dashboard on the internet has
+    /// to say so, in `vmm.toml` or in the guest's sys-config. What a host is
+    /// expected to open is spelled out in the sample `vmm.toml` rather than
+    /// here, so the shipped default stays visible where an operator sets it.
+    #[serde(default)]
+    pub anonymous_scopes: Vec<String>,
+    /// Issuers other than the app's own root key.
+    #[serde(default)]
+    pub external_issuers: Vec<ExternalJwtIssuer>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalJwtIssuer {
+    /// The exact `iss` claim tokens from this issuer must carry.
+    pub name: String,
+    /// Hex-encoded Ed25519 public keys. More than one so a key can be rotated
+    /// without a flag day.
+    pub public_keys: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -1427,16 +1544,19 @@ fn is_false(value: &bool) -> bool {
 /// node order.
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NumaNodeConfig {
-    /// Bus number of the node's `pxb-pcie` expander (its `bus_nr`).
-    pub pxb_bus: u8,
+    /// Bus number of the node's `pxb-pcie` expander (its `bus_nr`). Either
+    /// every node has one or none does, leaving all devices on the root bus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pxb_bus: Option<u8>,
 }
 
 /// A device a host QEMU wrapper appends to the root PCIe bus.
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RootBusDevice {
-    /// Any single-function device other than a PCIe root port.
+    /// Any other single-function device, an empty PCIe root port included.
     Endpoint,
+    /// A PCIe root port with a device behind it.
     RootPort,
 }
 
@@ -1449,6 +1569,11 @@ pub struct VmConfig {
     #[serde(default)]
     pub memory_size: u64,
     // https://github.com/intel-staging/qemu-tdx/issues/1
+    /// Order in which QEMU adds and measures the firmware pages, which MRTD
+    /// depends on. The name says the opposite of what the value means and is kept
+    /// for compatibility: `true` is the two-pass order of Canonical's TDX builds of
+    /// QEMU 8.2 and 9.0, `false` the single-pass order of QEMU 9.1 and later. Unset
+    /// follows `qemu_version`, and is the single-pass order if that is unset too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qemu_single_pass_add_pages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1499,8 +1624,9 @@ pub struct VmConfig {
     pub hotplug_off: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// If true, shared files are provided via a second virtual disk (hd2)
-    /// If false (default), shared files are provided via 9p virtfs
+    /// How the host shares files with the guest: `9p` (virtfs), or `vhd` or
+    /// `vvfat` (a second virtual disk). Empty in configs that predate the
+    /// field, when it was always `9p`.
     #[serde(default)]
     pub host_share_mode: String,
     /// OVMF measurement layout declared by the OS image. When present, verifiers
@@ -2350,6 +2476,8 @@ pub struct AppKeys {
     pub disk_crypt_key: Vec<u8>,
     #[serde(with = "hex_bytes", default)]
     pub env_crypt_key: Vec<u8>,
+    #[serde(with = "hex_bytes", default)]
+    pub sealed_env_key: Vec<u8>,
     #[serde(with = "hex_bytes")]
     pub k256_key: Vec<u8>,
     #[serde(with = "hex_bytes")]
@@ -2357,6 +2485,24 @@ pub struct AppKeys {
     pub gateway_app_id: String,
     pub ca_cert: String,
     pub key_provider: KeyProvider,
+}
+
+impl AppKeys {
+    pub fn app_epoch(&self) -> u32 {
+        match self.key_provider {
+            KeyProvider::Kms { app_epoch, .. } => app_epoch,
+            _ => 0,
+        }
+    }
+
+    /// KMS root epoch the keys were derived from; 0 for other key providers,
+    /// which have a single root.
+    pub fn root_epoch(&self) -> u32 {
+        match self.key_provider {
+            KeyProvider::Kms { root_epoch, .. } => root_epoch,
+            _ => 0,
+        }
+    }
 }
 
 /// Maximum length of a framed message exchanged with the local key provider.
@@ -2377,12 +2523,21 @@ pub enum KeyProvider {
         #[serde(with = "hex_bytes")]
         pubkey: Vec<u8>,
     },
+    SevSnp {
+        key: String,
+    },
+    TdxSeal {
+        key: String,
+    },
     Kms {
         url: String,
         #[serde(with = "hex_bytes")]
         pubkey: Vec<u8>,
-        tmp_ca_key: String,
-        tmp_ca_cert: String,
+        /// KMS root key epoch the keys were derived from.
+        #[serde(default)]
+        root_epoch: u32,
+        #[serde(default)]
+        app_epoch: u32,
     },
 }
 
@@ -2392,6 +2547,8 @@ impl KeyProvider {
             KeyProvider::None { .. } => KeyProviderKind::None,
             KeyProvider::Local { .. } => KeyProviderKind::Local,
             KeyProvider::Tpm { .. } => KeyProviderKind::Tpm,
+            KeyProvider::SevSnp { .. } => KeyProviderKind::SevSnp,
+            KeyProvider::TdxSeal { .. } => KeyProviderKind::TdxSeal,
             KeyProvider::Kms { .. } => KeyProviderKind::Kms,
         }
     }
@@ -2404,11 +2561,14 @@ impl KeyProvider {
     ///   (from a TPM-sealed seed) and must not be treated as a stable provider id
     ///   or measured as one. Mode is already carried by [`Self::kind`].
     /// - None: empty
+    /// - SNP, TDX seal: empty; the fixed hardware policy is identified by the
+    ///   provider kind
     pub fn id(&self) -> &[u8] {
         match self {
             KeyProvider::None { .. } => &[],
             KeyProvider::Local { mr, .. } => mr,
             KeyProvider::Tpm { .. } => &[],
+            KeyProvider::SevSnp { .. } | KeyProvider::TdxSeal { .. } => &[],
             KeyProvider::Kms { pubkey, .. } => pubkey,
         }
     }
@@ -2431,6 +2591,78 @@ mod key_provider_tests {
     use super::*;
 
     #[test]
+    fn sev_snp_provider_has_no_instance_dependent_id() {
+        let provider: KeyProvider =
+            serde_json::from_str(r#"{"SevSnp":{"key":"test-only"}}"#).unwrap();
+        assert_eq!(provider.kind(), KeyProviderKind::SevSnp);
+        assert!(provider.id().is_empty());
+        assert_eq!(
+            serde_json::to_string(&provider.kind()).unwrap(),
+            r#""sev-snp""#
+        );
+        assert_eq!(provider.kind().measurement_name(), "sev-snp");
+        for obsolete_name in ["snp", "sev_snp"] {
+            assert!(
+                serde_json::from_value::<KeyProviderKind>(serde_json::json!(obsolete_name))
+                    .is_err()
+            );
+        }
+        let compose: AppCompose = serde_json::from_value(serde_json::json!({
+            "name": "snp-test", "runner": "docker-compose", "manifest_version": "3", "docker_compose_file": "", "key_provider": "sev-snp"
+        }))
+        .unwrap();
+        assert_eq!(compose.key_provider(), KeyProviderKind::SevSnp);
+        assert!(!compose.kms_enabled());
+    }
+
+    #[test]
+    fn legacy_instance_metadata_encoding_is_unchanged() {
+        let raw = r#"{"instance_id_seed":"0102","instance_id":"03","app_id":"04"}"#;
+        let info: InstanceInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(info.instance_id_seed, [1, 2]);
+        assert_eq!(serde_json::to_string(&info).unwrap(), raw);
+        let with_legacy_sealing = format!(
+            r#"{{"instance_id_seed":"0102","instance_id":"03","app_id":"04","snp_sealing":{{"version":1,"tcb_version":"257"}},"tdx_sealing":{{"version":1,"cpusvn":"{}","tee_tcb_svn":"{}"}}}}"#,
+            "08".repeat(16),
+            "09".repeat(16),
+        );
+        let migrated: InstanceInfo = serde_json::from_str(&with_legacy_sealing).unwrap();
+        assert_eq!(serde_json::to_string(&migrated).unwrap(), raw);
+        let empty: InstanceInfo = serde_json::from_str("{}").unwrap();
+        assert!(empty.app_id.is_empty());
+    }
+
+    #[test]
+    fn tdx_seal_provider_encoding() {
+        let compose: AppCompose = serde_json::from_value(serde_json::json!({
+            "name": "tdx-seal-test", "runner": "docker-compose", "manifest_version": "3", "docker_compose_file": "", "key_provider": "tdx-seal"
+        }))
+        .unwrap();
+        assert_eq!(compose.key_provider(), KeyProviderKind::TdxSeal);
+        assert_eq!(compose.key_provider().measurement_name(), "tdx-seal");
+    }
+
+    #[test]
+    fn legacy_kms_provider_drops_temp_ca_material_when_reserialized() {
+        let provider: KeyProvider = serde_json::from_value(serde_json::json!({
+            "Kms": {
+                "url": "https://kms.example/prpc",
+                "pubkey": "abcd",
+                "tmp_ca_key": "obsolete test key",
+                "tmp_ca_cert": "obsolete test certificate"
+            }
+        }))
+        .unwrap();
+        assert_eq!(provider.id(), &[0xab, 0xcd]);
+        assert_eq!(
+            serde_json::to_value(provider).unwrap(),
+            serde_json::json!({
+                "Kms": { "url": "https://kms.example/prpc", "pubkey": "abcd", "root_epoch": 0, "app_epoch": 0 }
+            })
+        );
+    }
+
+    #[test]
     fn tpm_key_provider_id_is_empty() {
         let tpm = KeyProvider::Tpm {
             key: "dummy".into(),
@@ -2442,10 +2674,10 @@ mod key_provider_tests {
         assert_eq!(tpm.kind(), KeyProviderKind::Tpm);
 
         let kms = KeyProvider::Kms {
+            app_epoch: 0,
             url: "https://kms.example".into(),
             pubkey: vec![0xab; 32],
-            tmp_ca_key: String::new(),
-            tmp_ca_cert: String::new(),
+            root_epoch: 0,
         };
         assert_eq!(kms.id(), &[0xab; 32]);
     }
@@ -2477,6 +2709,7 @@ pub struct ImageInfo {
 }
 
 pub mod mr_config;
+pub mod root_epoch;
 pub mod sha256sum;
 pub mod shared_filenames;
 pub mod version;
@@ -2657,6 +2890,26 @@ mod vm_config_device_count_tests {
     }
 
     #[test]
+    fn numa_nodes_keep_their_legacy_serialization() {
+        let mut json = legacy_json();
+        json["numa_nodes"] = serde_json::json!([{ "pxb_bus": 5 }, { "pxb_bus": 10 }]);
+        let cfg: VmConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(cfg.numa_nodes[1].pxb_bus, Some(10));
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["numa_nodes"],
+            json["numa_nodes"]
+        );
+
+        json["numa_nodes"] = serde_json::json!([{}, {}]);
+        let cfg: VmConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(cfg.numa_nodes[0].pxb_bus, None);
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["numa_nodes"],
+            json["numa_nodes"]
+        );
+    }
+
+    #[test]
     fn swtpm_is_serialized_only_when_enabled() {
         let mut cfg: VmConfig = serde_json::from_value(legacy_json()).unwrap();
         let serialized = serde_json::to_value(&cfg).unwrap();
@@ -2697,7 +2950,9 @@ mod log_sanitize_tests {
     /// what a reader sees without controlling the bytes.
     #[test]
     fn strips_bidi_overrides() {
-        for bidi in ['\u{202E}', '\u{202A}', '\u{2066}', '\u{200F}', '\u{FEFF}'] {
+        for bidi in [
+            '\u{202E}', '\u{202A}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{FEFF}',
+        ] {
             let out = sanitize_for_log(&format!("web{bidi}txet"), 512);
             assert!(!out.contains(bidi), "{bidi:?} survived: {out:?}");
         }

@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
+
+import pytest
 
 from dstack_sdk.get_compose_hash import AppCompose
 from dstack_sdk.get_compose_hash import DockerConfig
@@ -289,6 +292,21 @@ def test_health_check_off_hashes_as_if_it_were_absent():
     assert get_compose_hash(absent) == get_compose_hash(disabled)
 
 
+def test_ephemeral_data_disk_off_hashes_as_if_it_were_absent():
+    """The guest's Rust types skip a false `ephemeral_data_disk`."""
+    from dstack_sdk.get_compose_hash import Requirements
+
+    absent = AppCompose(
+        runner="docker-compose", requirements=Requirements(launch_token_hash="ff00")
+    )
+    disabled = AppCompose(
+        runner="docker-compose",
+        requirements=Requirements(launch_token_hash="ff00", ephemeral_data_disk=False),
+    )
+
+    assert get_compose_hash(absent) == get_compose_hash(disabled)
+
+
 def test_health_status_file_is_part_of_the_hash():
     """`health_status_file` selects the verdict source, so it is not cosmetic."""
     from dstack_sdk.get_compose_hash import Requirements
@@ -407,6 +425,23 @@ def test_an_unknown_requirement_still_reaches_the_hash():
     )
 
     assert get_compose_hash(plain) != get_compose_hash(future)
+
+
+def test_cross_language_compose_hash_fixture():
+    path = Path(__file__).resolve().parents[2] / "tests" / "compose-hash-fixture.json"
+    fixture = json.loads(path.read_text())
+    for case in fixture["cases"]:
+        assert (
+            get_compose_hash(
+                case["app_compose"], normalize=case.get("normalize", False)
+            )
+            == case["sha256"]
+        ), case["name"]
+
+
+def test_missing_runner_is_a_value_error():
+    with pytest.raises(ValueError, match="runner"):
+        get_compose_hash({})
 
 
 def test_hashing_a_dict_does_not_consume_it():

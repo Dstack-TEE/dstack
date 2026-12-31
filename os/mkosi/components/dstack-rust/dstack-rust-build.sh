@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 DEST=${1:?staging tree required}
 DEST=$(realpath -m "$DEST")
-FLAVOR=${2:-prod}
+: "${DSTACK_TEE_SIMULATOR:?}"
 install -d "$DEST/usr/bin" "$DEST/usr/lib/systemd/system" \
   "$DEST/etc/systemd/journald.conf.d" "$DEST/etc/systemd/resolved.conf.d" \
   "$DEST/usr/lib/systemd/system/docker.service.d" \
@@ -21,7 +21,7 @@ install -m0644 "$ROOT/os/common/rootfs/"*.service \
 install -m0644 "$ROOT/os/common/rootfs/journald.conf" "$DEST/etc/systemd/journald.conf.d/dstack.conf"
 install -m0644 "$ROOT/os/common/rootfs/llmnr.conf" "$DEST/etc/systemd/resolved.conf.d/dstack.conf"
 install -m0644 "$ROOT/os/common/rootfs/tdx-attest.conf" "$DEST/etc/"
-install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/chrony/files/chrony.conf" \
+install -Dm0644 "$ROOT/os/common/rootfs/chrony.conf" \
   "$DEST/etc/chrony/chrony.conf"
 install -m0644 "$ROOT/os/common/rootfs/sysctl.d/99-dstack.conf" "$DEST/etc/sysctl.d/"
 # Vendor drop-ins go beside the units, not into the operator's /etc layer.
@@ -70,20 +70,26 @@ if [[ ${DSTACK_SKIP_RUST:-0} != 1 ]]; then
   # hosts with different CPU counts while retaining parallel crate builds.
   export RUSTFLAGS="${RUSTFLAGS:-} $target_remap $home_remap --remap-path-prefix=$ROOT=/usr/src/dstack --remap-path-prefix=$build_root=/usr/src/dstack-build -C codegen-units=1 -C strip=debuginfo"
   cargo build --locked --release --manifest-path "$ROOT/dstack/Cargo.toml" \
-    -p dstack-guest-agent -p dstack-util -p dstack-volume
+    -p dstack-guest-agent -p dstack-gpu -p dstack-volume
   install -m0755 "$CARGO_TARGET_DIR/release/dstack-guest-agent" \
-    "$CARGO_TARGET_DIR/release/dstack-util" \
+    "$CARGO_TARGET_DIR/release/dstack-gpu" \
     "$CARGO_TARGET_DIR/release/dstack-volume" "$DEST/usr/bin/"
-  if [[ $FLAVOR == dev ]]; then
+  # Static, so that it also runs outside the rootfs, e.g. bind-mounted into a
+  # container with another libc.
+  cargo build --locked --release --manifest-path "$ROOT/dstack/Cargo.toml" \
+    --target x86_64-unknown-linux-musl -p dstack-util
+  install -m0755 "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/dstack-util" \
+    "$DEST/usr/bin/"
+  if [[ $DSTACK_TEE_SIMULATOR == true ]]; then
     cargo build --locked --release --manifest-path "$ROOT/dstack/Cargo.toml" \
       -p dstack-tee-simulator
     install -m0755 "$CARGO_TARGET_DIR/release/dstack-tee-simulator" "$DEST/usr/bin/"
-    install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-tee-simulator/files/dstack-tee-simulator.service" \
+    install -Dm0644 "$ROOT/os/common/rootfs/tee-simulator/dstack-tee-simulator.service" \
       "$DEST/usr/lib/systemd/system/dstack-tee-simulator.service"
-    # meta-dstack installs this as a dstack-prepare.service drop-in. Anywhere
-    # else systemd never reads it and dstack-prepare loses its ordering against
+    # This must be a dstack-prepare.service drop-in. Anywhere else systemd
+    # never reads it and dstack-prepare loses its ordering against
     # the simulator that has to publish the TEE ABI first.
-    install -Dm0644 "$ROOT/os/yocto/layers/meta-dstack/recipes-core/dstack-tee-simulator/files/tee-simulator.conf" \
+    install -Dm0644 "$ROOT/os/common/rootfs/tee-simulator/tee-simulator.conf" \
       "$DEST/usr/lib/systemd/system/dstack-prepare.service.d/tee-simulator.conf"
   fi
 fi

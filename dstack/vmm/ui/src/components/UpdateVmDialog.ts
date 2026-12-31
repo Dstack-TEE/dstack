@@ -26,6 +26,7 @@ const UpdateVmDialogComponent = {
     defaultModeTunable: { type: Boolean, default: false },
     defaultVhostOn: { type: Boolean, default: false },
     kmsEnabled: { type: Boolean, required: true },
+    appEpochPinSupported: { type: Boolean, required: true },
     composeHashPreview: { type: String, required: true },
   },
   methods: {
@@ -257,6 +258,17 @@ const UpdateVmDialogComponent = {
         <div class="form-group">
           <label for="upgradeUserConfig">User Config</label>
           <textarea id="upgradeUserConfig" v-model="dialog.user_config" placeholder="Optional: User config to be put at /dstack/.user-config in the CVM"></textarea>
+        </div>
+
+        <div class="form-group">
+          <label for="upgradeLaunchTicket">Launch Ticket</label>
+          <input id="upgradeLaunchTicket" type="password" autocomplete="off" v-model="dialog.launch_ticket"
+            :placeholder="dialog.vm?.launch_ticket_hash ? 'Current: ' + dialog.vm.launch_ticket_hash + '; leave empty to keep it' : 'Optional: set a launch ticket'">
+        </div>
+
+        <div v-if="kmsEnabled && appEpochPinSupported" class="form-group">
+          <label for="upgradeAppEpoch">App Epoch</label>
+          <input id="upgradeAppEpoch" type="text" inputmode="numeric" v-model="dialog.app_epoch" placeholder="Optional: pin the app key epoch; empty uses the current one">
         </div>
 
         <div class="dialog-footer">

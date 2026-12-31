@@ -232,7 +232,7 @@ echo "$RESPONSE" | jq -r '.tcb_info' | jq .
 | `rtmr1` | Kernel measurement — set by OVMF when loading bzImage |
 | `rtmr2` | Cmdline/initrd measurement — set by OVMF |
 | `rtmr3` | Application runtime measurement — set by tappd |
-| `compose_hash` | SHA-256 of the docker compose configuration |
+| `compose_hash` | SHA-256 of `app-compose.json` |
 | `os_image_hash` | SHA-256 of the guest OS image |
 | `event_log` | Array of detailed events for RTMR3 replay verification |
 
@@ -314,6 +314,7 @@ In the output, look for the **X509v3 extensions** section. You'll see custom ext
 | `1.3.6.1.4.1.62397.1.2` | Event Log | Detailed event log for RTMR3 replay verification |
 | `1.3.6.1.4.1.62397.1.3` | App ID / Compose Hash | Application identity and configuration hash |
 | `1.3.6.1.4.1.62397.1.4` | Custom Claims | Optional application-defined claims |
+| `1.3.6.1.4.1.62397.1.10` | App Epoch | App key epoch the KMS signed under, as an OCTET STRING holding a 4-byte big-endian integer |
 
 ### Verify the certificate chain
 
@@ -458,6 +459,9 @@ Each event in the log has these fields:
 | `event` | Human-readable event name |
 | `event_payload` | Hex-encoded payload data |
 
+> [!WARNING]
+> Replaying the log's self-reported `digest` field alone does **not** bind `event` or `event_payload` to `RTMR3`. Recompute each runtime event's SHA-384 digest from its type, name, and payload and read boot claims before `system-ready` (first match) — or submit the attestation to `dstack-verifier` and use `details.app_info`.
+
 ### Decode and verify known events
 
 For this TDX flow, the event log records everything that was measured into RTMR3 during boot:
@@ -482,15 +486,16 @@ These are the standard events you'll see in the log:
 | Event | Description | What to verify |
 |-------|-------------|----------------|
 | `system-preparing` | System initialization marker | Always present |
-| `app-id` | Application identifier | Should match your app name |
-| `compose-hash` | SHA-256 of docker compose config | Should match `tcb_info.compose_hash` |
+| `app-id` | Application ID (20 bytes) | Should match your app ID |
+| `compose-hash` | SHA-256 of `app-compose.json` | Should match `tcb_info.compose_hash` |
 | `init-script-hash` | SHA-256 of one init script; repeated in configured order (maximum 5) | Should match the independently approved script bytes |
 | `gpu-policy-hash` | SHA-256 of the JCS-canonicalized GPU policy (default `{}`) | Should match the expected `requirements.gpu_policy` digest |
 | `instance-id` | Unique instance identifier | Should match `instance_id` from response |
 | `boot-mr-done` | Boot measurements complete | Marker event |
 | `os-image-hash` | Guest OS image hash | Should match `tcb_info.os_image_hash` |
 | `gpu-attestation` | Verified GPU state, aggregate `dbgstat`/`secboot`, and digest of the boot-time `nvattest` JSON | Required for an attested GPU launch; verify as described below |
-| `key-provider` | Key provider type | e.g., `kms` |
+| `key-provider` | JSON with the `name` and the hex `id` of the key provider | With a KMS, `name` is `kms` and `id` is its root CA public key |
+| `app-epoch` | KMS keys only: the app key epoch as a 4-byte big-endian integer | Should match the app epoch you expect |
 | `storage-fs` | Storage filesystem type | Storage configuration |
 | `storage-encrypted` | `1` when the data disk is LUKS-encrypted, `0` when it is not | `0` means the host can read the application's data at rest |
 | `system-ready` | System ready marker | Always present at end |
@@ -504,7 +509,8 @@ After replaying the log to the quote's RTMR3, decode the JSON payload of
 the boot-time GPU evidence bytes. Fetch those bytes by calling `/v1/Attest`
 with `include_boottime_gpu_evidence: true`: `AttestResponse.boottime_gpu_evidence`
 is a list of `GpuEvidenceBundle` (`{vendor, format, evidence}`); pick the one
-whose `format` is `nvidia-nvattest-boottime-json-v1`, hex-decode its `evidence`
+whose `format` is `nvidia-nvattest-boottime-json-v1`
+(`nvidia-nvattest-boottime-ppcie-json-v1` after a PPCIe launch), hex-decode its `evidence`
 field, and hash exactly those bytes — `SHA-256(hex_decode(bundle.evidence))`.
 Hash the decoded bytes as returned, not the JSON string and not a re-serialized
 form: the comparison is byte-exact, including any whitespace or trailing
@@ -518,14 +524,14 @@ bound to the TD, so they must not be used as remote evidence.
 
 ```bash
 # Extract compose-hash from event log and compare to tcb_info
-EVENT_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="compose-hash") | .event_payload' | xxd -r -p 2>/dev/null)
+EVENT_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="compose-hash") | .event_payload')
 TCB_COMPOSE_HASH=$(echo "$TCB_INFO" | jq -r '.compose_hash')
 
 echo "Event log compose-hash: $EVENT_COMPOSE_HASH"
 echo "TCB info compose_hash:  $TCB_COMPOSE_HASH"
 
 # Extract os-image-hash from event log
-EVENT_OS_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="os-image-hash") | .event_payload' | xxd -r -p 2>/dev/null)
+EVENT_OS_HASH=$(echo "$TCB_INFO" | jq -r '.event_log[] | select(.event=="os-image-hash") | .event_payload')
 TCB_OS_HASH=$(echo "$TCB_INFO" | jq -r '.os_image_hash')
 
 echo "Event log os-image-hash: $EVENT_OS_HASH"

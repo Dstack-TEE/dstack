@@ -1,7 +1,7 @@
 {
-  "reference": "os/yocto/layers/meta-dstack/recipes-core/images/dstack-rootfs.bb",
   "required_rootfs_paths": {
     "dstack-guest": [
+      "usr/bin/dstack-gpu",
       "usr/bin/dstack-guest-agent",
       "usr/bin/dstack-util",
       "usr/bin/dstack-volume"
@@ -18,7 +18,7 @@
       "usr/lib/systemd/system/containerd-stargz-grpc.service",
       "etc/docker/daemon.json"
     ],
-    "sysbox-0.6.7": [
+    "sysbox-0.7.2": [
       "usr/bin/sysbox-runc",
       "usr/bin/sysbox-fs",
       "usr/bin/sysbox-mgr",
@@ -54,9 +54,9 @@
       "usr/lib/x86_64-linux-gnu/libnvidia-container-go.so.1",
       "etc/nvidia-container-runtime/config.toml"
     ],
-    "nvattest-2026.06.09": [
+    "nvattest-2026.11.23": [
       "usr/bin/nvattest",
-      "usr/lib/libnvat.so.1",
+      "usr/lib/libnvat.so.2",
       "usr/share/nvattest/policies/allow_trust_outpost_ocsp.rego",
       "usr/lib/systemd/system/dstack-prepare.service.d/10-nvidia-gpu-ordering.conf"
     ],
@@ -98,6 +98,15 @@
     "usr/bin/vim.basic"
   ],
   "required_rootfs_globs": {
+    "kernel-headers": [
+      "usr/lib/modules/*/build/Module.symvers"
+    ],
+    "nvidia-headers": [
+      "usr/src/nvidia-595.91.07/kernel-open/common/inc/nv-gpu-info.h",
+      "usr/src/nvidia-595.91.07/src/common/sdk/nvidia/inc/nvos.h",
+      "usr/src/nvidia-595.91.07/src/nvidia/arch/nvalloc/unix/include/nv-kernel-rmapi-ops.h",
+      "usr/src/nvidia-595.91.07/kernel-open/Module.symvers"
+    ],
     "nvidia-firmware": [
       "usr/lib/firmware/nvidia/595.91.07/*"
     ],
@@ -113,6 +122,12 @@
   "required_kernel_config": [
     "CONFIG_ACPI_TABLE_UPGRADE=y",
     "CONFIG_SWIOTLB_DYNAMIC=y",
+    "CONFIG_TRANSPARENT_HUGEPAGE=y",
+    "CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y",
+    "CONFIG_READ_ONLY_THP_FOR_FS=y",
+    "CONFIG_LRU_GEN=y",
+    "CONFIG_TCP_CONG_BBR=y",
+    "CONFIG_DEFERRED_STRUCT_PAGE_INIT=y",
     "CONFIG_INTEL_TDX_GUEST=y",
     "CONFIG_TDX_GUEST_DRIVER=y",
     "CONFIG_AMD_MEM_ENCRYPT=y",
@@ -150,10 +165,10 @@
     "CONFIG_NET_ACT_POLICE=y",
     "CONFIG_CHECKPOINT_RESTORE=y",
     "CONFIG_MACVLAN=y",
-    "CONFIG_NETFILTER_XT_MATCH_COMMENT=m"
+    "CONFIG_NETFILTER_XT_MATCH_COMMENT=m",
+    "CONFIG_NETFILTER_XT_MATCH_MULTIPORT=m"
   ],
   "prod_forbidden_paths": [
-    "usr/lib/dstack/kernel-devel",
     "usr/bin/dstack-tee-simulator",
     "usr/bin/swtpm",
     "usr/lib/systemd/system/dstack-prepare.service.d/tee-simulator.conf",
@@ -166,11 +181,17 @@
     "usr/bin/login",
     "usr/bin/loginctl",
     "usr/sbin/agetty",
-    "usr/lib/systemd/system-generators/systemd-getty-generator",
     "usr/lib/systemd/system/getty@.service",
     "usr/lib/systemd/system/serial-getty@.service",
     "usr/lib/systemd/system/debug-shell.service",
     "usr/lib/systemd/system/systemd-logind.service"
+  ],
+  "prod_allowed_generators": [
+    "systemd-debug-generator",
+    "systemd-fstab-generator",
+    "systemd-run-generator",
+    "systemd-tpm2-generator",
+    "zfs-mount-generator"
   ],
   "required_ldconfig_entries": [
     "libnvidia-ml.so.1",

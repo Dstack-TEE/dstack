@@ -1,3 +1,0 @@
-define KFEATURE_DESCRIPTION "dstack TDX configuration"
-
-kconf non-hardware dstack-tdx.cfg

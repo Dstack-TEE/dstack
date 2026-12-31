@@ -63,12 +63,13 @@ When a CVM starts, it registers with one of the Gateways. The Gateway cluster au
 Production security configuration example:
 
 ```toml
-[core.debug]
-insecure_enable_debug_rpc = false  # Disable Debug port
+[listeners.debug]
+enabled = false  # Disable Debug port
 
-[core.admin]
+[listeners.admin]
 enabled = true
 address = "unix:/run/dstack/admin.sock"  # Use Unix Domain Socket
+proxy_protocol = false  # PROXY protocol needs TCP; required if [listeners.default] enables it
 ```
 
 ### Resource Sizing
@@ -164,6 +165,8 @@ This allows a simple deployment order:
 3. Gateway-2 fetches peers from gateway-1 and starts syncing
 4. Gateway-1 auto-discovers gateway-2 from the incoming sync request
 
+When you retire a node for good, call `RemoveNode` with its ID on the admin API of a remaining node. Until then the others keep trying to reach it, and keep every deleted record on disk as a tombstone.
+
 ### 2.5 Consistency Model and Operational Constraints
 
 WaveKV provides per-key, last-writer-wins eventual consistency. It does not
@@ -219,28 +222,31 @@ node loses its store while retaining its identity.
 gateway-1.toml:
 
 ```toml
+[listeners.default]
 log_level = "info"
+
+[listeners.guest]
 address = "0.0.0.0"
 port = 9012
 
-[tls]
+[listeners.guest.tls]
 key = "/var/lib/gateway/certs/gateway-rpc.key"
 certs = "/var/lib/gateway/certs/gateway-rpc.cert"
 
-[tls.mutual]
+[listeners.guest.tls.mutual]
 ca_certs = "/var/lib/gateway/certs/gateway-ca.cert"
 mandatory = false
 
 [core]
 rpc_domain = "rpc.gateway-1.demo.dstack.org"
 
-[core.admin]
+[listeners.admin]
 enabled = true
 port = 9016
 address = "0.0.0.0"
 
-[core.debug]
-insecure_enable_debug_rpc = true
+[listeners.debug]
+enabled = true
 port = 9015
 address = "0.0.0.0"
 
@@ -272,15 +278,18 @@ listen_port = 9014
 gateway-2.toml:
 
 ```toml
+[listeners.default]
 log_level = "info"
+
+[listeners.guest]
 address = "0.0.0.0"
 port = 9012
 
-[tls]
+[listeners.guest.tls]
 key = "/var/lib/gateway/certs/gateway-rpc.key"
 certs = "/var/lib/gateway/certs/gateway-rpc.cert"
 
-[tls.mutual]
+[listeners.guest.tls.mutual]
 ca_certs = "/var/lib/gateway/certs/gateway-ca.cert"
 mandatory = false
 
@@ -332,7 +341,7 @@ Important:
 
 ### 2.8 Verify Cluster Sync
 
-The admin API requires a bearer token (see `core.admin.auth_token` in `gateway.toml`,
+The admin API requires a bearer token (see `listeners.admin.auth_token` in `gateway.toml`,
 or the `ADMIN_API_TOKEN` env injected by `deploy-to-vmm.sh`). Export it once:
 
 ```bash
@@ -421,7 +430,7 @@ The `.env` file configures the deployment. Key variables:
 | `BOOTNODE_URL` | No | Another node's RPC URL for initial peer discovery |
 | `SUBNET_INDEX` | No | Subnet index (0-3), determines WG IP allocation. Default: 0 |
 | `NET_MODE` | No | `bridge` or `user` (default: `user`). In `user` mode, ports are explicitly forwarded from host to guest. In `bridge` mode, the CVM gets its own IP on the host bridge and all ports are directly accessible — no host port mapping needed, but the VMM must have a bridge interface configured (see [Networking Modes](#networking-modes)) |
-| `OS_IMAGE` | No | dstack OS image name. Default: `dstack-0.5.5` |
+| `OS_IMAGE` | No | dstack OS image name. Default: `dstack-0.5.16` |
 | `ACME_STAGING` | No | `yes` to use Let's Encrypt staging. Default: `no` |
 | `GATEWAY_IMAGE` | No | Docker image for the gateway container |
 | `RPC_DOMAIN` | No | RPC hostname for this node. Default: `gateway.<SRV_DOMAIN>` |
@@ -516,7 +525,7 @@ BOOTNODE_URL=https://gateway-2.example.com:19702
 EOF
 
 # Update and restart
-vmm-cli.py --url <vmm-url> update-env --env-file updated.env <vm-id>
+vmm-cli.py --url <vmm-url> update <vm-id> --env-file updated.env --kms-encrypt-url <kms-url>
 vmm-cli.py --url <vmm-url> stop <vm-id>
 vmm-cli.py --url <vmm-url> start <vm-id>
 ```

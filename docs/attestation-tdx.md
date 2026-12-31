@@ -29,7 +29,7 @@ The MR register values indicate the following:
 
 MRTD, RTMR0, RTMR1, and RTMR2 can be pre-calculated from the built image (given CPU+RAM specifications). Compare these with the verified quote's MRs to confirm correct base image code execution.
 
-RTMR3 differs as it contains runtime information like compose hash and instance id. Verify this by replaying the event log - if the calculated RTMR3 matches the quote's RTMR3, the event log information is valid. Then verify the compose hash, key provider, and other event log details match expectations.
+RTMR3 differs as it contains runtime information like compose hash and instance id. Verify this by replaying the event log — recomputing each runtime event's SHA-384 digest from its type, name, and payload rather than trusting the log's self-reported `digest` field, and taking system claims from the first matching entry before `system-ready` — or by submitting the evidence to `dstack-verifier` and reading `details.app_info`. Then verify the compose hash, key provider, and other event log details match expectations.
 
 After `compose-hash`, each configured init script produces an ordered
 `init-script-hash` event whose payload is the SHA-256 digest of the exact UTF-8
@@ -38,15 +38,15 @@ an infrastructure provider contribute initialization code approved by
 multiple parties and let each party verify its code independently without
 reconstructing the complete compose document.
 
-For a GPU launch, any `init-script-hash` events are followed by
-`gpu-policy-hash`. After successful NVIDIA attestation and policy evaluation,
-`gpu-attestation` follows `boot-mr-done` and precedes `key-provider`. The `gpu-policy-hash` payload is
+Every launch, with or without a GPU, then emits `gpu-policy-hash`. Its payload is
 `SHA-256(JCS(requirements.gpu_policy))`, using `{}` when the field is omitted.
+On a GPU launch, after successful NVIDIA attestation and policy evaluation,
+`gpu-attestation` follows `boot-mr-done` and precedes `key-provider`.
 The `gpu-attestation` payload is JSON containing the verified device count,
 CC/DevTools state, aggregate signed-claim `dbgstat` and `secboot`, and
 `evidence_sha256`.
 
-The guest-agent returns the complete `nvattest` record captured during boot from `/v1/Attest`, when the request sets `include_boottime_gpu_evidence`, so a verifier can fetch the quote and the GPU evidence in one round trip. `AttestResponse.boottime_gpu_evidence` is a list of `GpuEvidenceBundle` (`{vendor, format, evidence}`); the boot record is the bundle whose `vendor` is `nvidia` and whose `format` is `nvidia-nvattest-boottime-json-v1`, and its `evidence` is hex-encoded bytes that decode to the exact UTF-8 `nvattest` output. It is not trustworthy by itself. (`/v1/AttestGpu` runs a *fresh* attestation against a caller nonce and returns bundles tagged `nvidia-nvattest-collect-evidence-json-v1`, a deliberately distinct format that a boot-record verifier does not appraise; its result is not bound to the TD and must not be used as remote evidence; only the boot-time record below is.) After verifying the TDX quote and replaying the event log to RTMR3, hash the *decoded* bundle bytes — `SHA-256(hex_decode(bundle.evidence))`, never the JSON string as returned nor a re-serialized form — and require the result to equal the `gpu-attestation` event's `evidence_sha256`. See [GPU Security for AI Workloads](./security/security-model.md#gpu-security-for-ai-workloads) for the event schema, ordering, Rego example, and platform differences.
+The guest-agent returns the complete `nvattest` record captured during boot from `/v1/Attest`, when the request sets `include_boottime_gpu_evidence`, so a verifier can fetch the quote and the GPU evidence in one round trip. `AttestResponse.boottime_gpu_evidence` is a list of `GpuEvidenceBundle` (`{vendor, format, evidence}`); the boot record is the bundle whose `vendor` is `nvidia` and whose `format` is `nvidia-nvattest-boottime-json-v1`, and its `evidence` is hex-encoded bytes that decode to the exact UTF-8 `nvattest` output. After a PPCIe launch the `format` is `nvidia-nvattest-boottime-ppcie-json-v1` and the bytes are a JSON object wrapping the GPU and NVSwitch outputs. It is not trustworthy by itself. (`/v1/AttestGpu` runs a *fresh* attestation against a caller nonce and returns bundles tagged `nvidia-nvattest-collect-evidence-json-v1`, a deliberately distinct format that a boot-record verifier does not appraise; its result is not bound to the TD and must not be used as remote evidence; only the boot-time record below is.) After verifying the TDX quote and replaying the event log to RTMR3, hash the *decoded* bundle bytes — `SHA-256(hex_decode(bundle.evidence))`, never the JSON string as returned nor a re-serialized form — and require the result to equal the `gpu-attestation` event's `evidence_sha256`. See [GPU Security for AI Workloads](./security/security-model.md#gpu-security-for-ai-workloads) for the event schema, ordering, Rego example, and platform differences.
 
 ### 2.2. Determining expected MRs
 MRTD, RTMR0, RTMR1, and RTMR2 correspond to the image. dstack OS builds all related software from source.
@@ -89,4 +89,4 @@ To verify dstack App data trustworthiness:
 - Verify quote measurements:
     - Confirm MRTD, RTMR0, RTMR1, and RTMR2 match pre-calculated values.
     - Verify RTMR3 matches the event log replay result.
-    - Confirm event log details (compose hash, instance id, app id, rootfs hash, key provider) match expectations.
+    - Confirm event log details (compose hash, instance id, app id, key provider) match expectations.

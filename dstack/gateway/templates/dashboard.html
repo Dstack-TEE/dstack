@@ -489,8 +489,15 @@ SPDX-License-Identifier: Apache-2.0
         <tr>
             <td>kTLS Offload Failures</td>
             <td>{{ accel.ktls_offload_failed }}</td>
-            <td>Non-zero means connections are failing at the handover, not
-                merely running unaccelerated.</td>
+            <td>Non-zero means the handover is broken: the kernel refused an
+                established socket (served in userspace) or installing the keys
+                failed (connection dropped).</td>
+        </tr>
+        <tr>
+            <td>kTLS Offloads Declined</td>
+            <td>{{ accel.ktls_offload_declined }}</td>
+            <td>Clients that half-closed or reset before the handover, served
+                in userspace instead.</td>
         </tr>
         <tr>
             <td>Splice Engagements</td>

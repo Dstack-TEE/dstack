@@ -229,11 +229,10 @@ pub(crate) struct InstallOpts {
     #[arg(long)]
     pub(crate) no_kms: bool,
 
-    /// proceed even if the app OS image can't be pinned in the host allowlist
-    /// (for example, a missing digest on platforms that can still boot without
-    /// it) — apps may boot an unmeasured image and still get keys. not
-    /// recommended.
-    #[arg(long)]
+    /// Deprecated: KMS bootstrap attestation verification requires `digest.txt`.
+    /// Kept hidden so older scripts fail cleanly in preflight when a digest is
+    /// missing rather than with a clap argument error.
+    #[arg(long, hide = true)]
     pub(crate) allow_unpinned_image: bool,
 
     /// render + write configs only; do not start any process.

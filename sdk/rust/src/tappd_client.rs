@@ -3,14 +3,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::dstack_client_v0::BaseClient;
-use anyhow::{bail, Result};
+use crate::dstack_client_v0::{http_post, timed, unix_post, BaseClient};
+use anyhow::{bail, Context, Result};
 use hex::encode as hex_encode;
-use http_client_unix_domain_socket::{ClientUnix, Method};
-use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::env;
+use std::time::Duration;
 
 pub use dstack_sdk_types::tappd::*;
 
@@ -54,6 +53,8 @@ pub struct TappdClient {
     endpoint: String,
     /// The type of client (HTTP or Unix domain socket)
     client: TappdClientKind,
+    /// Upper bound for one request; `None` (the default) waits indefinitely.
+    timeout: Option<Duration>,
 }
 
 // Same as the v0 client: deprecating the type does not stop its own methods
@@ -76,7 +77,16 @@ impl TappdClient {
             base_url,
             endpoint,
             client,
+            timeout: None,
         }
+    }
+
+    /// Bound every request made by this client to `timeout`.
+    ///
+    /// Off by default, so existing callers keep their behaviour.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 
     async fn send_rpc_request<S: Serialize, D: DeserializeOwned>(
@@ -84,36 +94,14 @@ impl TappdClient {
         path: &str,
         payload: &S,
     ) -> anyhow::Result<D> {
-        match &self.client {
-            TappdClientKind::Http => {
-                let client = Client::new();
-                let url = format!(
-                    "{}/{}",
-                    self.base_url.trim_end_matches('/'),
-                    path.trim_start_matches('/')
-                );
-                let res = client
-                    .post(&url)
-                    .json(payload)
-                    .header("Content-Type", "application/json")
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                Ok(res.json().await?)
+        let body = timed(self.timeout, path, async {
+            match &self.client {
+                TappdClientKind::Http => http_post(&self.base_url, path, payload).await,
+                TappdClientKind::Unix => unix_post(&self.endpoint, path, payload).await,
             }
-            TappdClientKind::Unix => {
-                let mut unix_client = ClientUnix::try_new(&self.endpoint).await?;
-                let res = unix_client
-                    .send_request_json::<_, _, Value>(
-                        path,
-                        Method::POST,
-                        &[("Content-Type", "application/json")],
-                        Some(&payload),
-                    )
-                    .await?;
-                Ok(res.1)
-            }
-        }
+        })
+        .await?;
+        serde_json::from_slice(&body).context("failed to parse the response")
     }
 
     /// Derives a key from the Tappd service using the path as both path and subject

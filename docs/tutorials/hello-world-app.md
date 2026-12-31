@@ -202,7 +202,7 @@ export DSTACK_VMM_AUTH_PASSWORD=$(cat ~/.dstack/secrets/vmm-auth-token)
 |------|---------|
 | `--gateway` | Enable gateway integration — the CVM will register with the gateway and establish a WireGuard tunnel |
 | `--kms` | Enable KMS attestation — the CVM will contact KMS for TDX verification |
-| `--public-logs` | Allow log access via VMM API (useful for debugging) |
+| `--public-logs` | Let the guest agent serve container logs on port 8090, to callers with the `guest:logs` [scope](../guest-api-auth.md#scopes) (useful for debugging) |
 
 ### Get the compose hash for Step 5
 
@@ -236,9 +236,11 @@ COMPOSE_HASH="<paste-hash-from-step-4-without-0x-prefix>"
 
 HELLO_APP_ID=$(cat ~/.dstack/secrets/hello-world-app-id)
 
+# App contracts deployed before app epochs (0.6.x or earlier) take "addComposeHash(bytes32)" "0x$COMPOSE_HASH";
+# see onchain-governance.md#apps-deployed-before-app-epochs.
 cast send "$HELLO_APP_ID" \
-  "addComposeHash(bytes32)" \
-  "0x$COMPOSE_HASH" \
+  "addComposeHashAtEpoch(uint256,bytes32)" \
+  0 "0x$COMPOSE_HASH" \
   --rpc-url "$ETH_RPC_URL" \
   --private-key "$PRIVATE_KEY"
 ```

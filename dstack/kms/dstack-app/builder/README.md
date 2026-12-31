@@ -45,6 +45,11 @@ that tag, rather than building the branch selected in the workflow UI.
 
 ## Reproducing a released image
 
+Files copied from the checkout have explicit permissions in the Dockerfile,
+so the caller's clone-time umask does not affect their image layers. For older
+release tags without these permissions, set `umask 0022` before cloning to
+match the release checkout.
+
 Release CI runs this same script, so a published image can be rebuilt and
 checked digest-for-digest. Use a clean checkout of the release commit so the
 Dockerfile, package lists, shared scripts and copied files also match the release.
@@ -73,8 +78,9 @@ docker buildx imagetools inspect ghcr.io/dstack-tee/dstack-kms:0.6.0 --format '{
 
 `deploy-to-vmm.sh` pins `KMS_IMAGE` by digest, and that digest feeds the compose
 hash registered on chain. Its default is still a 0.5.x Docker Hub digest matching
-`OS_IMAGE=dstack-0.5.5`; to deploy 0.6.0 or later, set `KMS_IMAGE` to the GHCR
-digest verified above.
+`OS_IMAGE=dstack-0.5.16`; to deploy 0.6.5 or later, set `KMS_IMAGE` to the GHCR
+digest verified above. For an older image, use `dstack-app` from its release: the
+compose files here have settings that it does not read.
 
 ## Image metadata
 

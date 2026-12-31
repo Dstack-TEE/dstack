@@ -8,7 +8,7 @@ This document helps you evaluate whether dstack's security model fits your needs
 
 dstack removes the need to trust most infrastructure operators. On TEE platforms such as Intel TDX and AMD SEV-SNP, the cloud or host operator cannot read your protected memory, modify your measured code, or access your secrets without detection. On AWS EC2 NitroTPM attested instances, AWS Nitro is part of the trusted platform, and the untrusted party is the workload AWS account administrator/operator. Network attackers cannot intercept your traffic because TLS terminates inside the attested environment with keys controlled by that environment (Zero Trust HTTPS). Docker registries cannot serve malicious images because the guest verifies SHA256 digests before pulling.
 
-The primary trust input is **attested platform hardware**. Intel TDX is the production TEE path. AMD SEV-SNP is available where the selected dstack OS image and host support it, but it is new and experimental. AWS EC2 NitroTPM attested instances use a different trust root: the AWS Nitro system and AWS NitroTPM attestation PKI. In that mode, the threat model protects against the workload AWS account administrator and EC2 operator actions, but AWS remains trusted. For GPU workloads, you also trust **NVIDIA GPU hardware**, NVIDIA's attestation PKI/RIMs, and its revocation service (or NRAS when a deployment selects remote verification). These are hardware-level trust assumptions.
+The primary trust input is **attested platform hardware**. On bare metal, dstack supports Intel TDX and AMD SEV-SNP; SEV-SNP instances in public clouds are not supported yet. AWS EC2 NitroTPM attested instances use a different trust root: the AWS Nitro system and AWS NitroTPM attestation PKI. In that mode, the threat model protects against the workload AWS account administrator and EC2 operator actions, but AWS remains trusted. For GPU workloads, you also trust **NVIDIA GPU hardware**, NVIDIA's attestation PKI/RIMs, and its revocation service (or NRAS when a deployment selects remote verification). These are hardware-level trust assumptions.
 
 Everything else is verifiable.
 
@@ -57,15 +57,17 @@ dstack supports NVIDIA H100, H200, and B200 GPUs in confidential compute mode fo
 
 ### How It Works
 
-GPUs are passed through via VFIO to the TEE-protected CVM. Before key provisioning, `dstack-util setup` inventories every VGA/3D-controller PCI function, rejects non-NVIDIA display devices, and runs NVIDIA's local `nvattest` verifier over every NVIDIA-driver-visible GPU with a fresh nonce. dstack does not ship or pass a custom relying-party policy to this command; nvattest's built-in appraisal still applies. The complete JSON result (`result_code`, `result_message`, `claims`, and `detached_eat`) is saved at `/run/nvidia-gpu-attestation/attestation.out`.
+GPUs are passed through via VFIO to the TEE-protected CVM. Before key provisioning, `dstack-util setup` inventories every VGA/3D-controller PCI function, rejects non-NVIDIA display devices, and runs NVIDIA's local `nvattest` verifier over every NVIDIA-driver-visible GPU with a fresh nonce. On PPCIe it also appraises the NVSwitches. Without a collateral proxy, dstack uses nvattest's built-in appraisal. The complete boot record is saved at `/run/nvidia-gpu-attestation/attestation.out`, or `ppcie-attestation.out` in the same directory for PPCIe.
 
 An application may additionally set `requirements.gpu_policy` to an object with the following deny-unknown-fields schema:
 
 - `attest_gpu` (boolean, default `true`): require local NVIDIA GPU attestation before enabling an attached GPU. Setting this to `false` skips attestation and is an explicit reduction in protection.
 - `rego` (optional string): a Rego v0 script evaluated with the nvattest output's `claims` array as `input`. It must define the boolean entrypoint `data.policy.nv_match` in `package policy`.
-- `allow_devtools` (boolean, default `false`): permit NVIDIA DevTools mode. Production applications should leave this disabled because DevTools removes the expected GPU memory-confidentiality guarantee.
+- `allow_devtools` (boolean, default `false`): skip dstack's NVML DevTools check. It cannot make a DevTools GPU boot with `attest_gpu` on: DevTools changes the GPU's signed measurements, so NVIDIA's appraisal fails. DevTools lifts the GPU's profiling and debugging restrictions and must not be used in production.
 - `allow_debug` (boolean, default `false`): permit an attestation claim whose `dbgstat` is `enabled`.
 - `allow_insecure_boot` (boolean, default `false`): permit an attestation claim whose GPU `secboot` value is false.
+
+nvattest sets `dbgstat` to `disabled` and `secboot` to `true` exactly when the measurements match, and dstack always requires `measres == "success"`, so `allow_debug` and `allow_insecure_boot` currently have no effect.
 
 The optional Rego v0 policy can enforce deployment-specific claims. A minimal `app-compose.json` containing one looks like this; replace the placeholder with the policy source:
 
@@ -112,9 +114,11 @@ The policy digest is remotely verifiable on each supported platform, but through
 
 - **TDX:** `gpu-policy-hash` contains the raw 32-byte digest and is measured into RTMR3. Replay the event log and compare the result with the quote's RTMR3, then compare the event payload with the expected digest. When an MrConfigV3 document includes `gpu_policy_hash`, TDX `MR_CONFIG_ID` additionally binds that field.
 - **AWS NitroTPM:** the same `gpu-policy-hash` event is extended into non-resettable SHA384 PCR14. Replay the PCR14 event chain against the signed NitroTPM Attestation Document, then compare the payload with the expected digest.
-- **AMD SEV-SNP:** there is no quote-bound runtime event register in the current stack. Instead, GPU launches put the digest in optional `MrConfigV3.gpu_policy_hash`, and the signed SNP report's `HOST_DATA` binds the exact MrConfigV3 document. Verify the SNP report and `HOST_DATA` binding, then compare the field with the expected digest. If the optional field is absent, this check is not asserted.
+- **AMD SEV-SNP:** there is no quote-bound runtime event register in the current stack. The signed SNP report's `HOST_DATA` binds the exact MrConfigV3 document, whose `compose_hash` covers the app-compose file and so the policy in it; the guest stops boot if that file does not match. GPU launches also put the digest in `MrConfigV3.gpu_policy_hash`. Verify the SNP report and `HOST_DATA` binding, then compare the policy, or the field when present, with the expected one.
 
-For every NVML-enumerated GPU, dstack calls `Device::is_cc_enabled()` and `Device::is_cc_dev_mode_enabled()` and requires the NVML device count to match the expected GPU count. CC must always be ON; DevTools must be OFF unless the measured policy explicitly permits it. The typed claim checks always require `measres == "success"`; by default they also require `dbgstat == "disabled"` and `secboot == true`, with the latter two checks controlled by their explicit opt-ins. Only after the default appraisal, typed claim checks, optional Rego policy, and per-device NVML checks succeed does dstack call `Device::set_confidential_compute_state(true)` to set the GPU ready state. The dstack CPU/guest boot chain is verified independently through measured boot; a GPU claim named `secboot` refers to the GPU appraisal, not UEFI Secure Boot in the CVM.
+The NVML GPU count must match the guest PCI inventory. The ordinary CC path requires NVML to report CC ON, and every GPU that reports a signed mode must report a CC mode (`spt` or `mpt`). On HGX H200, an 8-GPU, 4-NVSwitch Protected PCIe (PPCIe) launch can instead pass with CC OFF. NVML only selects this path; the decision rests on signed evidence. dstack verifies fresh GPU and NVSwitch claims against the same nonce, requires every GPU's signed mode to be `ppcie` and every NVSwitch's signed lock status to be locked, and checks that the device identities are distinct within each set and that the claims describe the expected fabric topology, following [NVIDIA's PPCIe verification flow](https://docs.nvidia.com/attestation/attestation-client-tools-ppcie-sdk-cpp/latest/ppcie_architecture.html). The image's `nvattest` is patched to expose the two signed fields: `x-nvidia-gpu-mode` from the GPU report's `FEATURE_FLAG`, and `x-dstack-switch-lock-status` from the NVSwitch report's `SWITCH_LOCK_STATUS`. Host-reported NVML and NSCQ state is not evidence: the guest driver reads the CC and DevTools states from GPU registers over MMIO, which the host can emulate.
+
+DevTools must be OFF unless the measured policy explicitly permits it. This NVML check only gives an early, specific error; the signed evidence is what excludes DevTools. Its firmware and driver measurements differ from NVIDIA's reference values, so `measres` is not `success`. The typed claim checks always require `measres == "success"`; by default they also require `dbgstat == "disabled"` and `secboot == true` on every appraised device, including switches. The latter two checks have explicit opt-ins. Application Rego receives the GPU claims only, in both modes. dstack sets the GPU ready state only after the boot checks and optional Rego policy succeed. The dstack CPU/guest boot chain is verified independently through measured boot; `secboot` refers to NVIDIA's appraisal, not UEFI Secure Boot in the CVM.
 
 ### Dual Attestation
 
@@ -133,7 +137,7 @@ gpu-attestation
 key-provider
 ```
 
-The GPU gate itself runs before the app keys are requested, and a failed gate stops the boot before any key is released. Only the `gpu-attestation` event is extended after key provisioning. Its `evidence_sha256` covers `nvattest` output made with a fresh nonce on every boot, and the TPM key provider seals its seed to the runtime register (PCR14 on GCP and AWS). Extending a per-boot value before the unseal would make the sealed seed unrecoverable after a reboot.
+The GPU gate itself runs before the app keys are requested, and a failed gate stops the boot before any key is released. Of its events, only `gpu-attestation` is extended after key provisioning. Its `evidence_sha256` covers `nvattest` output made with a fresh nonce on every boot, and the TPM key provider seals its seed to the runtime register (PCR14 on GCP and AWS). Extending a per-boot value before the unseal would make the sealed seed unrecoverable after a reboot.
 
 `gpu-policy-hash` is emitted even for a GPU-less launch. `gpu-attestation` is emitted only after an attached GPU passes `nvattest`, the built-in checks, the optional Rego policy, and the NVML state checks. Its UTF-8 JSON payload has this shape:
 
@@ -151,28 +155,33 @@ The GPU gate itself runs before the app keys are requested, and a failed gate st
 ```
 
 `devtools` is the aggregate NVML state and is true if any device has DevTools
-mode enabled. `dbgstat` and `secboot` summarize the NVIDIA-signed claims:
+mode enabled. It is host-reported; the signed `measres` check is what excludes
+DevTools. `dbgstat` and `secboot` summarize the NVIDIA-signed claims:
 `dbgstat` is `enabled` if any device reports enabled, and `secboot` is true only
 if every device reports secure boot. The complete per-device claims remain in
 the boot-time evidence committed by `evidence_sha256`.
 
-`/v1/Attest` returns that complete boot-time `nvattest` record when the request sets `include_boottime_gpu_evidence`; it runs no new attestation. `AttestResponse.boottime_gpu_evidence` is a list of `GpuEvidenceBundle`, each carrying `vendor`, `format`, and `evidence`. The boot record is the bundle whose `vendor` is `nvidia` and whose `format` is `nvidia-nvattest-boottime-json-v1`; its `evidence` is hex-encoded bytes that decode to the exact UTF-8 nvattest output as the agent read it from disk. The other format, `nvidia-nvattest-collect-evidence-json-v1`, comes from `/v1/AttestGpu` and is fresh evidence against a caller nonce; the two are deliberately distinct because a verifier for one does not appraise the other. To bind the API result to TDX evidence: verify the quote, replay the event log to the quote's RTMR3, require exactly one pre-`system-ready` `gpu-attestation` event, decode its JSON payload, select the boot-time bundle by `format`, and compare `evidence_sha256` with `SHA-256(hex_decode(bundle.evidence))`. Hash the decoded bytes, not the JSON string as returned and not a re-serialized form: parsing and re-serializing changes the digest and breaks the comparison. Only after this comparison should the verifier inspect the returned claims. This exact-byte comparison includes any whitespace or trailing newline in the decoded record.
+`/v1/Attest` returns that complete boot-time `nvattest` record when the request sets `include_boottime_gpu_evidence`; it runs no new attestation. `AttestResponse.boottime_gpu_evidence` is a list of `GpuEvidenceBundle`, each carrying `vendor`, `format`, and `evidence`. The boot record is the bundle whose `vendor` is `nvidia` and whose `format` is `nvidia-nvattest-boottime-json-v1`, or `nvidia-nvattest-boottime-ppcie-json-v1` for PPCIe; its `evidence` is hex-encoded bytes that decode to the exact boot record as the agent read it from disk (the `nvattest` output for ordinary CC). The on-demand format, `nvidia-nvattest-collect-evidence-json-v1`, comes from `/v1/AttestGpu` and is fresh evidence against a caller nonce; it is deliberately distinct because a verifier for one does not appraise the other. To bind the API result to TDX evidence: verify the quote, replay the event log to the quote's RTMR3, require exactly one pre-`system-ready` `gpu-attestation` event, decode its JSON payload, select the boot-time bundle by `format`, and compare `evidence_sha256` with `SHA-256(hex_decode(bundle.evidence))`. Hash the decoded bytes, not the JSON string as returned and not a re-serialized form: parsing and re-serializing changes the digest and breaks the comparison. Only after this comparison should the verifier inspect the returned claims. This exact-byte comparison includes any whitespace or trailing newline in the decoded record.
 
-A verifier must replay the measured event log, require exactly one `gpu-policy-hash` event immediately after `compose-hash`, and compare its 32-byte payload with the expected policy digest (`SHA-256(JCS({}))` for the omitted/default policy). When MrConfigV3 includes `gpu_policy_hash`, it must match the same digest. When GPU protection is required, the verifier must also require exactly one pre-`system-ready` `gpu-attestation` event with `devices > 0` and, when applicable, the expected deployment count. The raw `attestation.out` file is not trusted by itself; if it is supplied for inspection, its digest must match the `gpu-attestation` event.
+For PPCIe, the event has `version: 4` and `cc_mode: "ppcie"`; `devices` still counts GPUs. Its debug and secure-boot summaries cover both GPUs and NVSwitches. The bundle `format` is not measured, so after verifying the digest, check that it agrees with the measured event version and `cc_mode`. The decoded record is a JSON object with `gpu_output` and `nvswitch_output` containing hex-encoded exact stdout from the two local `nvattest` runs. Ordinary CC launches keep the version 3 event and raw `nvattest` output.
+
+A verifier must replay the measured event log, require exactly one `gpu-policy-hash` event immediately after `compose-hash` and any `init-script-hash` events, and compare its 32-byte payload with the expected policy digest (`SHA-256(JCS({}))` for the omitted/default policy). When MrConfigV3 includes `gpu_policy_hash`, it must match the same digest. When GPU protection is required, the verifier must also require exactly one pre-`system-ready` `gpu-attestation` event with `devices > 0` and, when applicable, the expected deployment count. The raw boot record file is not trusted by itself; if it is supplied for inspection, its digest must match the `gpu-attestation` event.
 
 ### GPU Threat Model and Lifetime
 
 The GPU gate assumes a malicious host/VMM and untrusted host-provided PCI topology, while trusting the CPU TEE, the measured dstack guest/kernel, NVIDIA hardware/firmware roots, and the cryptography used by both attestation chains. Availability is out of scope.
 
-The events make the following **boot-time** statement: immediately before key provisioning, all attached VGA/3D PCI functions were NVIDIA devices, their count matched the NVML inventory, nvattest returned one fresh successfully appraised claim for each device, the measured application policy accepted those claims and GPU state when present, every enumerated GPU passed the CC/DevTools NVML checks, and setting the GPU ready state succeeded. This closes these cases:
+The events make the following **boot-time** statement: immediately before key provisioning, all attached VGA/3D PCI functions were NVIDIA devices, their count matched the NVML inventory, nvattest returned one fresh successfully appraised claim for each device, the measured application policy accepted those claims and GPU state when present, the NVML protection-mode and DevTools checks passed (and on PPCIe, the four NVSwitches also passed the switch-state, evidence, and fabric checks), and setting the GPU ready state succeeded. This closes these cases:
 
 - A GPU-less launch cannot be presented as a GPU-verified launch because it has no `gpu-attestation` event.
-- A mixed launch cannot attest only its TEE-capable subset. Non-NVIDIA display GPUs are rejected, and the sysfs, NVML, and nvattest claim counts must all agree. A non-CC NVIDIA GPU either prevents evidence collection/appraisal or causes the default appraisal, application policy, or CC-state check to fail.
+- A mixed launch cannot attest only its TEE-capable subset. Non-NVIDIA display GPUs are rejected, and the sysfs, NVML, and nvattest claim counts must all agree. A CC-off NVIDIA GPU outside an appraised PPCIe fabric cannot pass the gate.
 - Copying another CVM's result into a file or `report_data` does not work. Only measured pre-application code can place the event before `system-ready`, and event-log replay binds it to the quoted RTMR/PCR value.
 
-This is **not a lifetime or physical co-location guarantee**. After `system-ready`, an application with sufficient guest privileges can unload the NVIDIA driver, and a malicious host may attempt PCI hot-remove/replacement or proxy GPU traffic. The boot event remains a true historical statement but does not prove that the same device is still attached. dstack also cannot rule out a live relay/cuckoo attack to a genuine remote GPU: current Hopper/Blackwell deployments do not provide a CPU-TEE-verifiable TEE-I/O/TDISP device binding. Applications that mutate the driver or PCI topology are outside this guarantee; higher-assurance deployments must prevent that behavior and re-attest before using a newly initialized GPU; the guest-agent `/v1/AttestGpu` API does that re-check against a caller-chosen nonce, returning bundles tagged `nvidia-nvattest-collect-evidence-json-v1` rather than the boot-time format. Being an NVIDIA report, its result is subject to the same relay caveat as any attestation-time GPU sample: it establishes that a genuine CC-enabled GPU is reachable and responsive now, not that the device is bound to this TD, so it must not be forwarded to a remote relying party as proof of GPU possession.
+This is **not a lifetime or physical co-location guarantee**. After `system-ready`, an application with sufficient guest privileges can unload the NVIDIA driver, and a malicious host may attempt PCI hot-remove/replacement or proxy GPU traffic. The boot event remains a true historical statement but does not prove that the same device is still attached. dstack also cannot rule out a live relay/cuckoo attack to a genuine remote GPU: current Hopper/Blackwell deployments do not provide a CPU-TEE-verifiable TEE-I/O/TDISP device binding. Applications that mutate the driver or PCI topology are outside this guarantee; higher-assurance deployments must prevent that behavior and re-attest before using a newly initialized GPU; the guest-agent `/v1/AttestGpu` API does that re-check against a caller-chosen nonce, returning bundles tagged `nvidia-nvattest-collect-evidence-json-v1` rather than the boot-time format. On PPCIe it covers the GPUs only, not the NVSwitches. Being an NVIDIA report, its result is subject to the same relay caveat as any attestation-time GPU sample: it establishes that a genuine CC-enabled GPU is reachable and responsive now, not that the device is bound to this TD, so it must not be forwarded to a remote relying party as proof of GPU possession.
 
-AMD SEV-SNP has no runtime measurement register in the current dstack stack. The local boot gate can still fail closed, but a `gpu-attestation` event carried beside an SNP report is not remotely bound to that report and must not be accepted as dual-attestation evidence. SNP needs a measured vTPM/PCR channel before it can provide the same remote binding.
+AMD SEV-SNP gets the same boot-time statement from the gate itself. The launch `MEASUREMENT` covers the dstack OS that runs the gate, and `HOST_DATA` binds the `compose_hash` that fixes the policy. Because the gate runs before key provisioning and before the application starts, and stops boot on any failure, a verified SNP report from the running application proves that the gate passed under that policy. Even on TDX, `gpu-attestation` records the guest's own appraisal of the GPU rather than a GPU-signed report, so both platforms rest on the same measured gate.
+
+What SNP lacks is the per-boot record. It has no runtime measurement register in the current dstack stack, so a `gpu-attestation` event or boot-time evidence carried beside an SNP report is not bound to it and must not be accepted as evidence. The default policy also accepts a launch with no GPU, so an SNP verifier that requires GPU protection must check that the measured policy keeps `attest_gpu` on and that its Rego rule requires the expected GPU count. A measured vTPM/PCR channel would let SNP carry the per-boot record as TDX does.
 
 ### AI Workload Protection
 
@@ -191,9 +200,9 @@ dstack implements layered verification from platform hardware to application ide
 │  └── Freshness binding: challenge, report_data, nonce, or key    │
 ├─────────────────────────────────────────────────────────────────┤
 │  dstack launch event log                                        │
-│  ├── compose-hash: SHA256 of your docker-compose                │
-│  ├── key-provider: KMS root CA public key hash                  │
-│  └── instance-id: Unique per deployment                         │
+│  ├── compose-hash: SHA256 of your app-compose.json              │
+│  ├── instance-id: Unique per deployment                         │
+│  └── key-provider: KMS root CA public key                       │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -205,7 +214,7 @@ dstack implements layered verification from platform hardware to application ide
 
 **Runtime telemetry layer.** Application-owned runtime events remain available after launch. On AWS NitroTPM they extend the same SHA384 PCR14 event lane as OS launch events (like TDX RTMR3). Policy may still treat `system-ready` as a logical boundary when interpreting the event log; there is no separate PCR23 runtime split.
 
-**Key management layer.** The KMS root CA public key hash is recorded as the key-provider launch event. This binds your workload to a specific KMS instance. The KMS itself runs with its own attestation evidence, so you can verify the KMS the same way you verify any workload.
+**Key management layer.** The KMS root CA public key is recorded in the key-provider launch event. This binds your workload to a specific KMS instance. The KMS itself runs with its own attestation evidence, so you can verify the KMS the same way you verify any workload.
 
 ### How `os_image_hash` becomes trusted
 
@@ -263,7 +272,7 @@ Use this checklist to verify a workload running in a dstack CVM.
 - [ ] OS image hash is whitelisted (if using governance)
 
 **Application verification:**
-- [ ] compose-hash matches your docker-compose
+- [ ] compose-hash is the SHA-256 of your app-compose.json
 - [ ] All images use SHA256 digests (no mutable tags)
 - [ ] Launch event log replays correctly (RTMR3 on TDX-family platforms, PCR14 on AWS NitroTPM)
 - [ ] Config commitment matches the expected app/config target (on AWS: PCR14 replay; PCR8 is an optional shortcut — see the [AWS verifier runbook](../aws-ec2-production-verifier-runbook.md))
@@ -273,11 +282,12 @@ Use this checklist to verify a workload running in a dstack CVM.
 
 **GPU verification (when required):**
 - [ ] The `gpu-attestation` device count is greater than zero and matches the expected deployment
-- [ ] Exactly one `gpu-policy-hash` event follows `compose-hash`, and its payload matches `SHA-256(JCS(requirements.gpu_policy))` (default `{}` when omitted)
+- [ ] Exactly one `gpu-policy-hash` event follows `compose-hash` and any `init-script-hash` events, and its payload matches `SHA-256(JCS(requirements.gpu_policy))` (default `{}` when omitted)
 - [ ] When MrConfigV3 includes `gpu_policy_hash`, it matches the same expected GPU policy digest
 - [ ] Exactly one `gpu-attestation` event appears before `system-ready`
-- [ ] CC is ON and the event's DevTools field complies with the measured policy
-- [ ] The platform binds the event log to a quoted RTMR/PCR (do not accept it from current SEV-SNP evidence)
+- [ ] The event reports `cc_mode` `on`, or `ppcie` with `version` 4 for an H200 PPCIe deployment (DevTools is excluded by the signed appraisal, not by the event's `devtools` field)
+- [ ] The platform binds the event log to a quoted RTMR/PCR (TDX, NitroTPM)
+- [ ] On SEV-SNP, where the event checks above do not apply: the policy bound by `compose_hash` keeps `attest_gpu` on and its Rego rule requires the expected GPU count
 
 **Key management verification:**
 - [ ] key-provider matches expected KMS identity
@@ -291,7 +301,7 @@ This section explains two deliberate scoping decisions in how dstack verifies a 
 
 dstack replays event logs for application identity, not for the base OS boot registers. On TDX-family platforms, that replay target is RTMR3. On AWS NitroTPM, the launch replay target is SHA384 PCR14. RTMR0-2, MRTD, and AWS boot PCRs are taken directly from signed platform evidence and compared against expected values computed offline from OS source and image artifacts.
 
-For TDX evidence, the event log shipped alongside an attestation is stripped down to RTMR3 entries before it is embedded. `VersionedAttestation::into_stripped()` keeps only events with `imr == 3` (see `dstack-attest/src/attestation.rs`), and verification replays those events against `rt_mr3` (`verify_tdx_quote_with_events` / `decode_mr_tdx_from_quote`). For AWS NitroTPM evidence, dstack carries runtime event records and verifies the PCR14 launch chain against the NitroTPM Attestation Document.
+For TDX evidence, `verify_tdx_quote_with_events` replays `stack.runtime_events` against `rt_mr3` and `decode_app_info*` reads identity from `runtime_events`. Separately, `VersionedAttestation::into_stripped()` trims `platform.event_log` (keeping `imr == 3` plus the three `imr == 0` `ACPI DATA` entries on bare TDX, or `imr == 3` only on GCP TDX); its `imr == 3` entries are not checked against `stack.runtime_events` during `verify()`, so rely on `details.app_info` / `details.boot_info` or `decode_app_info*`. For AWS NitroTPM evidence, dstack carries runtime event records and verifies the PCR14 launch chain against the NitroTPM Attestation Document.
 
 The reason boot-time event log entries are not the verifier contract is that downstream policy compares boot measurements directly to independently reproduced expected measurements. Keeping full boot event logs would bloat evidence and expose extra detail without adding verification capability. Application identity events, by contrast, include deployment-specific values such as compose-hash, key-provider, instance-id, and runtime events. Their event log is the data a verifier needs to prove what was extended into the application measurement lane.
 
@@ -425,11 +435,12 @@ The KMS Rocket TLS listener permits connections without a client certificate bec
 
 App key release and KMS key handover require verified caller attestation from the RA-TLS client certificate. Certificate signing verifies the CSR signature and the attestation embedded in the CSR before signing.
 
-The unauthenticated or non-client-certificate surface includes bootstrap and temp-CA bootstrap material retrieval, env-encryption public-key retrieval, metadata, health, and metrics behavior documented for operators. `GetTempCaCert` returns temp CA private material and remains in use by guests and by KMS-to-KMS onboarding, which mint their client certificates from that CA; operators must treat it as bootstrap-sensitive rather than harmless public metadata.
+The unauthenticated or non-client-certificate surface includes bootstrap, env-encryption public-key retrieval, metadata, health, and metrics behavior documented for operators. Clients create self-issued certificates locally. The temporary-CA RPC and its public key material remain available for legacy clients. Guest key retrieval verifies the actual response connection's attestation and checks that the returned CA signed its RPC certificate. Provider pins and launch measurement continue to bind the selected KMS root identity; attestation alone does not authorize an arbitrary CVM as the expected KMS.
 
 KMS-to-KMS root-key handover is served by `Admin.GetKmsKey` on the authenticated
 admin listener, which additionally requires a verified RA-TLS client certificate.
-The legacy public `KMS.GetKmsKey` is controlled by `core.onboard.public_key_handover`.
+The legacy public `KMS.GetKmsKey` is off by default and is served only when
+`core.onboard.public_key_handover = true` is set explicitly.
 
 ## Limitations
 

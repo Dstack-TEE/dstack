@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: © 2026 Phala Network <dstack@phala.network>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Pulled in via Requires= by the units that must not start before the agent.
+# Requires= on the agent itself would restart them whenever the agent restarts,
+# and After= alone is satisfied by its first failed attempt even when Restart=
+# brings it up later, so poll instead. Like network-online.target, this marks
+# that the agent came up during boot, not that it is up now.
+[Unit]
+Description=Wait for the dstack guest agent to come up
+Wants=dstack-guest-agent.service
+After=dstack-guest-agent.service
+OnFailure=dstack-boot-error@%n.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+# Give up once the agent is parked in `failed` or never comes up, so OnFailure=
+# reports the error instead of hanging boot.
+TimeoutStartSec=300
+ExecStart=/bin/sh -c 'until systemctl is-active -q dstack-guest-agent.service; do systemctl is-failed -q dstack-guest-agent.service && exit 1; sleep 1; done'

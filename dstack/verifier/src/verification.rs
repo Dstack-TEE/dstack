@@ -11,14 +11,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use cc_eventlog::{
-    tdx::{
-        TDX_ACPI_DATA_EVENT_PAYLOAD, TDX_ACPI_DATA_EVENT_TYPE, TDX_ACPI_LOADER_EVENT,
-        TDX_ACPI_RSDP_EVENT, TDX_ACPI_TABLES_EVENT,
-    },
-    TdxEvent,
-};
-use dstack_mr::{tdx::TdxRtmr0AcpiHashes, TdxMeasurements};
+use dstack_mr::{tdx::assert_tdx_mrs_eq, TdxMeasurements};
 use dstack_types::{sha256sum, TdxAttestationVariant, VmConfig};
 use hex_literal::hex;
 use ra_tls::attestation::{
@@ -50,12 +43,9 @@ pub fn policy_tcb_fields(attestation: &VerifiedAttestation) -> (String, Vec<Stri
         DstackVerifiedReport::DstackGcpTdx { tdx_report, .. } => {
             (tdx_report.status.clone(), tdx_report.advisory_ids.clone())
         }
-        // SNP has no upstream status string; it is derived by comparing the
-        // report's TCB versions, so read it from `tcb_info` rather than a field.
-        DstackVerifiedReport::DstackAmdSevSnp(report) => (
-            report.tcb_info.tcb_status().to_string(),
-            report.advisory_ids.clone(),
-        ),
+        // SNP has no vendor status or advisories; the verifier judges it
+        // against its configured TCB requirements.
+        DstackVerifiedReport::DstackAmdSevSnp(report) => (report.tcb_status.clone(), Vec::new()),
         // AWS NitroTPM has no TDX/SNP-style TCB surface; a verified attestation
         // is normalized to "UpToDate" so the verifier's policy boot info matches
         // the KMS bootAuth payload and passes the shared "UpToDate" auth gate.
@@ -89,12 +79,13 @@ fn decode_key_provider_info(bytes: &[u8]) -> Option<dstack_types::KeyProviderInf
 
 // Bump whenever expected RTMR computation changes so stale entries get ignored.
 // v3: all supported OVMF measurements use the Pre202505 RTMR[0] layout.
+// v4: QEMU 9.0 releases take the `pic` and page order defaults of 8.x.
 //
 // Setup-header normalization did not need a bump: images that predate it are
 // measured exactly as before, and normalized images are new images whose
 // `os_image_hash` -- part of the `VmConfig` this key hashes -- has never been
 // cached.
-const MEASUREMENT_CACHE_VERSION: u32 = 3;
+const MEASUREMENT_CACHE_VERSION: u32 = 4;
 
 /// Upper bound on both a downloaded image archive and its extracted contents.
 /// Measurement images carry no rootfs; released ones are under 25 MB extracted.
@@ -130,6 +121,29 @@ pub struct CvmVerifier {
     pub download_timeout: Duration,
     pub attestation_verifier: Arc<AttestationVerifier>,
     download_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+}
+
+/// Remove the entry for `key` (rejecting non-hex keys so deletion stays inside
+/// the cache), everything under `dir` for `"all"`, or nothing for an empty key.
+fn remove_cache(dir: &Path, key: &str, entry: impl FnOnce(&str) -> PathBuf) -> Result<()> {
+    match key {
+        "" => {}
+        "all" => {
+            if dir.exists() {
+                fs_err::remove_dir_all(dir)?;
+            }
+        }
+        _ if key.chars().all(|c| c.is_ascii_hexdigit()) => {
+            let path = entry(key);
+            if path.is_dir() {
+                fs_err::remove_dir_all(path)?;
+            } else if path.is_file() {
+                fs_err::remove_file(path)?;
+            }
+        }
+        _ => bail!("invalid cache key"),
+    }
+    Ok(())
 }
 
 impl CvmVerifier {
@@ -363,6 +377,19 @@ impl CvmVerifier {
         Path::new(&self.image_cache_dir).join("images")
     }
 
+    /// Clear the cached image and measurements. Each key is a hex cache key,
+    /// `"all"` to clear the whole cache, or empty to leave it untouched.
+    pub fn clear_cache(&self, image_hash: &str, config_hash: &str) -> Result<()> {
+        remove_cache(&self.images_dir(), image_hash, |key| {
+            self.images_dir().join(key)
+        })
+        .context("failed to clear image cache")?;
+        remove_cache(&self.measurement_cache_dir(), config_hash, |key| {
+            self.measurement_cache_path(key)
+        })
+        .context("failed to clear measurement cache")
+    }
+
     fn image_content_digest(image_dir: &Path) -> Result<Option<Vec<u8>>> {
         let sha256sum_path = image_dir.join("sha256sum.txt");
         if !sha256sum_path.exists() {
@@ -523,80 +550,6 @@ impl CvmVerifier {
         Ok(())
     }
 
-    fn tdx_acpi_hashes_from_event_log(event_log: &[TdxEvent]) -> Result<TdxRtmr0AcpiHashes> {
-        let rtmr0_events = event_log
-            .iter()
-            .filter(|event| event.imr == 0)
-            .collect::<Vec<_>>();
-        let acpi_events = rtmr0_events
-            .iter()
-            .filter(|event| {
-                event.event_type == TDX_ACPI_DATA_EVENT_TYPE
-                    && event.event_payload == TDX_ACPI_DATA_EVENT_PAYLOAD
-            })
-            .collect::<Vec<_>>();
-        if acpi_events.len() != 3 {
-            bail!(
-                "TDX lite attestation requires exactly 3 RTMR0 ACPI DATA events; found {} candidates and {} RTMR0 events",
-                acpi_events.len(),
-                rtmr0_events.len()
-            );
-        }
-
-        let digest_for = |name: &str| -> Result<Vec<u8>> {
-            let matches = acpi_events
-                .iter()
-                .copied()
-                .filter(|event| event.event == name)
-                .collect::<Vec<_>>();
-            if matches.len() != 1 {
-                bail!(
-                    "TDX lite attestation requires exactly one RTMR0 ACPI DATA event named {name}; found {}",
-                    matches.len()
-                );
-            }
-            let digest = matches[0].digest();
-            if digest.len() != 48 {
-                bail!(
-                    "TDX RTMR0 ACPI DATA event {name} has invalid digest length {}, expected 48",
-                    digest.len()
-                );
-            }
-            Ok(digest)
-        };
-
-        Ok(TdxRtmr0AcpiHashes {
-            loader: digest_for(TDX_ACPI_LOADER_EVENT)?,
-            rsdp: digest_for(TDX_ACPI_RSDP_EVENT)?,
-            tables: digest_for(TDX_ACPI_TABLES_EVENT)?,
-        })
-    }
-
-    /// Compare recomputed ACPI digests against the ones the guest reported.
-    ///
-    /// RTMR0 alone would already fail on a mismatch, but only with an opaque
-    /// "MRs do not match": name the offending table here so an operator can
-    /// tell a tampered table apart from an unexpected VM shape.
-    fn assert_tdx_acpi_hashes_match(
-        expected: &TdxRtmr0AcpiHashes,
-        reported: &TdxRtmr0AcpiHashes,
-    ) -> Result<()> {
-        for (name, expected, reported) in [
-            (TDX_ACPI_LOADER_EVENT, &expected.loader, &reported.loader),
-            (TDX_ACPI_RSDP_EVENT, &expected.rsdp, &reported.rsdp),
-            (TDX_ACPI_TABLES_EVENT, &expected.tables, &reported.tables),
-        ] {
-            if expected != reported {
-                bail!(
-                    "TDX lite {name} digest mismatch: expected {}, reported {}",
-                    hex::encode(expected),
-                    hex::encode(reported)
-                );
-            }
-        }
-        Ok(())
-    }
-
     /// Helper method to ensure image is downloaded and return image paths
     async fn ensure_image_downloaded(&self, vm_config: &VmConfig) -> Result<ImagePaths> {
         let hex_os_image_hash = hex::encode(&vm_config.os_image_hash);
@@ -704,6 +657,7 @@ impl CvmVerifier {
                 details.report_data = Some(hex::encode(att.report_data));
                 att
             }
+            Err(e) if sev_snp_qvl::collateral_unavailable(&e) => return Err(e),
             Err(e) => {
                 return Ok(VerificationResponse {
                     is_valid: false,
@@ -731,8 +685,11 @@ impl CvmVerifier {
             }
         };
         details.os_image_hash_verified = true;
-        match verified_attestation.decode_app_info_ex(false, &request_vm_config) {
-            Ok(mut info) => {
+        let app_info = verified_attestation
+            .decode_app_info_ex(false, &request_vm_config)
+            .and_then(|info| Ok((info, verified_attestation.decode_app_epoch()?)));
+        match app_info {
+            Ok((mut info, app_epoch)) => {
                 info.os_image_hash = vm_config.os_image_hash;
                 details.boot_info = Some(policy_boot_info_from_verified_app_info(
                     &verified_attestation,
@@ -740,6 +697,7 @@ impl CvmVerifier {
                 ));
                 details.event_log_verified = true;
                 details.key_provider = decode_key_provider_info(&info.key_provider_info);
+                details.app_epoch = app_epoch;
                 details.app_info = Some(info);
             }
             Err(e) => {
@@ -855,8 +813,6 @@ impl CvmVerifier {
         // verify_sev_launch has checked that vm_config.os_image_hash commits to
         // the supplied sha256sum.txt and measurement.snp.cbor material.
         vm_config.os_image_hash = binding.os_image_hash;
-        details.tcb_status = Some(report.tcb_info.tcb_status().to_string());
-        details.advisory_ids = report.advisory_ids.clone();
         Ok(())
     }
 
@@ -892,6 +848,10 @@ impl CvmVerifier {
         Ok(())
     }
 
+    /// Verify a TDX lite CVM's OS image binding.
+    ///
+    /// The check itself lives in [`dstack_mr::tdx::verify_tdx_lite_os`] so this
+    /// service and the wasm package cannot drift.
     async fn verify_os_image_hash_for_dstack_tdx_lite(
         &self,
         vm_config: &VmConfig,
@@ -902,59 +862,9 @@ impl CvmVerifier {
         let Some(tdx_quote) = attestation.tdx_quote() else {
             bail!("No TDX quote");
         };
-        let event_log = &tdx_quote.event_log;
-
-        let document = vm_config
-            .tdx_measurement
-            .as_ref()
-            .context("tdx lite attestation requires vm_config.tdx_measurement")?;
-        document
-            .verify(&vm_config.os_image_hash)
-            .map_err(anyhow::Error::msg)
-            .context("tdx lite measurement material does not match os_image_hash")?;
-        let measurement = document
-            .decode_measurement()
-            .map_err(anyhow::Error::msg)
-            .context("failed to decode vm_config.tdx_measurement CBOR")?;
-        if let Some(config_ovmf_variant) = vm_config.ovmf_variant {
-            if config_ovmf_variant != measurement.tdvf.ovmf_variant {
-                bail!(
-                    "tdx measurement ovmf_variant mismatch: vm_config={:?}, document={:?}",
-                    config_ovmf_variant,
-                    measurement.tdvf.ovmf_variant
-                );
-            }
-        }
-
-        // Compute expected measurements. TDX lite keeps the unified image hash
-        // and carries split measurement material; verify it without
-        // downloading the image. The guest labels the three RTMR0 ACPI DATA
-        // events as acpi-loader, acpi-rsdp, and acpi-tables before exposing the
-        // event log, so the verifier does not guess based on event order.
-        let reported_acpi_hashes = Self::tdx_acpi_hashes_from_event_log(event_log)
-            .context("TDX lite attestation is missing named RTMR0 ACPI DATA digests")?;
-        // Recompute the digests from the declared VM shape instead of trusting
-        // the reported ones, and treat both failure modes as fatal: a mismatch
-        // means the tables are not the ones this shape produces, and a shape
-        // the generator cannot model (`swtpm`, a QEMU older than any profile)
-        // leaves nothing to compare against. Downgrading either case to "pass,
-        // but unverified" would make the check optional at the host's
-        // discretion, because `swtpm` and `qemu_version` are host-declared
-        // fields that no other measurement independently constrains.
-        let acpi_hashes =
-            dstack_mr::tdx::expected_rtmr0_acpi_hashes(vm_config, measurement.tdvf.ovmf_variant)
-                .context("failed to recompute expected TDX lite ACPI table digests")?;
-        Self::assert_tdx_acpi_hashes_match(&acpi_hashes, &reported_acpi_hashes)?;
+        dstack_mr::tdx::verify_tdx_lite_os(&verified_mrs, &tdx_quote.event_log, vm_config)?;
         details.acpi_tables_verified = true;
-        // RTMR0 below is rebuilt from the recomputed digests, so the expected
-        // value depends on nothing the host reported about the tables.
-        let expected_mrs = dstack_mr::tdx::tdx_measurements_from_measurement_document(
-            document,
-            vm_config,
-            &acpi_hashes,
-        )
-        .context("Failed to compute TDX expected measurements without image download")?;
-        assert_tdx_mrs_eq(&expected_mrs, &verified_mrs).context("MRs do not match")
+        Ok(())
     }
 
     /// Verify Nitro Enclave OS image hash using the signature-verified NSM PCRs.
@@ -1187,24 +1097,6 @@ fn verified_tdx_mrs(attestation: &VerifiedAttestation) -> Result<TdxMeasurements
     })
 }
 
-fn assert_tdx_mrs_eq(expected: &TdxMeasurements, actual: &TdxMeasurements) -> Result<()> {
-    for (name, expected, actual) in [
-        ("MRTD", &expected.mrtd, &actual.mrtd),
-        ("RTMR0", &expected.rtmr0, &actual.rtmr0),
-        ("RTMR1", &expected.rtmr1, &actual.rtmr1),
-        ("RTMR2", &expected.rtmr2, &actual.rtmr2),
-    ] {
-        if expected != actual {
-            bail!(
-                "{name} mismatch: expected={}, actual={}",
-                hex::encode(expected),
-                hex::encode(actual)
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1295,14 +1187,15 @@ mod tests {
         }
     }
 
-    fn snp_report(tcb_info: AmdSnpTcbInfo, advisory_ids: &[&str]) -> VerifiedAmdSnpReport {
+    fn snp_report(tcb_status: &str) -> VerifiedAmdSnpReport {
         VerifiedAmdSnpReport {
+            cpuid: None,
             measurement: [0; 48],
             report_data: [0; 64],
             host_data: [0; 32],
             chip_id: [0; 64],
-            tcb_info,
-            advisory_ids: advisory_ids.iter().map(|id| id.to_string()).collect(),
+            tcb_info: AmdSnpTcbInfo::default(),
+            tcb_status: tcb_status.into(),
         }
     }
 
@@ -1361,13 +1254,6 @@ mod tests {
         let advisories = ["INTEL-SA-00001", "INTEL-SA-00002"];
         let expected_advisories: Vec<String> = advisories.iter().map(|id| id.to_string()).collect();
 
-        // SNP derives its status by comparing TCB versions rather than reading
-        // a field, so cover both the equal (UpToDate) and unequal (OutOfDate)
-        // shapes.
-        let snp_up_to_date = AmdSnpTcbInfo::default();
-        let mut snp_out_of_date = AmdSnpTcbInfo::default();
-        snp_out_of_date.current.microcode = 1;
-
         let rows: [(&str, VerifiedAttestation, &str, Vec<String>); 7] = [
             (
                 "tdx-up-to-date",
@@ -1424,30 +1310,30 @@ mod tests {
                 expected_advisories.clone(),
             ),
             (
-                "sev-snp-matching-tcb-versions-are-up-to-date",
+                "sev-snp-up-to-date",
                 verified_attestation(
                     AttestationQuote::DstackAmdSevSnp(SnpQuote {
                         report: Vec::new(),
                         cert_chain: Vec::new(),
                         mr_config: String::new(),
                     }),
-                    DstackVerifiedReport::DstackAmdSevSnp(snp_report(snp_up_to_date, &[])),
+                    DstackVerifiedReport::DstackAmdSevSnp(snp_report("UpToDate")),
                 ),
                 "UpToDate",
                 Vec::new(),
             ),
             (
-                "sev-snp-mismatched-tcb-versions-are-out-of-date",
+                "sev-snp-out-of-date",
                 verified_attestation(
                     AttestationQuote::DstackAmdSevSnp(SnpQuote {
                         report: Vec::new(),
                         cert_chain: Vec::new(),
                         mr_config: String::new(),
                     }),
-                    DstackVerifiedReport::DstackAmdSevSnp(snp_report(snp_out_of_date, &advisories)),
+                    DstackVerifiedReport::DstackAmdSevSnp(snp_report("OutOfDate")),
                 ),
                 "OutOfDate",
-                expected_advisories.clone(),
+                Vec::new(),
             ),
             (
                 // No TCB surface, but normalized to UpToDate so the verifier's
@@ -1638,45 +1524,6 @@ mod tests {
         assert!(format!("{err:#}").contains("boot_pcr_digest mismatch"));
     }
 
-    fn acpi_event(name: &str, digest_byte: u8) -> TdxEvent {
-        TdxEvent {
-            imr: 0,
-            event_type: TDX_ACPI_DATA_EVENT_TYPE,
-            digest: vec![digest_byte; 48],
-            event: name.to_string(),
-            event_payload: TDX_ACPI_DATA_EVENT_PAYLOAD.to_vec(),
-            version: Default::default(),
-            preimage: None,
-        }
-    }
-
-    #[test]
-    fn tdx_lite_acpi_hashes_are_selected_by_event_name() {
-        let event_log = vec![
-            acpi_event(TDX_ACPI_RSDP_EVENT, 2),
-            acpi_event(TDX_ACPI_TABLES_EVENT, 3),
-            acpi_event(TDX_ACPI_LOADER_EVENT, 1),
-        ];
-
-        let hashes =
-            CvmVerifier::tdx_acpi_hashes_from_event_log(&event_log).expect("named ACPI hashes");
-
-        assert_eq!(hashes.loader, vec![1u8; 48]);
-        assert_eq!(hashes.rsdp, vec![2u8; 48]);
-        assert_eq!(hashes.tables, vec![3u8; 48]);
-    }
-
-    #[test]
-    fn tdx_lite_acpi_hashes_reject_unlabeled_events() {
-        let event_log = vec![
-            acpi_event("", 1),
-            acpi_event(TDX_ACPI_RSDP_EVENT, 2),
-            acpi_event(TDX_ACPI_TABLES_EVENT, 3),
-        ];
-
-        assert!(CvmVerifier::tdx_acpi_hashes_from_event_log(&event_log).is_err());
-    }
-
     #[test]
     fn decode_key_provider_info_parses_json_and_tolerates_garbage() {
         let info =
@@ -1696,6 +1543,34 @@ mod tests {
             rtmr1: vec![byte.wrapping_add(2); 48],
             rtmr2: vec![byte.wrapping_add(3); 48],
         }
+    }
+
+    #[test]
+    fn clear_cache_only_deletes_the_named_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut verifier = test_verifier();
+        verifier.image_cache_dir = directory.path().display().to_string();
+        for key in ["cafe", "beef"] {
+            fs_err::create_dir_all(verifier.images_dir().join(key)).unwrap();
+            let path = verifier.measurement_cache_path(key);
+            fs_err::create_dir_all(path.parent().unwrap()).unwrap();
+            fs_err::write(path, "{}").unwrap();
+        }
+
+        verifier.clear_cache("beef", "beef").unwrap();
+        assert!(!verifier.images_dir().join("beef").exists());
+        assert!(!verifier.measurement_cache_path("beef").exists());
+        assert!(verifier.images_dir().join("cafe").exists());
+        assert!(verifier.measurement_cache_path("cafe").exists());
+
+        // empty keys are a no-op; a non-hex key is rejected before touching disk.
+        verifier.clear_cache("", "").unwrap();
+        assert!(verifier.clear_cache("../escape", "").is_err());
+        assert!(verifier.clear_cache("", "../escape").is_err());
+
+        verifier.clear_cache("all", "all").unwrap();
+        assert!(!verifier.images_dir().exists());
+        assert!(!verifier.measurement_cache_dir().exists());
     }
 
     #[test]
@@ -2286,6 +2161,66 @@ mod tests {
         );
     }
 
+    /// The VMM attaches an image's `tdx_measurement` document to legacy boots
+    /// too, so evidence that passes as lite can also declare the legacy variant,
+    /// or none: the VMM leaves the field out for legacy boots. It must then be
+    /// checked against the image.
+    #[tokio::test]
+    async fn legacy_tdx_boot_needs_its_image_despite_a_measurement_document() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/tdx-lite-getquote.json"))
+                .expect("TDX lite getquote fixture parses");
+        let field = |name: &str| fixture[name].as_str().expect("fixture field is a string");
+        let quote = hex::decode(field("quote")).expect("quote is hex");
+        let report = dcap_qvl::quote::Quote::parse(&quote)
+            .expect("fixture quote parses")
+            .report;
+        let attestation = verified_attestation(
+            AttestationQuote::DstackTdx(TdxQuote {
+                quote,
+                event_log: serde_json::from_str(field("event_log")).expect("event log parses"),
+            }),
+            DstackVerifiedReport::DstackTdx(DcapVerifiedReport {
+                report,
+                ..tdx_report("UpToDate", &[])
+            }),
+        );
+        let mut vm_config: serde_json::Value =
+            serde_json::from_str(field("vm_config")).expect("vm_config parses");
+
+        let (url, downloads) = serve_image_archive(Vec::new(), 0).await;
+        let cache = tempfile::tempdir().expect("temp cache dir");
+        let verifier = test_download_verifier(cache.path(), url);
+        for (variant, accepted, expected_downloads) in [
+            (Some("lite"), true, 0),
+            (Some("legacy"), false, 1),
+            (None, false, 2),
+        ] {
+            match variant {
+                Some(variant) => vm_config["tdx_attestation_variant"] = variant.into(),
+                None => {
+                    vm_config
+                        .as_object_mut()
+                        .expect("vm_config is an object")
+                        .remove("tdx_attestation_variant");
+                }
+            }
+            let result = verifier
+                .verify_os_image_hash(
+                    vm_config.to_string(),
+                    &attestation,
+                    &mut VerificationDetails::default(),
+                )
+                .await;
+            assert_eq!(result.is_ok(), accepted, "{variant:?}: {:?}", result.err());
+            assert_eq!(
+                downloads.load(std::sync::atomic::Ordering::SeqCst),
+                expected_downloads,
+                "image downloads for a boot that declares {variant:?}"
+            );
+        }
+    }
+
     /// The guest agent's v1 surfaces always hand out the MessagePack V1 schema,
     /// while every captured fixture is the legacy SCALE form. Re-encoding a
     /// fixture as V1 must not change a single verification outcome: the same
@@ -2678,56 +2613,5 @@ mod tests {
             !image_cache_dir.exists(),
             "TDX lite verification must not download or cache OS images"
         );
-    }
-
-    /// The captured VM ran 2 vCPUs; a VM shape that disagrees with the quote
-    /// must not reproduce its ACPI digests, which is what makes the recomputed
-    /// digests worth comparing in the first place.
-    #[test]
-    fn tdx_lite_acpi_hashes_depend_on_the_reported_vm_shape() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../fixtures/tdx-lite-getquote.json"))
-                .expect("TDX lite getquote fixture parses");
-        let mut vm_config: VmConfig = serde_json::from_str(
-            fixture["vm_config"]
-                .as_str()
-                .expect("vm_config is a string"),
-        )
-        .expect("fixture vm_config parses");
-        let event_log: Vec<TdxEvent> = serde_json::from_str(
-            fixture["event_log"]
-                .as_str()
-                .expect("event_log is a string"),
-        )
-        .expect("fixture event log parses");
-        let ovmf_variant = vm_config.ovmf_variant.unwrap_or_default();
-
-        let reported = CvmVerifier::tdx_acpi_hashes_from_event_log(&event_log)
-            .expect("fixture carries named ACPI digests");
-        let expected = dstack_mr::tdx::expected_rtmr0_acpi_hashes(&vm_config, ovmf_variant)
-            .expect("ACPI tables are generated for the fixture VM shape");
-        CvmVerifier::assert_tdx_acpi_hashes_match(&expected, &reported)
-            .expect("recomputed digests match the captured CVM");
-
-        vm_config.cpu_count += 1;
-        let expected = dstack_mr::tdx::expected_rtmr0_acpi_hashes(&vm_config, ovmf_variant)
-            .expect("ACPI tables are generated for the altered VM shape");
-        CvmVerifier::assert_tdx_acpi_hashes_match(&expected, &reported)
-            .expect_err("an extra vCPU must change the ACPI tables");
-    }
-
-    #[test]
-    fn tdx_lite_acpi_hash_mismatch_names_the_table() {
-        let expected = TdxRtmr0AcpiHashes {
-            loader: vec![1; 48],
-            rsdp: vec![2; 48],
-            tables: vec![3; 48],
-        };
-        let mut reported = expected.clone();
-        reported.tables = vec![4; 48];
-        let err = CvmVerifier::assert_tdx_acpi_hashes_match(&expected, &reported)
-            .expect_err("mismatched tables digest is rejected");
-        assert!(err.to_string().contains(TDX_ACPI_TABLES_EVENT), "{err:#}");
-        assert!(CvmVerifier::assert_tdx_acpi_hashes_match(&expected, &expected).is_ok());
     }
 }

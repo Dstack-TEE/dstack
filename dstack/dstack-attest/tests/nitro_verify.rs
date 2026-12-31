@@ -23,6 +23,13 @@ async fn verify_nitro_attestation_bin() {
     };
 
     let app_info = attestation.decode_app_info(false).unwrap();
+    // The unverified V1 path (guest `Info`) reports the device id the verifier derives.
+    let v1_device_id = attestation
+        .clone()
+        .into_v1()
+        .decode_app_info(false)
+        .unwrap()
+        .device_id;
     let app_info_str = serde_json::to_string_pretty(&app_info).unwrap();
 
     println!("App Info: {app_info_str}");
@@ -55,6 +62,11 @@ async fn verify_nitro_attestation_bin() {
              0b298ecda39b544c1689669f48cba5e8"
         )
         .unwrap()
+    );
+
+    assert_eq!(
+        v1_device_id,
+        <sha2::Sha256 as sha2::Digest>::digest(verified.report.get_devide_id()).to_vec()
     );
 
     let DstackVerifiedReport::DstackNitroEnclave(report) = verified.report else {

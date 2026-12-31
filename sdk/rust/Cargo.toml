@@ -10,6 +10,9 @@ members = [".", "types", "no_std_check"]
 resolver = "2"
 
 [workspace.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+hpke = { version = "0.15.1", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
 anyhow = { version = "1.0.97", default-features = false }
 bon = { version = "3.4.0", default-features = false }
 borsh = { version = "1.5.7", default-features = false, features = ["derive"] }
@@ -18,7 +21,7 @@ pkcs8 = { version = "0.10", default-features = false }
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0.140", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.8", default-features = false }
-dcap-qvl = "0.3.10"
+dcap-qvl = "0.7.0"
 ed25519-dalek = { version = "2.1.1", default-features = false }
 k256 = { version = "0.13.4", default-features = false, features = ["ecdsa"] }
 sha3 = { version = "0.10.8", default-features = false }
@@ -37,6 +40,8 @@ description = "This crate provides a rust client for communicating with dstack"
 authors = ["Encifher <encifher@rizelabs.io>"]
 
 [dependencies]
+base64.workspace = true
+hpke.workspace = true
 alloy = { workspace = true, features = ["signers", "signer-local"] }
 anyhow.workspace = true
 dstack-sdk-types = { workspace = true, default-features = true }
@@ -51,8 +56,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio = { workspace = true, features = ["time"] }
 x509-parser.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 dcap-qvl.workspace = true
 tokio = { workspace = true, features = ["full"] }

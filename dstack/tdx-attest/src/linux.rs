@@ -5,12 +5,11 @@
 //! Pure Rust implementation of TDX attestation operations.
 //!
 //! This module provides TDX quote generation, report retrieval, and RTMR extension
-//! without depending on the C tdx-attest library. It supports three methods for
-//! quote generation (in priority order):
+//! without depending on the C tdx-attest library. It supports two methods for
+//! quote generation (in priority order, see [`get_quote`]):
 //!
-//! 1. ConfigFS - via `/sys/kernel/config/tsm/report/` (Linux 6.7+)
-//! 2. VSock - via QGS (Quote Generation Service) over vsock
-//! 3. TDVMCALL - via `/dev/tdx_guest` ioctl (legacy)
+//! 1. VSock - via QGS (Quote Generation Service) over vsock
+//! 2. ConfigFS - via `/sys/kernel/config/tsm/report/` (Linux 6.7+)
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -22,8 +21,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Result, TdxReport, TdxReportData};
+use crate::{Result, TdxMeasurements, TdxReport, TdxReportData};
 
 // ============================================================================
 // Constants
@@ -40,12 +40,22 @@ const TDX_ATTEST_CONFIG_PATH: &str = "/etc/tdx-attest.conf";
 const TDX_REPORT_DATA_SIZE: usize = 64;
 const TDX_REPORT_SIZE: usize = 1024;
 const RTMR_EXTEND_DATA_SIZE: usize = 48;
+const TDX_KEY_REQUEST_SIZE: usize = 128;
+const TDX_KEY_SIZE: usize = 32;
+const TDX_OPERAND_BUSY: u64 = 0x8000_0200;
+const KEY_GET_BUSY_RETRIES: u32 = 10;
+// Returned when the CPU lacks SEAMGETKEY, and when sealing stays disabled.
+const TDX_OPERAND_INVALID_NO_OPERAND: u64 = 0xc000_0100_0000_0000;
+const TDX_MR_KEY_GET_NOT_SUPPORTED: u64 = 0xc000_1004;
 const QUOTE_BUF_SIZE: usize = 8 * 1024;
 const QUOTE_MIN_SIZE: usize = 1020;
 
 // QGS message constants
 const QGS_MSG_LEN_PREFIX_SIZE: usize = 4; // 4-byte length prefix
 const QGS_REQ_BUF_SIZE: usize = 16 * 1024; // 16KB buffer for request/response
+
+// Per read/write timeout for QGS; the kernel bounds vsock connect (2s by default).
+const QGS_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 // QGS message types
 const QGS_MSG_GET_QUOTE_REQ: u32 = 0;
@@ -93,6 +103,10 @@ fn tdx_cmd_get_report0() -> IoctlRequest {
     iowr::<TdxReportReq>(b'T', 1)
 }
 
+fn tdx_cmd_key_get() -> IoctlRequest {
+    iowr::<TdxKeyGetReq>(b'T', 5)
+}
+
 // Note: Kernel driver uses _IOR (not _IOW) for extend RTMR
 fn tdx_cmd_extend_rtmr() -> IoctlRequest {
     ior::<TdxExtendRtmrReq>(b'T', 3)
@@ -106,6 +120,19 @@ fn tdx_cmd_extend_rtmr() -> IoctlRequest {
 struct TdxReportReq {
     reportdata: [u8; TDX_REPORT_DATA_SIZE],
     tdreport: [u8; TDX_REPORT_SIZE],
+}
+
+#[repr(C)]
+struct TdxKeyGetReq {
+    tdkeyreq: [u8; TDX_KEY_REQUEST_SIZE],
+    outkey: [u8; TDX_KEY_SIZE],
+    err_code: u64,
+}
+
+impl Drop for TdxKeyGetReq {
+    fn drop(&mut self) {
+        self.outkey.zeroize();
+    }
 }
 
 #[repr(C)]
@@ -140,6 +167,8 @@ pub enum TdxAttestError {
     Busy,
     #[error("device failure: {0}")]
     DeviceFailure(String),
+    #[error("key derivation failure: {0}")]
+    KeyFailure(String),
     #[error("invalid RTMR index: {0}")]
     InvalidRtmrIndex(u32),
     #[error("unsupported attestation key ID")]
@@ -163,17 +192,26 @@ static CONFIGFS_MKDIR_TRIED: Mutex<bool> = Mutex::new(false);
 /// Get a TDX quote for the given report data.
 ///
 /// Tries multiple methods in order:
-/// 1. ConfigFS (Linux 6.7+)
-/// 2. VSock to QGS service
+/// 1. VSock to QGS service, when a port is configured and no configfs path is
+///    forced through the environment
+/// 2. ConfigFS (Linux 6.7+)
+///
+/// VSock goes first because the kernel's configfs path polls for the quote
+/// once a second, so a quote QGS returns in milliseconds takes a second there.
 pub fn get_quote(report_data: &TdxReportData) -> Result<Vec<u8>> {
     let _guard = TDX_LOCK.lock().map_err(|_| TdxAttestError::Busy)?;
 
-    if should_try_configfs() {
-        return get_quote_via_configfs(report_data);
+    if std::env::var_os(CONFIGFS_PATH_ENV).is_none() && is_vsock_available() {
+        match get_quote_via_vsock(report_data) {
+            Ok(quote) => return Ok(quote),
+            Err(err) if !should_try_configfs() => return Err(err),
+            // Images configure the port whether or not the host serves it.
+            Err(_) => {}
+        }
     }
 
-    if is_vsock_available() {
-        return get_quote_via_vsock(report_data);
+    if should_try_configfs() {
+        return get_quote_via_configfs(report_data);
     }
 
     Err(TdxAttestError::NotSupported(
@@ -262,13 +300,60 @@ pub fn get_report(report_data: &TdxReportData) -> Result<TdxReport> {
     Ok(TdxReport(req.tdreport))
 }
 
+/// Derive a key with `TDG.MR.KEY.GET` for a raw 128-byte `TDKEYREQUEST`.
+///
+/// Returns the 32-byte key buffer; a 128-bit key occupies its first 16 bytes.
+/// `TDX_OPERAND_BUSY` is transient, so it is retried a bounded number of times.
+pub fn get_key(request: &[u8; TDX_KEY_REQUEST_SIZE]) -> Result<Zeroizing<[u8; TDX_KEY_SIZE]>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(TDX_GUEST_DEVICE)
+        .map_err(|e| TdxAttestError::DeviceFailure(format!("open {TDX_GUEST_DEVICE}: {e}")))?;
+    let mut req = TdxKeyGetReq {
+        tdkeyreq: *request,
+        outkey: [0; TDX_KEY_SIZE],
+        err_code: 0,
+    };
+    for _ in 0..KEY_GET_BUSY_RETRIES {
+        // SAFETY: `req` matches the kernel's `struct tdx_key_get_req` and outlives the call.
+        if unsafe { libc::ioctl(file.as_raw_fd(), tdx_cmd_key_get(), &mut req) } == 0 {
+            return Ok(Zeroizing::new(req.outkey));
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EIO) if req.err_code >> 32 == TDX_OPERAND_BUSY => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Some(libc::ENOTTY) => {
+                return Err(TdxAttestError::NotSupported(
+                    "kernel lacks TDX_CMD_KEY_GET".into(),
+                ))
+            }
+            Some(libc::EIO) => break,
+            _ => return Err(TdxAttestError::KeyFailure(format!("ioctl: {err}"))),
+        }
+    }
+    let status = req.err_code;
+    if status == TDX_OPERAND_INVALID_NO_OPERAND || status >> 32 == TDX_MR_KEY_GET_NOT_SUPPORTED {
+        return Err(TdxAttestError::NotSupported(format!(
+            "the TDX module or CPU does not support hardware sealing (TDG.MR.KEY.GET status {status:#018x})"
+        )));
+    }
+    Err(TdxAttestError::KeyFailure(format!(
+        "TDG.MR.KEY.GET status {status:#018x}"
+    )))
+}
+
 /// Extend a TDX RTMR (Runtime Measurement Register).
 ///
 /// RTMR[index] = SHA384(RTMR[index] || digest)
 ///
-/// Only RTMR indices 2 and 3 are user-extensible.
+/// This function, the mainline kernel driver and the TDX module take any index
+/// from 0 to 3. RTMR0-2 hold the boot measurements, so runtime events belong in
+/// RTMR3.
 ///
-/// Tries two methods:
+/// Uses the first method available:
 /// 1. sysfs interface at `/sys/devices/virtual/misc/tdx_guest/measurements/rtmrN:sha384`
 /// 2. ioctl on `/dev/tdx_guest` (legacy)
 pub fn extend_rtmr(index: u32, _event_type: u32, digest: [u8; 48]) -> Result<()> {
@@ -304,6 +389,35 @@ fn rtmr_sysfs_base() -> Result<Option<PathBuf>> {
     Ok(Path::new(RTMR_SYSFS_BASE)
         .is_dir()
         .then(|| PathBuf::from(RTMR_SYSFS_BASE)))
+}
+
+/// Read MRTD and RTMR0-3 from the kernel's TSM measurement sysfs, or `None` on
+/// kernels without it.
+///
+/// Unlike [`extend_rtmr`], this ignores `DCAP_TDX_RTMR_SYSFS_PATH`: the TEE
+/// simulator points it at a directory without `mrtd`, and callers there can
+/// read the measurements from a quote instead.
+pub fn read_measurements() -> Result<Option<TdxMeasurements>> {
+    let base = Path::new(RTMR_SYSFS_BASE);
+    if !base.is_dir() {
+        return Ok(None);
+    }
+    let read = |name: &str| -> Result<[u8; 48]> {
+        let path = base.join(format!("{name}:sha384"));
+        fs::read(&path)
+            .map_err(|e| TdxAttestError::DeviceFailure(format!("read {}: {e}", path.display())))?
+            .try_into()
+            .map_err(|_| TdxAttestError::DeviceFailure(format!("{}: not 48 bytes", path.display())))
+    };
+    Ok(Some(TdxMeasurements {
+        mrtd: read("mrtd")?,
+        rtmrs: [
+            read("rtmr0")?,
+            read("rtmr1")?,
+            read("rtmr2")?,
+            read("rtmr3")?,
+        ],
+    }))
 }
 
 fn extend_rtmr_via_sysfs(base: &Path, index: u32, digest: &[u8; 48]) -> Result<()> {
@@ -365,13 +479,9 @@ fn get_quote_via_configfs(report_data: &TdxReportData) -> Result<Vec<u8>> {
         .open(&inblob_path)
         .map_err(|e| TdxAttestError::Unexpected(format!("open {inblob_path}: {e}")))?;
 
-    let ret = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
-    if ret != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(TdxAttestError::Unexpected(format!(
-            "flock {inblob_path}: {err}"
-        )));
-    }
+    lock_file
+        .lock()
+        .map_err(|e| TdxAttestError::Unexpected(format!("flock {inblob_path}: {e}")))?;
 
     let gen1 = read_generation(&generation_path)?;
     write_inblob_with_retry(&inblob_path, report_data)?;
@@ -580,6 +690,8 @@ fn get_quote_via_vsock(report_data: &TdxReportData) -> Result<Vec<u8>> {
     let request = build_qgs_get_quote_request(&report.0);
 
     let mut stream = vsock::VsockStream::connect_with_cid_port(vsock::VMADDR_CID_HOST, vsock_port)?;
+    stream.set_read_timeout(Some(QGS_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(QGS_IO_TIMEOUT))?;
 
     let len_header = (request.len() as u32).to_be_bytes();
     stream.write_all(&len_header)?;
@@ -715,6 +827,18 @@ fn parse_qgs_get_quote_response(data: &[u8]) -> Result<Vec<u8>> {
     }
 
     Ok(quote)
+}
+
+#[cfg(test)]
+mod key_get_abi_tests {
+    use super::*;
+
+    #[test]
+    fn matches_kernel_uapi() {
+        assert_eq!(std::mem::size_of::<TdxKeyGetReq>(), 168);
+        assert_eq!(std::mem::offset_of!(TdxKeyGetReq, err_code), 160);
+        assert_eq!(tdx_cmd_key_get() as u32, 0xc0a8_5405);
+    }
 }
 
 #[cfg(test)]

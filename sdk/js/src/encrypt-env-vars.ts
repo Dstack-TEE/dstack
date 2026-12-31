@@ -2,10 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import { x25519 } from "@noble/curves/ed25519"
+import { x25519 } from "@noble/curves/ed25519.js"
 
 function hexToUint8Array(hex: string): Uint8Array {
   hex = hex.startsWith("0x") ? hex.slice(2) : hex
+  if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+    throw new Error("invalid hex string")
+  }
   return new Uint8Array(
     hex.match(/.{1,2}/g)?.map((byte) => parseInt(byte, 16)) ?? [],
   )
@@ -33,7 +36,7 @@ export async function encryptEnvVars(
 ): Promise<string> {
   const envsJson = JSON.stringify({ env: envs })
 
-  const privateKey = x25519.utils.randomPrivateKey()
+  const privateKey = x25519.utils.randomSecretKey()
   const publicKey = x25519.getPublicKey(privateKey)
 
   const remotePubkey = hexToUint8Array(publicKeyHex)

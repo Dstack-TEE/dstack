@@ -5,6 +5,8 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{bail, Context, Result};
+
+use crate::RpcStatusError;
 use prpc::{
     client::{Error, RequestClient},
     Message,
@@ -18,6 +20,8 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use bon::Builder;
 
+mod tls;
+
 pub struct CertInfo {
     pub cert_der: Vec<u8>,
     pub attestation: Option<VerifiedAttestation>,
@@ -30,8 +34,19 @@ type CertValidator = Box<dyn Fn(Option<CertInfo>) -> Result<()> + Send + Sync + 
 #[derive(Builder)]
 pub struct RaClientConfig {
     remote_uri: String,
+    /// Skip CA-based certificate checks (trust chain, hostname, and validity).
+    /// TLS handshake signatures remain verified; attestation is checked separately.
     #[builder(default = false)]
-    tls_no_check: bool,
+    tls_skip_ca_verification: bool,
+    /// Instead of a CA chain, require at the handshake a server certificate
+    /// issued as `PinnedIssuer` says.
+    tls_pinned_issuer: Option<PinnedIssuer>,
+    /// Besides the `tls_ca_cert` chain, require at the handshake a server
+    /// certificate carrying one of these app ids.
+    tls_server_app_ids: Option<Vec<Vec<u8>>>,
+    /// Verify the attestation in the server certificate, if it carries one,
+    /// before `cert_validator` sees it. Without a `cert_validator` this does
+    /// nothing: the server's attestation is neither verified nor required.
     #[builder(default = true)]
     verify_server_attestation: bool,
     #[builder(default = false)]
@@ -46,18 +61,67 @@ pub struct RaClientConfig {
     cert_validator: Option<CertValidator>,
 }
 
+/// A server certificate a client accepts: a valid leaf with special usage
+/// `usage`, signed by `pubkey` (SPKI DER).
+#[derive(Debug, Clone)]
+pub struct PinnedIssuer {
+    pub pubkey: Vec<u8>,
+    pub usage: String,
+}
+
 impl RaClientConfig {
     pub fn into_client(self) -> Result<RaClient> {
+        let identity = match (&self.tls_client_cert, &self.tls_client_key) {
+            (Some(cert), Some(key)) => Some((cert.as_str(), key.as_str())),
+            (None, None) => None,
+            _ => bail!("RA-TLS client identity requires both certificate and key"),
+        };
         let mut builder = Client::builder()
             .tls_sni(true)
-            .danger_accept_invalid_certs(self.tls_no_check)
             .danger_accept_invalid_hostnames(self.tls_no_check_hostname)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60));
         if self.cert_validator.is_some() {
-            builder = builder.tls_info(true);
+            // Only the server answering last is validated; a redirect would have
+            // already sent the request to the one before it.
+            builder = builder
+                .tls_info(true)
+                .redirect(reqwest::redirect::Policy::none());
         }
-        if let (Some(cert_pem), Some(key_pem)) = (self.tls_client_cert, self.tls_client_key) {
+        let pins_server = self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some();
+        if pins_server {
+            // Past a redirect, the request skips the pin.
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if pins_server || self.cert_validator.is_some() || self.tls_client_cert.is_some() {
+            // Without TLS neither side presents its certificate, yet the
+            // request would be sent, secrets included.
+            let url = reqwest::Url::parse(&self.remote_uri).context("invalid remote URL")?;
+            if url.scheme() != "https" {
+                bail!("checking or presenting a certificate requires an https URL");
+            }
+            // Nor may a redirect lead to `http`.
+            builder = builder.https_only(true);
+        }
+        if let Some(app_ids) = self.tls_server_app_ids {
+            if self.tls_skip_ca_verification
+                || self.tls_no_check_hostname
+                || self.tls_pinned_issuer.is_some()
+            {
+                bail!("server app ids are checked on top of full CA verification");
+            }
+            let ca_cert = self
+                .tls_ca_cert
+                .as_deref()
+                .context("server app ids require a CA certificate")?;
+            builder = builder
+                .use_preconfigured_tls(tls::config_with_app_ids(ca_cert, identity, app_ids)?);
+        } else if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
+            builder = builder.use_preconfigured_tls(tls::config_without_ca_verification(
+                identity,
+                self.tls_pinned_issuer,
+            )?);
+        } else if let Some((cert_pem, key_pem)) = identity {
             let identity_pem = format!("{cert_pem}\n{key_pem}");
             let identity =
                 Identity::from_pem(identity_pem.as_bytes()).context("Failed to parse identity")?;
@@ -104,28 +168,10 @@ pub struct RaClient {
 }
 
 impl RaClient {
-    pub fn new(remote_uri: String, tls_no_check: bool) -> Result<Self> {
+    pub fn new(remote_uri: String, tls_skip_ca_verification: bool) -> Result<Self> {
         RaClientConfig::builder()
-            .tls_no_check(tls_no_check)
+            .tls_skip_ca_verification(tls_skip_ca_verification)
             .remote_uri(remote_uri)
-            .build()
-            .into_client()
-            .context("failed to create client")
-    }
-
-    pub fn new_mtls(
-        remote_uri: String,
-        cert_pem: String,
-        key_pem: String,
-        attestation_verifier: Arc<AttestationVerifier>,
-    ) -> Result<Self> {
-        RaClientConfig::builder()
-            .tls_no_check(true)
-            .tls_built_in_root_certs(false)
-            .remote_uri(remote_uri)
-            .tls_client_cert(cert_pem)
-            .tls_client_key(key_pem)
-            .attestation_verifier(attestation_verifier)
             .build()
             .into_client()
             .context("failed to create client")
@@ -233,7 +279,10 @@ impl RequestClient for RaClient {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            bail!("Request failed with status={status}, error={body}");
+            return Err(RpcStatusError {
+                status: status.as_u16(),
+            })
+            .with_context(|| format!("Request failed with status={status}, error={body}"));
         }
         let body = response
             .bytes()

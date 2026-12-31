@@ -9,7 +9,7 @@
 /// and REPORT_DATA occupies bytes 568..632 (64 bytes).
 pub const TDX_QUOTE_REPORT_DATA_RANGE: std::ops::Range<usize> = 568..632;
 
-use std::{borrow::Cow, time::SystemTime};
+use std::{borrow::Cow, fmt, time::SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use cc_eventlog::{EventLogVersion, RuntimeEvent, TdxEvent};
@@ -29,6 +29,67 @@ use serde::{Deserialize, Serialize};
 use serde_human_bytes as hex_bytes;
 use sha2::Digest as _;
 use tpm_qvl::verify::VerifiedReport as TpmVerifiedReport;
+
+/// Marks a quote failure that a retry cannot fix, such as a report data mismatch
+/// (for SEV-SNP the library finds it, see [`map_snp_error`]) or runtime events
+/// that do not replay to the quoted register. A failure without this mark counts
+/// as retryable, a bad signature included: for TDX, `verify_tdx_quote` says why.
+///
+/// `Display` and `source` delegate to the inner error, so wrapping a failure
+/// leaves its rendered message unchanged and avoids duplicating `"invalid quote"`
+/// when `ra_rpc::classify_quote_error` adds context.
+#[derive(Debug)]
+pub struct QuoteVerdict {
+    source: anyhow::Error,
+}
+
+impl QuoteVerdict {
+    pub fn new(source: anyhow::Error) -> Self {
+        Self { source }
+    }
+}
+
+impl fmt::Display for QuoteVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for QuoteVerdict {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+/// Mark a quote verification error as a [`QuoteVerdict`].
+/// Existing verdicts are left unchanged.
+fn verdict(err: anyhow::Error) -> anyhow::Error {
+    if quote_is_verdict(&err) {
+        err
+    } else {
+        anyhow::Error::new(QuoteVerdict::new(err))
+    }
+}
+
+/// Map an SNP verification error to a quote verdict when it is a `report_data` mismatch.
+pub fn map_snp_error(err: anyhow::Error) -> anyhow::Error {
+    if sev_snp_qvl::report_data_mismatch(&err) {
+        verdict(err)
+    } else {
+        err
+    }
+}
+
+fn validate_tdx_event_preimages(event_log: &[TdxEvent]) -> Result<()> {
+    cc_eventlog::tdx::validate_v2_preimages(event_log).map_err(verdict)
+}
+
+/// Whether `err` is marked as a [`QuoteVerdict`]. Unmarked errors are treated as
+/// retryable.
+pub fn quote_is_verdict(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<QuoteVerdict>().is_some())
+}
 
 /// File paths for attestation trust anchors. Empty fields retain the vendor
 /// production roots. Paths are read by the verifier, never by the attester.
@@ -58,6 +119,78 @@ pub struct AttestationVerifierConfig {
     /// the vendor hosts in `pki_fetch::DEFAULT_ALLOWED_HOSTS`.
     #[serde(default)]
     pub allowed_collateral_hosts: Option<Vec<String>>,
+    /// AMD SEV-SNP has no vendor TCB status, so it is judged against the
+    /// minimums in this JSON file: the list the KMS reads from its auth API. A
+    /// report below the one for its CPU is `OutOfDate`; one whose CPU has
+    /// none, and any report without a file, carries an empty status.
+    #[serde(default)]
+    pub sev_snp_tcb_requirements_file: Option<std::path::PathBuf>,
+}
+
+/// The minimum TCB of one CPU: the highest SVNs AMD's security bulletins
+/// require of it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SevSnpTcbRequirement {
+    /// CPUID Fn0000_0001 EAX as the bulletins print it, in eight hex digits:
+    /// `00a00f11` is Milan and `00a00f12` Milan-X.
+    cpuid: String,
+    bootloader: u8,
+    tee: u8,
+    snp: u8,
+    microcode: u8,
+    /// Family 1Ah (Turin) only.
+    #[serde(default)]
+    fmc: Option<u8>,
+}
+
+impl TryFrom<&SevSnpTcbRequirement> for sev_snp_qvl::AmdSnpTcbRequirement {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &SevSnpTcbRequirement) -> Result<Self> {
+        let eax = u32::from_str_radix(&value.cpuid, 16)
+            .ok()
+            .filter(|_| value.cpuid.len() == 8)
+            .with_context(|| format!("sev_snp_tcb_requirements: invalid cpuid {}", value.cpuid))?;
+        let cpuid = sev_snp_qvl::AmdSnpCpuid::from_eax(eax);
+        // Only family 1Ah has an FMC SVN: an entry for it without one would
+        // pass any FMC, and an entry for another family with one would fail
+        // every report.
+        anyhow::ensure!(
+            (cpuid.family == 0x1a) == value.fmc.is_some(),
+            "sev_snp_tcb_requirements {}: set fmc for family 1Ah, and only for it",
+            value.cpuid
+        );
+        Ok(Self {
+            cpuid,
+            min_tcb: sev_snp_qvl::AmdSnpTcbVersion {
+                fmc: value.fmc,
+                bootloader: value.bootloader,
+                tee: value.tee,
+                snp: value.snp,
+                microcode: value.microcode,
+            },
+        })
+    }
+}
+
+/// Parse the JSON list of minimum TCBs, as governance publishes it.
+pub fn sev_snp_tcb_requirements_from_json(
+    json: &str,
+) -> Result<Vec<sev_snp_qvl::AmdSnpTcbRequirement>> {
+    let mut seen = std::collections::HashSet::new();
+    serde_json::from_str::<Vec<SevSnpTcbRequirement>>(json)?
+        .iter()
+        .map(|requirement| {
+            let parsed = sev_snp_qvl::AmdSnpTcbRequirement::try_from(requirement)?;
+            anyhow::ensure!(
+                seen.insert(parsed.cpuid),
+                "sev_snp_tcb_requirements lists cpuid {} twice",
+                requirement.cpuid
+            );
+            Ok(parsed)
+        })
+        .collect()
 }
 
 pub struct AttestationVerifier {
@@ -136,6 +269,16 @@ impl AttestationVerifier {
                 sev_snp = sev_snp.with_root(product, root);
             }
         }
+        let sev_snp_tcb_requirements = config
+            .sev_snp_tcb_requirements_file
+            .as_deref()
+            .map(|path| {
+                sev_snp_tcb_requirements_from_json(&fs_err::read_to_string(path)?).with_context(
+                    || format!("invalid SEV-SNP TCB requirements in {}", path.display()),
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
         let pccs = config
             .urls
             .pccs
@@ -154,7 +297,7 @@ impl AttestationVerifier {
             gcp_tpm,
             aws_nitro_enclave: nsm(aws_nitro_enclave.as_deref(), "AWS Nitro Enclave")?,
             aws_nitro_tpm: nsm(aws_nitro_tpm.as_deref(), "AWS NitroTPM")?,
-            sev_snp,
+            sev_snp: sev_snp.with_tcb_requirements(sev_snp_tcb_requirements),
             amd_kds: AmdKdsClient::with_base_url(amd_kds)?,
             allowed_collateral_hosts: config
                 .allowed_collateral_hosts
@@ -196,6 +339,10 @@ impl AttestationVerifier {
             .duration_since(SystemTime::UNIX_EPOCH)
             .context("system clock is before UNIX epoch")?
             .as_secs();
+        // Collateral expiry, clock skew, Fmspc mismatch and TCB recovery are
+        // not quote-content failures: wrapping them as a verdict would 422
+        // every TDX guest until PCCS recovered, then guest backoff would hold
+        // them for up to an hour.
         self.tdx.verify(quote, &collateral, now)
     }
 }
@@ -388,6 +535,13 @@ fn replay_runtime_events<H: Hasher>(
     to_event: Option<&str>,
 ) -> H::Output {
     cc_eventlog::replay_events::<H>(runtime_events, to_event)
+}
+
+fn validate_runtime_events(runtime_events: &[RuntimeEvent]) -> Result<()> {
+    runtime_events
+        .iter()
+        .try_for_each(RuntimeEvent::validate)
+        .map_err(|err| verdict(err.context("invalid runtime event")))
 }
 
 fn find_event(runtime_events: &[RuntimeEvent], name: &str) -> Result<RuntimeEvent> {
@@ -664,7 +818,7 @@ pub type VerifiedAttestation = Attestation<DstackVerifiedReport>;
 pub struct TdxQuote {
     /// The quote gererated by Intel QE
     pub quote: Vec<u8>,
-    /// The event log
+    /// Platform event log (`imr == 3` entries are not verified against `runtime_events`).
     pub event_log: Vec<TdxEvent>,
 }
 
@@ -708,7 +862,7 @@ pub enum VersionedAttestation {
         /// The attestation report
         attestation: Attestation,
     },
-    /// CBOR-encoded attestation schema.
+    /// MessagePack-encoded attestation schema.
     V1 {
         /// The version 1 attestation.
         attestation: AttestationV1,
@@ -848,7 +1002,7 @@ pub trait TdxAttestationExt {
     /// Returns the raw TDX quote bytes if the attestation is backed by TDX.
     fn tdx_quote_bytes(&self) -> Option<Vec<u8>>;
 
-    /// Returns the parsed TDX event log if the attestation is backed by TDX.
+    /// Returns the platform TDX event log (`imr == 3` entries are not verified against `runtime_events`).
     fn tdx_event_log(&self) -> Option<&[TdxEvent]>;
 
     /// Returns the TDX event log serialized as JSON.
@@ -931,6 +1085,8 @@ impl AttestationV1 {
     #[errify::errify("decode app info")]
     pub fn decode_app_info_ex(&self, boottime_mr: bool, vm_config: &str) -> Result<AppInfo> {
         let runtime_events = self.stack.runtime_events();
+        // Same value the verified path derives, so `Info` and the verifier agree.
+        let device_id = sha256(unverified_device_id(&self.platform).unwrap_or_default()).to_vec();
 
         let non_snp_context = || -> Result<(Vec<u8>, [u8; 32], Vec<u8>)> {
             let key_provider_info = if boottime_mr {
@@ -956,7 +1112,7 @@ impl AttestationV1 {
             AppInfo {
                 app_id: find_event_payload(runtime_events, "app-id").unwrap_or_default(),
                 instance_id: find_event_payload(runtime_events, "instance-id").unwrap_or_default(),
-                device_id: sha256(Vec::<u8>::new()).to_vec(),
+                device_id: device_id.clone(),
                 mr_system: mrs.mr_system,
                 mr_aggregated: mrs.mr_aggregated,
                 key_provider_info,
@@ -1058,7 +1214,9 @@ impl AttestationV1 {
             let report_data: [u8; 64] = stack.report_data()?;
             let expected = QuoteContentType::AppData.to_report_data(payload.as_bytes());
             if report_data != expected {
-                bail!("report_data does not match report_data_payload");
+                return Err(verdict(anyhow!(
+                    "report_data does not match report_data_payload"
+                )));
             }
         }
         let (report_data, runtime_events, config) = match stack {
@@ -1081,6 +1239,7 @@ impl AttestationV1 {
                 config,
             ),
         };
+        validate_runtime_events(&runtime_events)?;
         let report = match &platform {
             PlatformEvidence::Tdx { quote, .. } => DstackVerifiedReport::DstackTdx(
                 verify_tdx_quote_with_events(verifier, quote, &runtime_events, &report_data)
@@ -1099,7 +1258,7 @@ impl AttestationV1 {
                     .context("failed to verify TPM quote")?;
                 let qualifying_data = sha256(quote);
                 if tpm_report.attest.qualified_data != qualifying_data[..] {
-                    bail!("tpm qualified_data mismatch");
+                    return Err(verdict(anyhow!("tpm qualified_data mismatch")));
                 }
                 let pcr_ind: u32 = 14; // GcpTdx runtime PCR
                 let replayed_rt_pcr = cc_eventlog::replay_events::<Sha256>(&runtime_events, None);
@@ -1107,11 +1266,11 @@ impl AttestationV1 {
                     .get_pcr(pcr_ind)
                     .context("no runtime PCR in TPM report")?;
                 if replayed_rt_pcr != quoted_rt_pcr[..] {
-                    bail!(
+                    return Err(verdict(anyhow!(
                         "PCR{pcr_ind} mismatch, quoted: {}, replayed: {}",
                         hex::encode(quoted_rt_pcr),
                         hex::encode(replayed_rt_pcr),
-                    );
+                    )));
                 }
                 DstackVerifiedReport::DstackGcpTdx {
                     tdx_report,
@@ -1127,10 +1286,12 @@ impl AttestationV1 {
                     .verify(&nsm.nsm_quote, None, now)
                     .context("NSM attestation verification failed")?;
                 let Some(user_data) = verified_report.user_data.clone() else {
-                    bail!("NSM attestation document does not contain user_data");
+                    return Err(verdict(anyhow!(
+                        "NSM attestation document does not contain user_data"
+                    )));
                 };
                 if user_data != report_data[..] {
-                    bail!("NSM user_data does not match report_data");
+                    return Err(verdict(anyhow!("NSM user_data does not match report_data")));
                 }
                 // Use the PCRs from the signature-verified report, not a
                 // re-parse of the raw document, so the values that feed
@@ -1163,7 +1324,8 @@ impl AttestationV1 {
                 let verified = verifier
                     .sev_snp
                     .fetch_and_verify(&verifier.amd_kds, report, cert_chain, &report_data)
-                    .await?;
+                    .await
+                    .map_err(map_snp_error)?;
                 verify_snp_mr_config_host_data(mr_config, &verified.host_data)?;
                 DstackVerifiedReport::DstackAmdSevSnp(verified)
             }
@@ -1172,8 +1334,7 @@ impl AttestationV1 {
         match &platform {
             PlatformEvidence::Tdx { event_log, .. }
             | PlatformEvidence::GcpTdx { event_log, .. } => {
-                cc_eventlog::tdx::validate_v2_preimages(event_log)
-                    .context("Failed to validate TDX V2 event digest preimages")?;
+                validate_tdx_event_preimages(event_log)?;
             }
             _ => {}
         }
@@ -1195,7 +1356,7 @@ impl AttestationV1 {
     ) -> Result<VerifiedAttestation> {
         let expected_report_data = QuoteContentType::RaTlsCert.to_report_data(ra_pubkey_der);
         if self.report_data()? != expected_report_data {
-            bail!("report data mismatch");
+            return Err(verdict(anyhow!("report data mismatch")));
         }
         self.verify(verifier).await
     }
@@ -1330,14 +1491,14 @@ fn aws_nitro_tpm_verify_event_pcr(
     pcrs: &std::collections::BTreeMap<u16, Vec<u8>>,
     runtime_events: &[RuntimeEvent],
 ) -> Result<()> {
-    let quoted = aws_nitro_tpm_pcr(pcrs, AWS_NITRO_TPM_EVENT_PCR)?;
+    let quoted = aws_nitro_tpm_pcr(pcrs, AWS_NITRO_TPM_EVENT_PCR).map_err(verdict)?;
     let replayed = aws_nitro_tpm_replayed_event_pcr(runtime_events, false);
     if quoted != replayed.as_slice() {
-        bail!(
+        return Err(verdict(anyhow!(
             "PCR{AWS_NITRO_TPM_EVENT_PCR} mismatch, quoted: {}, replayed: {}",
             hex::encode(quoted),
             hex::encode(replayed),
-        );
+        )));
     }
     Ok(())
 }
@@ -1480,7 +1641,7 @@ pub struct Attestation<R = ()> {
     /// The quote
     pub quote: AttestationQuote,
 
-    /// Runtime events carried by runtime-event-sourced platforms.
+    /// Authoritative runtime events replayed against RTMR3 / PCR14 and read by `decode_app_info*`.
     pub runtime_events: Vec<RuntimeEvent>,
 
     /// The report data
@@ -1582,6 +1743,42 @@ impl<T> Attestation<T> {
     }
 }
 
+/// The raw device id the verified path reads from each platform's report
+/// (see `GetDeviceId`), taken from the unverified evidence. SEV-SNP derives
+/// its device id separately; `None` keeps the previous empty value.
+fn unverified_device_id(platform: &PlatformEvidence) -> Option<Vec<u8>> {
+    match platform {
+        PlatformEvidence::Tdx { quote, .. } | PlatformEvidence::GcpTdx { quote, .. } => {
+            tdx_ppid(quote)
+        }
+        PlatformEvidence::NitroEnclave { nsm_quote } => {
+            nsm_attest::AttestationDocument::from_cose(nsm_quote)
+                .ok()?
+                .pcrs
+                .get(&4)
+                .cloned()
+        }
+        PlatformEvidence::AwsNitroTpm { attestation_doc } => {
+            let cose = nsm_qvl::CoseSign1::from_bytes(attestation_doc).ok()?;
+            let doc = nsm_qvl::AttestationDocument::from_cbor(&cose.payload).ok()?;
+            Some(doc.module_id.into_bytes())
+        }
+        PlatformEvidence::SevSnp { .. } => None,
+    }
+}
+
+/// The PPID from the PCK certificate embedded in a TDX quote, which the
+/// verifier hashes into the device id. `None` when the quote carries no PCK
+/// chain: the verifier then fetches the certificate from PCCS, which an
+/// unverified decode cannot do.
+fn tdx_ppid(quote: &[u8]) -> Option<Vec<u8>> {
+    let quote = Quote::parse(quote).ok()?;
+    let chain = quote.raw_cert_chain().ok()?;
+    dcap_qvl::intel::parse_pck_extension_from_pem(chain)
+        .ok()
+        .map(|ext| ext.ppid)
+}
+
 pub trait GetDeviceId {
     fn get_devide_id(&self) -> Vec<u8>;
 
@@ -1650,11 +1847,11 @@ fn verify_snp_mr_config_host_data(
         .context("Invalid amd sev-snp mr_config document")?;
     let expected = MrConfigV3::snp_host_data_from_document(mr_config_document);
     if expected != *host_data {
-        bail!(
+        return Err(verdict(anyhow!(
             "amd sev-snp HOST_DATA mismatch, quoted: {}, expected: {}",
             hex::encode(host_data),
             hex::encode(expected),
-        );
+        )));
     }
     Ok(mr_config)
 }
@@ -1822,20 +2019,20 @@ async fn verify_tdx_quote_with_events(
         .verify_tdx_quote(quote)
         .await
         .context("failed to verify TDX quote")?;
-    validate_tcb(&tdx_report)?;
+    validate_tcb(&tdx_report).map_err(verdict)?;
 
     let td_report = tdx_report.report.as_td10().context("no td report")?;
     let replayed_rtmr = replay_runtime_events::<Sha384>(runtime_events, None);
     if replayed_rtmr != td_report.rt_mr3 {
-        bail!(
+        return Err(verdict(anyhow!(
             "RTMR3 mismatch, quoted: {}, replayed: {}",
             hex::encode(td_report.rt_mr3),
             hex::encode(replayed_rtmr)
-        );
+        )));
     }
 
     if td_report.report_data != report_data[..] {
-        bail!("tdx report_data mismatch");
+        return Err(verdict(anyhow!("tdx report_data mismatch")));
     }
     Ok(tdx_report)
 }
@@ -1853,10 +2050,14 @@ fn verify_aws_nitro_tpm_attestation_doc(
         .context("COSE attestation document verification failed")?;
 
     let Some(user_data) = verified_report.user_data.clone() else {
-        bail!("NitroTPM attestation document does not contain user_data");
+        return Err(verdict(anyhow!(
+            "NitroTPM attestation document does not contain user_data"
+        )));
     };
     if user_data != report_data[..] {
-        bail!("NitroTPM user_data does not match report_data");
+        return Err(verdict(anyhow!(
+            "NitroTPM user_data does not match report_data"
+        )));
     }
 
     aws_nitro_tpm_verify_event_pcr(&verified_report.pcrs, runtime_events)?;
@@ -2082,6 +2283,36 @@ impl<T: GetDeviceId> Attestation<T> {
 }
 
 impl<T> Attestation<T> {
+    /// The app key epoch the launch measurement binds, if any.
+    ///
+    /// It is the boot-time `app-epoch` event where a register replays the runtime
+    /// events, and the MrConfigV3 pin on SEV-SNP, whose `HOST_DATA` binds the
+    /// document. Nitro Enclave binds neither.
+    pub fn decode_app_epoch(&self) -> Result<Option<u32>> {
+        match &self.quote {
+            AttestationQuote::DstackAmdSevSnp(q) => Ok(MrConfigV3::from_document(&q.mr_config)
+                .context("invalid amd sev-snp mr_config")?
+                .app_epoch),
+            AttestationQuote::DstackNitroEnclave(_) => Ok(None),
+            AttestationQuote::DstackTdx(_)
+            | AttestationQuote::DstackGcpTdx(_)
+            | AttestationQuote::DstackAwsNitroTpm(_) => {
+                match find_event_payloads(&self.runtime_events, "app-epoch").as_slice() {
+                    [] => Ok(None),
+                    [payload] => {
+                        let epoch = payload
+                            .as_slice()
+                            .try_into()
+                            .ok()
+                            .context("app-epoch event must be a 4-byte big-endian integer")?;
+                        Ok(Some(u32::from_be_bytes(epoch)))
+                    }
+                    _ => bail!("multiple app-epoch events"),
+                }
+            }
+        }
+    }
+
     /// Decode the quote
     pub fn decode_tdx_quote(&self) -> Result<Quote> {
         let Some(tdx_quote) = self.tdx_quote() else {
@@ -2349,6 +2580,7 @@ impl Attestation {
         verifier: &AttestationVerifier,
         now: Option<SystemTime>,
     ) -> Result<VerifiedAttestation> {
+        validate_runtime_events(&self.runtime_events)?;
         let report = match &self.quote {
             AttestationQuote::DstackTdx(q) => {
                 let report = self.verify_tdx(verifier, &q.quote).await?;
@@ -2363,7 +2595,8 @@ impl Attestation {
                         &q.cert_chain,
                         &self.report_data,
                     )
-                    .await?;
+                    .await
+                    .map_err(map_snp_error)?;
                 verify_snp_mr_config_host_data(&q.mr_config, &verified.host_data)?;
                 DstackVerifiedReport::DstackAmdSevSnp(verified)
             }
@@ -2400,12 +2633,10 @@ impl Attestation {
 
         match &self.quote {
             AttestationQuote::DstackTdx(q) => {
-                cc_eventlog::tdx::validate_v2_preimages(&q.event_log)
-                    .context("Failed to validate TDX V2 event digest preimages")?;
+                validate_tdx_event_preimages(&q.event_log)?;
             }
             AttestationQuote::DstackGcpTdx(q) => {
-                cc_eventlog::tdx::validate_v2_preimages(&q.tdx_quote.event_log)
-                    .context("Failed to validate TDX V2 event digest preimages")?;
+                validate_tdx_event_preimages(&q.tdx_quote.event_log)?;
             }
             _ => {}
         }
@@ -2451,7 +2682,7 @@ impl Attestation {
     ) -> Result<VerifiedAttestation> {
         let expected_report_data = QuoteContentType::RaTlsCert.to_report_data(ra_pubkey_der);
         if self.report_data != expected_report_data {
-            bail!("report data mismatch");
+            return Err(verdict(anyhow!("report data mismatch")));
         }
         self.verify(verifier).await
     }
@@ -2582,6 +2813,7 @@ pub fn validate_tcb(report: &TdxVerifiedReport) -> Result<()> {
     }
     match &report.report {
         Report::TD15(report) => validate_td15(report),
+        Report::TD15Ex(report) => validate_td15(&report.base),
         Report::TD10(report) => validate_td10(report),
         Report::SgxEnclave(report) => validate_sgx(report),
     }
@@ -2626,6 +2858,79 @@ pub struct AppInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unverified_tdx_device_id_matches_verifier() {
+        // Sample quote and collateral from dcap-qvl 0.7.0 (`sample/tdx_quote*`).
+        let quote = include_bytes!("../tests/tdx_quote.bin");
+        let collateral: dcap_qvl::QuoteCollateralV3 =
+            serde_json::from_slice(include_bytes!("../tests/tdx_quote_collateral.json")).unwrap();
+        // 2025-06-20, inside the collateral's validity.
+        let verified = dcap_qvl::verify::verify(quote, &collateral, 1_750_414_563).unwrap();
+        assert_eq!(tdx_ppid(quote), Some(verified.ppid));
+        assert_eq!(tdx_ppid(&[]), None);
+    }
+
+    #[test]
+    fn validate_tcb_refuses_debug_seam_signer_and_service_td() {
+        /// The report types have no `Default`.
+        fn zeroed<T: Decode>() -> T {
+            T::decode(&mut &[0u8; 1024][..]).unwrap()
+        }
+
+        let quote = include_bytes!("../tests/tdx_quote.bin");
+        let collateral: dcap_qvl::QuoteCollateralV3 =
+            serde_json::from_slice(include_bytes!("../tests/tdx_quote_collateral.json")).unwrap();
+        let verified = dcap_qvl::verify::verify(quote, &collateral, 1_750_414_563).unwrap();
+        let refusal = |report| {
+            let report = TdxVerifiedReport {
+                report,
+                ..verified.clone()
+            };
+            validate_tcb(&report).err().map(|err| err.to_string())
+        };
+        let as_td15 = |base, mr_service_td| TDReport15 {
+            base,
+            mr_service_td,
+            ..zeroed()
+        };
+        let as_td15_ex = |base| dcap_qvl::quote::TDReport15Ex { base, ..zeroed() };
+
+        let clean = *verified.report.as_td10().unwrap();
+        let mut debug = clean;
+        debug.td_attributes[0] |= 0x01;
+        let mut seam_signer = clean;
+        seam_signer.mr_signer_seam[47] = 1;
+        for (td10, expected) in [
+            (clean, None),
+            (debug, Some("Debug mode is not allowed")),
+            (seam_signer, Some("Invalid mr signer seam")),
+        ] {
+            let td15 = as_td15(td10, [0; 48]);
+            for report in [
+                Report::TD10(td10),
+                Report::TD15(td15),
+                Report::TD15Ex(as_td15_ex(td15)),
+            ] {
+                assert_eq!(refusal(report).as_deref(), expected);
+            }
+        }
+
+        let mut service_td = [0; 48];
+        service_td[47] = 1;
+        let td15 = as_td15(clean, service_td);
+        for report in [Report::TD15(td15), Report::TD15Ex(as_td15_ex(td15))] {
+            assert_eq!(refusal(report).as_deref(), Some("Invalid mr service td"));
+        }
+
+        let mut enclave: EnclaveReport = zeroed();
+        assert_eq!(refusal(Report::SgxEnclave(enclave)), None);
+        enclave.attributes[0] |= 0x02;
+        assert_eq!(
+            refusal(Report::SgxEnclave(enclave)).as_deref(),
+            Some("Debug mode is not allowed")
+        );
+    }
 
     #[test]
     fn app_info_defaults_missing_init_script_hashes() {
@@ -2680,6 +2985,51 @@ mod tests {
     fn production_attestation_verifier_loads_all_safe_defaults() {
         AttestationVerifier::load(&AttestationVerifierConfig::default())
             .expect("production roots and URLs must load");
+    }
+
+    #[test]
+    fn sev_snp_tcb_requirements_are_read_and_checked_during_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("requirements.json");
+        let load = |json: Option<&str>| {
+            if let Some(json) = json {
+                fs_err::write(&file, json).unwrap();
+            }
+            AttestationVerifier::load(&AttestationVerifierConfig {
+                sev_snp_tcb_requirements_file: Some(file.clone()),
+                ..Default::default()
+            })
+            .err()
+            .map(|err| format!("{err:#}"))
+        };
+        let entry = |cpuid: &str, fmc: &str| {
+            format!(r#"{{"cpuid":"{cpuid}","bootloader":1,"tee":1,"snp":1,"microcode":1{fmc}}}"#)
+        };
+        let (milan, turin) = (entry("00a00f11", ""), entry("00b00f21", r#","fmc":1"#));
+        assert!(load(None).unwrap().contains("requirements.json"));
+        let milan_x = entry("00A00F12", "");
+        assert_eq!(load(Some(&format!("[{milan},{milan_x},{turin}]"))), None);
+        assert_eq!(load(Some("[]")), None);
+
+        for (json, expected) in [
+            (format!("[{}]", entry("00b00f21", "")), "only for it"),
+            (
+                format!("[{}]", entry("00a10f11", r#","fmc":1"#)),
+                "only for it",
+            ),
+            (format!("[{}]", entry("milan", "")), "invalid cpuid"),
+            (format!("[{}]", entry("0x00a00f11", "")), "invalid cpuid"),
+            (format!("[{}]", entry("a00f11", "")), "invalid cpuid"),
+            (format!("[{milan},{milan}]"), "twice"),
+            (
+                format!("[{}]", entry("00a00f11", r#","advisory_id":"AMD-SB-1""#)),
+                "unknown field",
+            ),
+            (String::new(), "invalid SEV-SNP TCB requirements"),
+        ] {
+            let error = load(Some(&json)).unwrap_or_default();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -2779,6 +3129,136 @@ mod tests {
             config: "{}".into(),
             report: (),
         }
+    }
+
+    #[test]
+    fn app_epoch_comes_from_the_boot_time_event() {
+        let with_events = |events: Vec<RuntimeEvent>| Attestation {
+            runtime_events: events,
+            ..dummy_tdx_attestation([0; 64])
+        };
+        let epoch = |epoch: u32| v1_event("app-epoch".into(), epoch.to_be_bytes().to_vec());
+        let ready = || v1_event("system-ready".into(), Vec::new());
+
+        assert_eq!(with_events(vec![]).decode_app_epoch().unwrap(), None);
+        assert_eq!(
+            with_events(vec![epoch(3), ready()])
+                .decode_app_epoch()
+                .unwrap(),
+            Some(3)
+        );
+        // Events after system-ready are the application's own.
+        assert_eq!(
+            with_events(vec![ready(), epoch(3)])
+                .decode_app_epoch()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            with_events(vec![epoch(3), ready(), epoch(1)])
+                .decode_app_epoch()
+                .unwrap(),
+            Some(3)
+        );
+        assert!(with_events(vec![epoch(3), epoch(1)])
+            .decode_app_epoch()
+            .is_err());
+        assert!(with_events(vec![v1_event("app-epoch".into(), vec![1])])
+            .decode_app_epoch()
+            .is_err());
+    }
+
+    #[test]
+    fn app_epoch_without_a_runtime_register() {
+        let with_quote = |quote| Attestation {
+            quote,
+            // A runtime event never stands in for the bound document.
+            runtime_events: vec![v1_event("app-epoch".into(), 3u32.to_be_bytes().to_vec())],
+            ..dummy_tdx_attestation([0; 64])
+        };
+        let snp = |mr_config: String| {
+            with_quote(AttestationQuote::DstackAmdSevSnp(SnpQuote {
+                report: Vec::new(),
+                cert_chain: Vec::new(),
+                mr_config,
+            }))
+        };
+        let document = |app_epoch| {
+            MrConfigV3::new(
+                vec![0x11; 20],
+                vec![0x22; 32],
+                None,
+                dstack_types::KeyProviderKind::Kms,
+                vec![0x33; 33],
+                vec![0x44; 20],
+            )
+            .with_app_epoch(app_epoch)
+            .to_canonical_json()
+        };
+
+        assert_eq!(snp(document(Some(1))).decode_app_epoch().unwrap(), Some(1));
+        assert_eq!(snp(document(None)).decode_app_epoch().unwrap(), None);
+        assert!(snp("{}".into()).decode_app_epoch().is_err());
+        let nitro = with_quote(AttestationQuote::DstackNitroEnclave(DstackNitroQuote {
+            nsm_quote: Vec::new(),
+        }));
+        assert_eq!(nitro.decode_app_epoch().unwrap(), None);
+    }
+
+    #[test]
+    fn snp_report_data_mismatch_is_a_quote_verdict() {
+        let err = map_snp_error(anyhow!(sev_snp_qvl::ReportDataMismatch));
+        assert!(quote_is_verdict(&err), "{err:#}");
+        let err = map_snp_error(anyhow!("kds unavailable"));
+        assert!(!quote_is_verdict(&err), "{err:#}");
+    }
+
+    #[test]
+    fn nested_snp_report_data_mismatch_survives_verdict_wrap() {
+        let nested = anyhow!(sev_snp_qvl::ReportDataMismatch).context("snp quote verify");
+        assert!(sev_snp_qvl::report_data_mismatch(&nested), "{nested:#}");
+        let wrapped = map_snp_error(nested);
+        assert!(quote_is_verdict(&wrapped), "{wrapped:#}");
+        assert!(
+            sev_snp_qvl::report_data_mismatch(&wrapped),
+            "typed ReportDataMismatch must remain in the chain after verdict wrap, got {wrapped:#}"
+        );
+        let rendered = format!("{wrapped:#}");
+        assert!(
+            rendered.contains("amd sev-snp report_data mismatch"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("snp quote verify"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn tdx_pccs_fetch_failure_is_not_a_quote_verdict() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let verifier = AttestationVerifier::new_prod(Some(&CollateralUrls {
+            pccs: Some(format!("http://{addr}")),
+            amd_kds: None,
+        }))
+        .unwrap();
+        let err = verifier
+            .verify_tdx_quote(include_bytes!("../tests/tdx_quote.bin"))
+            .await
+            .unwrap_err();
+        assert!(!quote_is_verdict(&err), "{err:#}");
+    }
+
+    #[test]
+    fn tdx_v2_preimage_failures_are_quote_verdicts() {
+        let mut event = TdxEvent::from(RuntimeEvent::new(
+            "app-id".into(),
+            b"fixture".to_vec(),
+            EventLogVersion::V2,
+        ));
+        event.fill_preimage();
+        event.preimage = None;
+        let err = validate_tdx_event_preimages(&[event]).unwrap_err();
+        assert!(quote_is_verdict(&err), "{err:#}");
     }
 
     fn tdx_event(imr: u32, event_type: u32, event_payload: &[u8]) -> TdxEvent {
@@ -3064,6 +3544,52 @@ mod tests {
     }
 
     #[test]
+    fn app_info_reads_the_first_identity_events_before_system_ready() {
+        let names = ["app-id", "compose-hash", "instance-id", "key-provider"];
+        // The payloads of these events, which both copies of the decoder must read alike.
+        let identity = |runtime_events: Vec<RuntimeEvent>| {
+            let attestation = Attestation {
+                quote: AttestationQuote::DstackTdx(TdxQuote {
+                    quote: include_bytes!("../tests/tdx_quote.bin").to_vec(),
+                    event_log: Vec::new(),
+                }),
+                runtime_events,
+                ..dummy_tdx_attestation([0; 64])
+            };
+            let [v1, legacy] = [
+                attestation.clone().into_v1().decode_app_info(false),
+                attestation.decode_app_info(false),
+            ]
+            .map(|info| {
+                let info = info.unwrap();
+                [
+                    info.app_id,
+                    info.compose_hash,
+                    info.instance_id,
+                    info.key_provider_info,
+                ]
+            });
+            assert_eq!(v1, legacy);
+            legacy
+        };
+        let events = |run: &str| {
+            names.map(|name| v1_event(name.into(), format!("{name} {run}").into_bytes()))
+        };
+        let payloads = |run| events(run).map(|event| event.payload);
+        let missing = names.map(|_| Vec::<u8>::new());
+        let ready = [v1_event("system-ready".into(), Vec::new())];
+
+        let twice = [events("1"), events("2")].concat();
+        assert_eq!(identity(twice), payloads("1"));
+        // Events after system-ready are the application's own.
+        let later = [&events("1")[..], &ready, &events("2")].concat();
+        assert_eq!(identity(later), payloads("1"));
+        let only_later = [&ready[..], &events("2")].concat();
+        assert_eq!(identity(only_later), missing);
+        assert_eq!(identity(Vec::new()), missing);
+    }
+
+    #[test]
     fn nitro_pcrs_from_verified_extracts_0_1_2_4() {
         let mut map = std::collections::BTreeMap::new();
         map.insert(0u16, vec![0xaa; 48]);
@@ -3187,6 +3713,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(format!("{err:#}").contains("PCR 14 not found"));
+        assert!(quote_is_verdict(&err), "{err:#}");
 
         let mut mismatched_pcrs = pcrs.clone();
         mismatched_pcrs.insert(AWS_NITRO_TPM_EVENT_PCR, vec![0xff; 48]);
@@ -3200,6 +3727,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(format!("{err:#}").contains("PCR14 mismatch"));
+        assert!(quote_is_verdict(&err), "{err:#}");
         Ok(())
     }
 

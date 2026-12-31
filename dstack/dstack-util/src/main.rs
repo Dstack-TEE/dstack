@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use dstack_attest::emit_runtime_event;
 use dstack_types::{KeyProvider, KeyProviderKind};
@@ -14,7 +14,7 @@ use k256::schnorr::SigningKey;
 use ra_rpc::Attestation;
 use ra_tls::{
     attestation::{AttestationQuote, QuoteContentType, VersionedAttestation},
-    cert::{generate_ra_cert, generate_ra_cert_with_app_id},
+    cert::{generate_ra_cert, generate_self_signed_ra_cert},
     kdf::{derive_key, derive_p256_key_pair_from_bytes},
     rcgen::KeyPair,
 };
@@ -32,7 +32,6 @@ use utils::AppKeys;
 mod crypto;
 mod docker_compose;
 mod gateway_checker;
-mod gpu_info;
 mod host_api;
 mod host_shared;
 mod parse_env_file;
@@ -102,10 +101,28 @@ enum Commands {
     Decrypt(DecryptArgs),
     /// Encrypt data for an app using its KMS-provided environment encryption key
     Encrypt(EncryptArgs),
-    /// Sample NVIDIA GPU telemetry through NVML and print it as JSON
-    GpuInfo,
     /// Exec a command with extra environment variables from a JSON object file
     ExecWithEnv(ExecWithEnvArgs),
+    /// Check environment variables of this process against value specs
+    ValidateEnv(ValidateEnvArgs),
+    /// Copy environment variables from `env` in the user config into the env file
+    ImportEnv(ImportEnvArgs),
+}
+
+#[derive(Parser)]
+struct ValidateEnvArgs {
+    /// App compose file whose `allowed_envs` specs also apply
+    #[arg(long)]
+    compose: Option<PathBuf>,
+    /// JSON object mapping variable names to values, checked instead of the environment
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+    /// Accept variables that no spec or `allowed_envs` entry names
+    #[arg(long)]
+    allow_unlisted: bool,
+    /// Variables to allow, as `NAME` or `NAME: spec`; an unset variable counts as empty
+    #[arg(required_unless_present = "compose", value_parser = env_spec)]
+    specs: Vec<String>,
 }
 
 #[derive(Parser)]
@@ -113,9 +130,142 @@ struct ExecWithEnvArgs {
     /// JSON object mapping variable names to values
     #[arg(long)]
     env_file: PathBuf,
+    /// App compose file; variables must be in its `allowed_envs` and match the specs there
+    #[arg(long)]
+    compose: Option<PathBuf>,
     /// Command to exec, with its arguments
     #[arg(last = true, required = true)]
     command: Vec<String>,
+}
+
+#[derive(Parser)]
+struct ImportEnvArgs {
+    /// Import every variable under `env` in the user config
+    #[arg(long, conflicts_with = "names")]
+    all: bool,
+    /// User config holding the variables under `env` [default: .user-config in the host-shared dir]
+    #[arg(long)]
+    user_config: Option<PathBuf>,
+    /// JSON object of variables to merge into [default: .decrypted-env.json in the host-shared
+    /// dir, with .decrypted-env beside it rewritten to match]
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+    /// App compose file whose `allowed_envs` permits and constrains the variables
+    /// [default: app-compose.json in the host-shared dir]
+    #[arg(long)]
+    compose: Option<PathBuf>,
+    /// Variables to import
+    #[arg(required_unless_present = "all")]
+    names: Vec<String>,
+}
+
+type Envs = std::collections::BTreeMap<String, String>;
+
+#[derive(serde::Deserialize, Default)]
+struct UserConfig {
+    #[serde(default)]
+    env: Envs,
+}
+
+fn load_envs(path: &Path) -> Result<Envs> {
+    utils::deserialize_json_file(path)
+        .with_context(|| format!("failed to load env from {}", path.display()))
+}
+
+fn load_allowed_envs(path: &Path) -> Result<Vec<String>> {
+    let compose: utils::AppCompose = utils::deserialize_json_file(path)
+        .with_context(|| format!("failed to load app compose from {}", path.display()))?;
+    Ok(compose.allowed_envs)
+}
+
+/// A bare name on the command line must be a variable name too, so that a mistyped
+/// `:` is not taken as a name that no variable has.
+fn env_spec(entry: &str) -> Result<String, value_spec::ParseError> {
+    let (name, _) = value_spec::split_named(entry)?;
+    value_spec::check_name(name)?;
+    Ok(entry.into())
+}
+
+fn cmd_validate_env(args: ValidateEnvArgs) -> Result<()> {
+    let mut not_utf8 = Vec::new();
+    let envs = match &args.env_file {
+        Some(path) => load_envs(path)?,
+        None => std::env::vars_os()
+            .filter_map(
+                |(name, value)| match (name.into_string(), value.into_string()) {
+                    (Ok(name), Ok(value)) => Some((name, value)),
+                    (name, _) => {
+                        not_utf8
+                            .push(name.unwrap_or_else(|name| name.to_string_lossy().into_owned()));
+                        None
+                    }
+                },
+            )
+            .collect(),
+    };
+    let mut entries = args.specs;
+    if let Some(compose) = &args.compose {
+        entries.extend(load_allowed_envs(compose)?);
+    }
+    let allowed = parse_env_file::parse_allowed_envs(&entries)?;
+    let checked = |name: &&String| !args.allow_unlisted || allowed.contains_key(*name);
+    if let Some(name) = not_utf8.iter().find(checked) {
+        bail!("env {name} is not valid UTF-8");
+    }
+    if !args.allow_unlisted {
+        parse_env_file::check_names(&allowed, envs.keys())?;
+    }
+    parse_env_file::check_env(&allowed, |name| envs.get(name).cloned())
+}
+
+fn cmd_import_env(args: ImportEnvArgs) -> Result<()> {
+    use dstack_types::shared_filenames::{
+        host_shared_dir, APP_COMPOSE, DECRYPTED_ENV, DECRYPTED_ENV_JSON, USER_CONFIG,
+    };
+
+    let shared = host_shared_dir();
+    let user_config = args.user_config.unwrap_or_else(|| shared.join(USER_CONFIG));
+    let shell_env_file = args.env_file.is_none().then(|| shared.join(DECRYPTED_ENV));
+    let env_file = args
+        .env_file
+        .unwrap_or_else(|| shared.join(DECRYPTED_ENV_JSON));
+    let compose = args.compose.unwrap_or_else(|| shared.join(APP_COMPOSE));
+
+    // The VMM writes no user config file for an empty user config.
+    let mut source = match fs::read_to_string(&user_config) {
+        Ok(config) => {
+            serde_json::from_str::<UserConfig>(&config)
+                .with_context(|| format!("failed to parse {}", user_config.display()))?
+                .env
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Envs::new(),
+        Err(err) => return Err(err.into()),
+    };
+    let names = match args.all {
+        true => source.keys().cloned().collect(),
+        false => args.names,
+    };
+    let mut allowed = parse_env_file::parse_allowed_envs(&load_allowed_envs(&compose)?)?;
+    parse_env_file::check_names(&allowed, &names)?;
+    allowed.retain(|name, _| names.contains(name));
+
+    let mut envs = load_envs(&env_file)?;
+    for (name, value) in names.iter().filter_map(|name| source.remove_entry(name)) {
+        if envs.get(&name).is_some_and(|existing| *existing != value) {
+            bail!("env {name} is already set to a different value");
+        }
+        envs.insert(name, value);
+    }
+    parse_env_file::check_limits(&envs)?;
+    parse_env_file::check_env(&allowed, |name| envs.get(name).cloned())?;
+    let json = serde_json::to_vec(&envs).context("failed to serialize env")?;
+    safe_write_with_mode(&env_file, json, 0o600)
+        .with_context(|| format!("failed to write {}", env_file.display()))?;
+    if let Some(path) = shell_env_file {
+        safe_write_with_mode(&path, parse_env_file::convert_env_to_str(&envs), 0o600)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    Ok(())
 }
 
 #[derive(Parser)]
@@ -311,7 +461,11 @@ struct QuoteReportArgs {
     #[arg(long)]
     report_data: Option<String>,
 
-    #[arg(long, default_value = "/dstack/.host-shared/.sys-config.json")]
+    #[arg(
+        long,
+        default_value_os_t = dstack_types::shared_filenames::host_shared_dir()
+            .join(dstack_types::shared_filenames::SYS_CONFIG)
+    )]
     sys_config: PathBuf,
 
     #[arg(short, long)]
@@ -388,6 +542,10 @@ struct GetKeysArgs {
     /// If not provided, TLS certificate verification is skipped for the initial connection.
     #[arg(long)]
     root_ca: Option<PathBuf>,
+
+    /// File holding the launch ticket to present, for apps that require one
+    #[arg(long)]
+    launch_ticket_file: Option<PathBuf>,
 }
 
 #[derive(Parser)]
@@ -638,10 +796,24 @@ fn cmd_attest_strip(args: AttestStripArgs) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_get_keys(args: GetKeysArgs) -> Result<()> {
-    use dstack_kms_rpc::kms_client::KmsClient;
-    use ra_rpc::client::RaClientConfig;
+/// Verify the KMS as system setup does: with the collateral service from the
+/// guest's sys-config and any trust anchors published in the guest.
+fn get_keys_verifier() -> Result<std::sync::Arc<ra_tls::attestation::AttestationVerifier>> {
+    use dstack_types::shared_filenames::{host_shared_dir, SYS_CONFIG};
+    let path = host_shared_dir().join(SYS_CONFIG);
+    let collateral_urls = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<dstack_types::SysConfig>(&text)
+            .context("failed to parse sys-config")?
+            .collateral_urls(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(err) => return Err(err).context("failed to read sys-config"),
+    };
+    Ok(std::sync::Arc::new(dstack_attest::default_verifier(
+        &collateral_urls,
+    )?))
+}
 
+async fn cmd_get_keys(args: GetKeysArgs) -> Result<()> {
     let kms_url = normalize_prpc_url(&args.kms_url);
 
     // Load root CA if provided for TLS pinning
@@ -653,80 +825,56 @@ async fn cmd_get_keys(args: GetKeysArgs) -> Result<()> {
         None
     };
 
-    // Step 1: Get temporary CA certificate
-    eprintln!("Connecting to KMS: {kms_url}");
-    let tls_no_check = root_ca_pem.is_none();
-    if tls_no_check {
-        eprintln!("Warning: no --root-ca provided, TLS certificate verification is disabled for initial connection");
-    }
-    let tmp_ca = {
-        let client = RaClientConfig::builder()
-            .remote_uri(kms_url.clone())
-            .tls_no_check(tls_no_check)
-            .tls_built_in_root_certs(false)
-            .maybe_tls_ca_cert(root_ca_pem.clone())
-            .build()
-            .into_client()
-            .context("failed to create client")?;
-        let kms_client = KmsClient::new(client);
-        kms_client
-            .get_temp_ca_cert()
-            .await
-            .context("Failed to get temp CA cert")?
-    };
-
-    // Step 2: Generate RA-TLS client certificate
     let app_id = decode_app_id(args.app_id.as_deref())?;
-    let cert_pair = generate_ra_cert_with_app_id(
-        tmp_ca.temp_ca_cert.clone(),
-        tmp_ca.temp_ca_key.clone(),
-        app_id,
-    )
-    .context("Failed to generate RA cert")?;
-
-    // Step 3: Create authenticated client and request app keys
-    let ra_client = RaClientConfig::builder()
-        .tls_no_check(false)
-        .tls_built_in_root_certs(false)
-        .remote_uri(kms_url.clone())
-        .tls_client_cert(cert_pair.cert_pem)
-        .tls_client_key(cert_pair.key_pem)
-        .tls_ca_cert(tmp_ca.ca_cert.clone())
-        .build()
-        .into_client()
-        .context("Failed to create RA client")?;
-
-    let kms_client = KmsClient::new(ra_client);
-    let response = kms_client
-        .get_app_key(dstack_kms_rpc::GetAppKeyRequest {
+    let launch_ticket = match &args.launch_ticket_file {
+        Some(path) => fs::read_to_string(path)
+            .context("failed to read the launch ticket")?
+            .trim()
+            .to_string(),
+        None => String::new(),
+    };
+    let cert_pair = generate_self_signed_ra_cert(app_id).context("Failed to generate RA cert")?;
+    let response = cert_client::request_app_keys(
+        kms_url.clone(),
+        dstack_kms_rpc::GetAppKeyRequest {
+            app_epoch: None,
             api_version: 1,
-            vm_config: "".to_string(),
-        })
-        .await
-        .context("Failed to get app key")?;
+            vm_config: String::new(),
+            root_epoch: None,
+            launch_ticket,
+        },
+        cert_pair,
+        get_keys_verifier()?,
+        root_ca_pem.clone(),
+        &[],
+    )
+    .await
+    .context("Failed to get app keys from the attested KMS")?;
+    let root_ca = root_ca_pem.unwrap_or(response.ca_cert);
 
-    // Step 4: Build AppKeys structure
-    let (_, ca_pem) = x509_parser::pem::parse_x509_pem(tmp_ca.ca_cert.as_bytes())
-        .context("Failed to parse CA cert")?;
+    // Build AppKeys from the authenticated response.
+    let (_, ca_pem) =
+        x509_parser::pem::parse_x509_pem(root_ca.as_bytes()).context("Failed to parse CA cert")?;
     let x509 = ca_pem.parse_x509().context("Failed to parse CA cert")?;
     let root_pubkey = x509.public_key().raw.to_vec();
 
     let keys = utils::AppKeys {
-        ca_cert: tmp_ca.ca_cert,
+        ca_cert: root_ca,
         disk_crypt_key: response.disk_crypt_key,
         env_crypt_key: response.env_crypt_key,
+        sealed_env_key: response.sealed_env_key,
         k256_key: response.k256_key,
         k256_signature: response.k256_signature,
         gateway_app_id: response.gateway_app_id,
         key_provider: KeyProvider::Kms {
+            app_epoch: response.app_epoch,
             url: kms_url,
             pubkey: root_pubkey,
-            tmp_ca_key: tmp_ca.temp_ca_key,
-            tmp_ca_cert: tmp_ca.temp_ca_cert,
+            root_epoch: response.root_epoch,
         },
     };
 
-    // Step 5: Output result
+    // Output result.
     let json = serde_json::to_string_pretty(&keys).context("Failed to serialize app keys")?;
     if let Some(output_path) = args.output {
         safe_write_with_mode(&output_path, &json, 0o600).context("Failed to write app keys")?;
@@ -741,9 +889,12 @@ async fn cmd_get_keys(args: GetKeysArgs) -> Result<()> {
 fn cmd_exec_with_env(args: ExecWithEnvArgs) -> Result<()> {
     use std::os::unix::process::CommandExt;
 
-    let envs: std::collections::BTreeMap<String, String> =
-        utils::deserialize_json_file(&args.env_file)
-            .with_context(|| format!("failed to load env from {}", args.env_file.display()))?;
+    let envs = load_envs(&args.env_file)?;
+    if let Some(compose) = &args.compose {
+        let allowed = parse_env_file::parse_allowed_envs(&load_allowed_envs(compose)?)?;
+        parse_env_file::check_names(&allowed, envs.keys())?;
+        parse_env_file::check_env(&allowed, |name| envs.get(name).cloned())?;
+    }
     let (program, program_args) = args.command.split_first().context("no command given")?;
     let err = std::process::Command::new(program)
         .args(program_args)
@@ -823,7 +974,7 @@ async fn cmd_encrypt(args: EncryptArgs) -> Result<()> {
         .transpose()?;
     let client = RaClientConfig::builder()
         .remote_uri(kms_url)
-        .tls_no_check(false)
+        .tls_skip_ca_verification(false)
         .tls_built_in_root_certs(root_ca_pem.is_none())
         .maybe_tls_ca_cert(root_ca_pem)
         .build()
@@ -1176,15 +1327,21 @@ fn cmd_gen_app_keys(args: GenAppKeysArgs) -> Result<()> {
     Ok(())
 }
 
+/// The CA key, disk key and app root key of `seed`.
+fn derive_seed_keys(seed: &[u8]) -> Result<(KeyPair, KeyPair, SigningKey)> {
+    let key = derive_p256_key_pair_from_bytes(seed, &["app-key".as_bytes()])?;
+    let disk_key = derive_p256_key_pair_from_bytes(seed, &["app-disk-key".as_bytes()])?;
+    let k256_key = derive_key(seed, &["app-k256-key".as_bytes()], 32)?;
+    let k256_key = SigningKey::from_bytes(&k256_key).context("Failed to parse k256 key")?;
+    Ok((key, disk_key, k256_key))
+}
+
 fn gen_app_keys_from_seed(
     seed: &[u8],
     provider: KeyProviderKind,
     mr: Option<Vec<u8>>,
 ) -> Result<AppKeys> {
-    let key = derive_p256_key_pair_from_bytes(seed, &["app-key".as_bytes()])?;
-    let disk_key = derive_p256_key_pair_from_bytes(seed, &["app-disk-key".as_bytes()])?;
-    let k256_key = derive_key(seed, &["app-k256-key".as_bytes()], 32)?;
-    let k256_key = SigningKey::from_bytes(&k256_key).context("Failed to parse k256 key")?;
+    let (key, disk_key, k256_key) = derive_seed_keys(seed)?;
     let key_provider = match provider {
         KeyProviderKind::None => KeyProvider::None {
             key: key.serialize_pem(),
@@ -1196,6 +1353,12 @@ fn gen_app_keys_from_seed(
         KeyProviderKind::Tpm => KeyProvider::Tpm {
             key: key.serialize_pem(),
             pubkey: key.public_key_der(),
+        },
+        KeyProviderKind::SevSnp => KeyProvider::SevSnp {
+            key: key.serialize_pem(),
+        },
+        KeyProviderKind::TdxSeal => KeyProvider::TdxSeal {
+            key: key.serialize_pem(),
         },
         KeyProviderKind::Kms => {
             anyhow::bail!("KMS keys must be fetched from the KMS server")
@@ -1230,6 +1393,7 @@ fn make_app_keys(
     Ok(AppKeys {
         disk_crypt_key: sha256(&disk_key.serialize_der()).to_vec(),
         env_crypt_key: vec![],
+        sealed_env_key: vec![],
         k256_key: k256_key.to_bytes().to_vec(),
         k256_signature: vec![],
         gateway_app_id: "".to_string(),
@@ -1573,19 +1737,11 @@ async fn cmd_tpm_verify(args: TpmVerifyArgs) -> Result<()> {
             println!();
             println!("=== Verification Result ===");
             println!(
-                "  AK Certificate Chain (webpki + CRL): {}",
-                if verification_result.status.ak_verified {
-                    "✓ VERIFIED"
-                } else {
-                    "✗ FAILED"
-                }
-            );
-            println!(
                 "  Quote Signature: {}",
                 if verification_result.status.signature_verified {
                     "✓ VERIFIED"
                 } else {
-                    "✗ FAILED"
+                    "✗ NOT VERIFIED"
                 }
             );
             println!(
@@ -1593,10 +1749,10 @@ async fn cmd_tpm_verify(args: TpmVerifyArgs) -> Result<()> {
                 if verification_result.status.pcr_verified {
                     "✓ VERIFIED"
                 } else {
-                    "✗ FAILED"
+                    "✗ NOT VERIFIED"
                 }
             );
-            println!("  Error: {}", verification_result.error);
+            println!("  Error: {:#}", verification_result.error);
             println!();
             anyhow::bail!("Verification failed")
         }
@@ -1609,14 +1765,7 @@ async fn main() -> Result<()> {
     {
         use tracing_subscriber::{fmt, EnvFilter};
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let builder = fmt().with_env_filter(filter).with_ansi(false);
-        // `gpu-info` writes a machine-readable JSON document to stdout, so its
-        // logs must go to stderr or an NVML warning would corrupt the output.
-        // Every other subcommand keeps the historical stdout behaviour.
-        match cli.command {
-            Commands::GpuInfo => builder.with_writer(std::io::stderr).init(),
-            _ => builder.init(),
-        }
+        fmt().with_env_filter(filter).with_ansi(false).init();
     }
 
     match cli.command {
@@ -1699,10 +1848,9 @@ async fn main() -> Result<()> {
         Commands::Encrypt(args) => {
             cmd_encrypt(args).await?;
         }
-        Commands::GpuInfo => {
-            gpu_info::cmd_gpu_info()?;
-        }
         Commands::ExecWithEnv(args) => cmd_exec_with_env(args)?,
+        Commands::ValidateEnv(args) => cmd_validate_env(args)?,
+        Commands::ImportEnv(args) => cmd_import_env(args)?,
     }
 
     Ok(())
@@ -1773,6 +1921,27 @@ mod tests {
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    /// Without a KMS, a guest that keeps its data disk derives these keys from
+    /// the same seed on every boot. Any other output would lock it out of the
+    /// disk and change every key its app was given. The expected values were
+    /// computed outside this code.
+    #[test]
+    fn keys_derived_from_a_seed_do_not_change() {
+        let (key, disk_key, k256_key) = derive_seed_keys(&[0x11; 32]).unwrap();
+        assert_eq!(
+            hex::encode(sha256(&key.serialize_der())),
+            "94a1762baf474fbed5d339e7704b2df097a4d9d540d995ef7f9536fdb7f534fa"
+        );
+        assert_eq!(
+            hex::encode(sha256(&disk_key.serialize_der())),
+            "d1072319e6d7102f5e5f9ba19db0b13911e79fe3df29ad06272b4f597ebd2b0c"
+        );
+        assert_eq!(
+            hex::encode(k256_key.to_bytes()),
+            "5b131929ac8c9df157b396049f4366bce0654bce7d67d1a6a08dee4f1c782b28"
         );
     }
 

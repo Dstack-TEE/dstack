@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::config::{load_config_figment, Config, MutualConfig};
-use crate::kv::PortFlags;
+use crate::kv::{GlobalWgKeyProofConfig, PortFlags};
 use crate::models::HealthState;
 use crate::proxy::port_policy::is_port_allowed;
 use crate::time::encode_ts;
@@ -12,7 +12,7 @@ use base64::Engine as _;
 use std::sync::atomic::Ordering;
 use tempfile::TempDir;
 
-struct TestState {
+pub(crate) struct TestState {
     proxy: Proxy,
     _temp_dir: TempDir,
 }
@@ -28,7 +28,7 @@ async fn create_test_state() -> TestState {
     create_test_state_with(|_| {}).await
 }
 
-async fn create_test_state_with(tweak: impl FnOnce(&mut Config)) -> TestState {
+pub(crate) async fn create_test_state_with(tweak: impl FnOnce(&mut Config)) -> TestState {
     let figment = load_config_figment(None);
     let mut config = figment.focus("core").extract::<Config>().unwrap();
     let temp_dir = TempDir::new().expect("failed to create temp dir");
@@ -165,6 +165,37 @@ async fn test_wireguard_public_key_cannot_be_reused_by_another_instance() {
 
     assert!(result.is_err());
     assert!(!state.lock().state.instances.contains_key("instance-2"));
+}
+
+/// Every node refuses a record carrying a gateway node's key on import, so the
+/// node taking the registration must refuse it too, or it alone routes it.
+#[tokio::test]
+async fn a_gateway_nodes_public_key_does_not_register() {
+    let state = create_test_state_with(|config| {
+        config.wg.public_key = test_pubkey("own-gateway");
+    })
+    .await;
+    let peer_gateway = test_pubkey("peer-gateway");
+    state
+        .kv_store
+        .sync_node(
+            7,
+            &crate::kv::NodeData {
+                uuid: b"gw7-uuid".to_vec(),
+                url: "https://gw7.example.com:9202".to_string(),
+                wg_public_key: peer_gateway.clone(),
+                wg_endpoint: String::new(),
+                wg_ip: String::new(),
+            },
+        )
+        .unwrap();
+    let own = state.config.wg.public_key.clone();
+
+    for (id, key) in [("steals-peer-key", &peer_gateway), ("steals-own-key", &own)] {
+        let result = state.do_register_cvm("app", id, key, "compose", Default::default());
+        assert!(result.is_err(), "{id} registered");
+        assert!(!state.lock().state.instances.contains_key(id));
+    }
 }
 
 #[tokio::test]
@@ -535,6 +566,7 @@ fn register_instances(proxy: &mut ProxyState, app: &str, count: usize, health_ch
                 ReportedCapabilities {
                     port_policy: Some(policy(false, &[])),
                     health_check: Some(health_check),
+                    agent_token: None,
                 },
             )
             .unwrap();
@@ -556,6 +588,7 @@ fn observe(proxy: &mut ProxyState, instance_id: &str, state: HealthState) {
             id: info.id,
             ip: info.ip,
             public_key: info.public_key,
+            agent_token: info.agent_token,
         },
         state,
     );
@@ -827,6 +860,7 @@ async fn a_published_record_carries_the_declaration_and_not_the_gate() {
                 ReportedCapabilities {
                     port_policy: Some(policy(false, &[])),
                     health_check: Some(true),
+                    agent_token: None,
                 },
             )
             .unwrap();
@@ -1051,6 +1085,7 @@ async fn both_operator_overrides_survive_the_ip_rebuild_path() {
             ReportedCapabilities {
                 port_policy: Some(policy(false, &[])),
                 health_check: Some(false),
+                agent_token: None,
             },
         )
         .unwrap();
@@ -1189,6 +1224,7 @@ async fn a_capability_change_arriving_through_kv_invalidates_the_cached_selectio
             port_policy: existing.port_policy.clone(),
             port_policy_hash: existing.port_policy_hash.clone(),
             health_check: Some(true),
+            agent_token: None,
         }
     };
     state
@@ -1529,6 +1565,7 @@ fn re_register(
             ReportedCapabilities {
                 port_policy: Some(policy(false, &[])),
                 health_check: Some(health_check),
+                agent_token: None,
             },
         )
         .unwrap();
@@ -1715,6 +1752,7 @@ async fn a_reboot_arriving_through_kv_resets_health_on_this_node_too() {
             port_policy: existing.port_policy.clone(),
             port_policy_hash: existing.port_policy_hash.clone(),
             health_check: Some(true),
+            agent_token: None,
         }
     };
     state
@@ -1761,6 +1799,7 @@ async fn a_record_written_without_the_capability_field_does_not_clear_it() {
             port_policy_hash: existing.port_policy_hash.clone(),
             // The older build does not know the field exists.
             health_check: None,
+            agent_token: None,
         }
     };
     state
@@ -1852,6 +1891,7 @@ async fn a_verdict_polled_before_a_reboot_is_not_applied_after_it() {
         id: "race-app-0".to_string(),
         ip: proxy.state.instances["race-app-0"].ip,
         public_key: proxy.state.instances["race-app-0"].public_key.clone(),
+        agent_token: None,
     };
 
     // The CVM reboots and re-registers mid-round.
@@ -1884,6 +1924,7 @@ async fn a_verdict_polled_from_a_stale_address_is_not_applied() {
         id: "addr-app-0".to_string(),
         ip: "10.99.99.99".parse().unwrap(),
         public_key: proxy.state.instances["addr-app-0"].public_key.clone(),
+        agent_token: None,
     };
 
     observe_from(&mut proxy, &polled, HealthState::Healthy);
@@ -1913,6 +1954,7 @@ async fn a_registration_that_reports_no_capability_leaves_it_alone() {
             ReportedCapabilities {
                 port_policy: Some(policy(false, &[])),
                 health_check: None,
+                agent_token: None,
             },
         )
         .unwrap();
@@ -1979,6 +2021,7 @@ async fn disabling_polling_keeps_both_old_and_new_instances_eligible() {
                 ReportedCapabilities {
                     port_policy: Some(policy(false, &[])),
                     health_check: Some(has_endpoint),
+                    agent_token: None,
                 },
             )
             .unwrap();
@@ -2135,9 +2178,49 @@ fn sync_from_peer_at(
                 port_policy: None,
                 port_policy_hash: String::new(),
                 health_check: Some(false),
+                agent_token: None,
             },
         )
         .unwrap();
+}
+
+/// A local registration that loses an IP conflict to an older peer record is
+/// kept through its grace period, so two live instances share the address for
+/// a while. Dropping the loser must not free the address the winner still uses.
+#[tokio::test]
+async fn forgetting_a_conflict_loser_keeps_the_winners_ip_allocated() {
+    let state = create_test_state().await;
+    let ip = state
+        .lock()
+        .new_client_by_id(
+            "local",
+            "local-app",
+            &test_pubkey("local-key"),
+            "",
+            Default::default(),
+        )
+        .unwrap()
+        .ip;
+    sync_from_peer_at(&state, "peer", &ip.to_string(), &test_pubkey("peer-key"), 1);
+    reload_instances_from_kv_store(&state.proxy, &state.kv_store).unwrap();
+    {
+        let proxy = state.lock();
+        assert_eq!(proxy.state.instances["peer"].ip, ip);
+        assert_eq!(proxy.state.instances["local"].ip, ip);
+    }
+    state.proxy.remove_cvm("local").unwrap();
+
+    let next = state
+        .lock()
+        .new_client_by_id(
+            "next",
+            "next-app",
+            &test_pubkey("next-key"),
+            "",
+            Default::default(),
+        )
+        .unwrap();
+    assert_ne!(next.ip, ip, "handed out an IP a live instance still holds");
 }
 
 #[tokio::test]
@@ -2638,6 +2721,31 @@ async fn peers_prune_nodes_removed_on_another_gateway() {
     assert!(peers.iter().any(|peer| peer.id == 11));
 }
 
+/// Another node's status arrives with its own sync requests, before this node
+/// has any peer. Discovery has to go on until it does, without hurrying a
+/// bootnode that stays down.
+#[tokio::test(start_paused = true)]
+async fn bootnode_discovery_goes_on_until_there_is_a_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv = KvStore::new(1, vec![], dir.path(), None).unwrap();
+    kv.set_node_status(2, NodeStatus::Up).unwrap();
+
+    let start = tokio::time::Instant::now();
+    let mut attempts = vec![];
+    retry_until_peered(&kv, || {
+        attempts.push(start.elapsed().as_secs());
+        let result = match attempts.len() {
+            7 => kv.register_peer_url(2, "https://gw2.example.com:9202"),
+            _ => Err(anyhow::anyhow!("the bootnode is down")),
+        };
+        async { result }
+    })
+    .await;
+
+    assert_eq!(attempts, [0, 10, 30, 70, 130, 190, 250]);
+    assert!(kv.peer_ids().contains(&2));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_node_reports_peer_membership_despite_a_racing_watcher() {
     let state = create_test_state().await;
@@ -2824,4 +2932,275 @@ async fn refreshing_state_leaves_the_routing_lock_free_while_it_writes_to_the_kv
         state.proxy.state.try_lock().is_ok(),
         "the routing lock is held while the refresh waits on the KV store"
     );
+}
+
+#[tokio::test]
+async fn a_peer_gateway_address_inside_this_nodes_pool_is_detected() {
+    let state = create_test_state().await;
+    let wg = &state.config.wg;
+    let node = |wg_ip: &str| crate::kv::NodeData {
+        uuid: Vec::new(),
+        url: String::new(),
+        wg_public_key: String::new(),
+        wg_endpoint: String::new(),
+        wg_ip: wg_ip.to_string(),
+    };
+    let in_pool = wg
+        .client_ip_range
+        .hosts()
+        .find(|ip| wg.is_valid_client_ip(*ip))
+        .unwrap();
+    let my_id = state.config.sync.node_id;
+    let nodes = BTreeMap::from([
+        // This node's own address never counts.
+        (my_id, node(&format!("{in_pool}/24"))),
+        (my_id + 1, node(&format!("{in_pool}/24"))),
+        // A bare address, as well as the `Ipv4Net` form this node writes.
+        (my_id + 2, node(&in_pool.to_string())),
+        (my_id + 3, node("192.0.2.1/24")),
+        (my_id + 4, node("not an address")),
+    ]);
+    assert_eq!(
+        peer_addresses_in_pool(wg, my_id, &nodes),
+        BTreeSet::from([(my_id + 1, in_pool), (my_id + 2, in_pool)])
+    );
+}
+
+mod wg_key_proof_policy {
+    use super::*;
+
+    const CLIENT_SK: &str = "WCwzH5ldiytV13648mAYDqvo3TJ7oVO0uk6a+PQRaFM=";
+    const CLIENT_PK: &str = "un2Su94T3QglHE4DiL4ZrZ2iCIDhZlF2cS71h1pXUlo=";
+    const GATEWAY_SK: &str = "aP33GjsVN0Pz8E4gsggEIjf7Z3f+g2Pn6/+5QMnG0GI=";
+    const GATEWAY_PK: &str = "yZccXHB08kzYxfvKq/OXUiGSOwpSTrvZuQ05XmxA5wI=";
+
+    fn app_info() -> AppInfo {
+        AppInfo {
+            app_id: vec![1; 20],
+            compose_hash: vec![],
+            instance_id: vec![2; 20],
+            device_id: vec![],
+            mr_system: [0; 32],
+            mr_aggregated: [0; 32],
+            os_image_hash: vec![],
+            key_provider_info: vec![],
+            init_script_hashes: None,
+        }
+    }
+
+    fn request(proof: Option<dstack_gateway_rpc::WgKeyProof>) -> RegisterCvmRequest {
+        RegisterCvmRequest {
+            client_public_key: CLIENT_PK.to_string(),
+            wg_key_proof: proof,
+            ..Default::default()
+        }
+    }
+
+    fn proof_for(app_info: &AppInfo) -> dstack_gateway_rpc::WgKeyProof {
+        wg_key_proof::compute(
+            CLIENT_SK,
+            GATEWAY_PK,
+            &app_info.app_id,
+            &app_info.instance_id,
+        )
+        .unwrap()
+    }
+
+    fn check(require: bool, proof: Option<dstack_gateway_rpc::WgKeyProof>) -> Result<()> {
+        ensure_wg_key_proof(require, GATEWAY_SK, &request(proof), &app_info(), "test")
+    }
+
+    #[test]
+    fn accepts_valid_proof() {
+        check(false, Some(proof_for(&app_info()))).unwrap();
+        check(true, Some(proof_for(&app_info()))).unwrap();
+    }
+
+    #[test]
+    fn accepts_missing_or_invalid_proof_when_not_required() {
+        check(false, None).unwrap();
+        let other_instance = AppInfo {
+            instance_id: vec![3; 20],
+            ..app_info()
+        };
+        check(false, Some(proof_for(&other_instance))).unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_proof_when_required() {
+        let err = check(true, None).unwrap_err();
+        assert!(format!("{err:#}").contains("sent none"), "{err:#}");
+    }
+
+    #[test]
+    fn rejects_invalid_proof_when_required() {
+        let other_instance = AppInfo {
+            instance_id: vec![3; 20],
+            ..app_info()
+        };
+        assert!(check(true, Some(proof_for(&other_instance))).is_err());
+
+        let mut forged = proof_for(&app_info());
+        forged.mac[0] ^= 1;
+        assert!(check(true, Some(forged)).is_err());
+
+        // A proof made for another gateway node is refused, not misverified.
+        let mut elsewhere = proof_for(&app_info());
+        elsewhere.gateway_public_key = CLIENT_PK.to_string();
+        let err = check(true, Some(elsewhere)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("targets gateway key"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_stored_policy_decides_and_a_corrupt_one_requires_proofs() {
+        let state = create_test_state().await;
+        assert!(!state.require_wg_key_proof(), "absent means not required");
+        for require_key_proof in [true, false] {
+            state
+                .kv_store
+                .set_wg_key_proof_config(&GlobalWgKeyProofConfig { require_key_proof })
+                .unwrap();
+            assert_eq!(state.require_wg_key_proof(), require_key_proof);
+        }
+        state
+            .kv_store
+            .persistent()
+            .write()
+            .put(
+                crate::kv::keys::GLOBAL_WG_KEY_PROOF_CONFIG.to_string(),
+                b"not-messagepack".to_vec(),
+            )
+            .unwrap();
+        assert!(state.require_wg_key_proof());
+    }
+
+    #[tokio::test]
+    async fn admin_set_and_get_round_trip() {
+        use crate::admin_service::AdminRpcHandler;
+        use dstack_gateway_rpc::{admin_server::AdminRpc, WgKeyProofConfig};
+
+        let state = create_test_state().await;
+        let admin = || {
+            AdminRpcHandler::construct(CallContext::builder().state(&state.proxy).build()).unwrap()
+        };
+        assert!(
+            !admin()
+                .get_wg_key_proof_config()
+                .await
+                .unwrap()
+                .require_key_proof
+        );
+        admin()
+            .set_wg_key_proof_config(WgKeyProofConfig {
+                require_key_proof: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            admin()
+                .get_wg_key_proof_config()
+                .await
+                .unwrap()
+                .require_key_proof
+        );
+        assert!(state.require_wg_key_proof());
+    }
+
+    #[tokio::test]
+    async fn ca_issued_cert_with_bad_quote_reaches_non_attestation_gateway_rpc() {
+        use ra_tls::{
+            attestation::{Attestation, AttestationQuote, AttestationVerifier, TdxQuote},
+            cert::CertRequest,
+            rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256},
+        };
+
+        let state = create_test_state().await;
+        let cert_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let bad_att = Attestation {
+            quote: AttestationQuote::DstackTdx(TdxQuote {
+                quote: vec![1, 2, 3],
+                event_log: vec![],
+            }),
+            runtime_events: vec![],
+            report_data: [0; 64],
+            config: String::new(),
+            report: (),
+        }
+        .into_versioned();
+        let cert = CertRequest::builder()
+            .subject("gateway-peer")
+            .key(&cert_key)
+            .attestation(&bad_att)
+            .app_id(&state.proxy.my_app_id)
+            .build()
+            .self_signed()
+            .unwrap();
+        let verifier = std::sync::Arc::new(AttestationVerifier::new_prod(None).unwrap());
+        let client_att = ra_rpc::ClientAttestation::new(
+            cert.der().to_vec(),
+            cert_key.public_key_der(),
+            verifier,
+        );
+        let handler = RpcHandler::construct(
+            CallContext::builder()
+                .state(&state.proxy)
+                .attestation(client_att)
+                .client_cert(ra_rpc::ClientCert::new(cert.der().to_vec()))
+                .build(),
+        )
+        .unwrap();
+        handler.ensure_from_gateway().unwrap();
+    }
+}
+
+mod client_cert_extensions {
+    use super::*;
+    use ra_tls::{
+        oids::{PHALA_RATLS_APP_ID, PHALA_RATLS_APP_INFO},
+        rcgen::{CertificateParams, CustomExtension, KeyPair},
+    };
+
+    fn handler(state: &TestState, extensions: Vec<CustomExtension>) -> RpcHandler {
+        let mut params = CertificateParams::default();
+        params.custom_extensions = extensions;
+        let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+        RpcHandler::construct(
+            CallContext::builder()
+                .state(&state.proxy)
+                .client_cert(ClientCert::new(cert.der().to_vec()))
+                .build(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn malformed_app_info_does_not_fall_back_to_attestation() {
+        let state = create_test_state().await;
+        let malformed =
+            CustomExtension::from_oid_content(PHALA_RATLS_APP_INFO, b"not der".to_vec());
+        let err = handler(&state, vec![malformed])
+            .register_cvm(RegisterCvmRequest::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to get extension"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_app_id_is_rejected() {
+        let state = create_test_state().await;
+        let octet_string = [&[4, state.my_app_id.len() as u8], &state.my_app_id[..]].concat();
+        let app_id = CustomExtension::from_oid_content(PHALA_RATLS_APP_ID, octet_string);
+        handler(&state, vec![app_id.clone()])
+            .ensure_from_gateway()
+            .unwrap();
+        handler(&state, vec![app_id.clone(), app_id])
+            .ensure_from_gateway()
+            .unwrap_err();
+    }
 }

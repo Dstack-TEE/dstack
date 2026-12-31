@@ -70,21 +70,23 @@ cargo clippy -- -D warnings --allow unused_variables
 
 ```bash
 cd dstack/kms/auth-eth
-npm install       # Install Node.js dependencies for bootAuth server
-forge install     # Install Foundry dependencies (submodules)
+git submodule update --init --recursive lib/forge-std \
+  lib/openzeppelin-contracts-upgradeable lib/openzeppelin-foundry-upgrades
+# Upgrade-safety validator called by `forge test --ffi`
+npx --yes @openzeppelin/upgrades-core@^1.37.0 --help > /dev/null
 
 # Build
 forge build       # Compile smart contracts
-npm run build     # Build TypeScript server
 
 # Test
-forge test --ffi      # Run Foundry contract tests
-npm test              # Run TypeScript server tests
-npm run test:coverage # Run TypeScript tests with coverage
+forge clean && forge test --ffi   # Run Foundry contract tests
 
 # Local development
 anvil             # Start local Ethereum node
 ```
+
+The KMS webhook server for these contracts lives in the same directory
+(`bun install && bun run check`).
 
 ### Python SDK
 
@@ -130,7 +132,7 @@ cargo test --all-features -- --show-output --test-threads=1
 cd dstack/kms/auth-eth
 
 # Run all Foundry tests
-forge test
+forge test --ffi
 
 # Run with verbosity
 forge test -vv
@@ -177,11 +179,9 @@ forge clean
 
 ### Local Development Setup
 
-1. Build guest-OS artifacts with `make os-image`, which uses the default mkosi
-   backend (see `docs/building-guest-os.md`). The Yocto backend (`os/yocto/`,
-   `make os-image-yocto`, `--backend yocto`) is deprecated: never use it for new
-   images or features. Do not delete `os/yocto/` either: mkosi still reads
-   patches, units, and scripts from it (`grep -rn yocto os/mkosi`)
+1. Build guest-OS artifacts with `make os-image`, which uses the mkosi backend
+   (see `docs/building-guest-os.md`). Backend-independent payload, patches and
+   checks live in `os/common/`
 2. Download or build guest OS image
 3. Run components in separate terminals:
    - KMS: `./dstack-kms -c kms.toml`

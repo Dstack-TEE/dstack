@@ -224,7 +224,7 @@ not just the symptom:
   accessed through a `fn lock(&self)` helper that `or_panic`s. Critical sections are
   short and block-scoped — snapshot what you need, drop the guard, then do the work.
 - **RPC handler pattern**: a per-request `RpcHandler` struct holds a clone of the state
-  plus request auth context (`attestation`, `remote_app_id`). It implements the generated
+  plus request auth context (`attestation`, `client_cert`). It implements the generated
   `*Rpc` trait (methods take `self` by value, return `anyhow::Result<Resp>`) plus
   `RpcCall<State>::construct`. Method bodies start with `ensure_*` guard calls; the ra-rpc
   layer maps any `Err` to HTTP 400 with the `{err:#}` context chain — handlers never build
@@ -290,7 +290,7 @@ not just the symptom:
   Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize`. `pub(crate)` for
   intra-crate visibility (258 uses; `pub(super)` nearly never). Pragmatic `.clone()` of
   `Arc`s/`String`s is normal — don't contort code to avoid a clone off the hot path.
-- **`unsafe` is FFI-only** (~15 sites: ioctl/flock/daemon/fd-borrowing). Business logic
+- **`unsafe` is FFI-only** (ioctl, `pre_exec`, raw `getsockopt`, C FFI). Business logic
   never needs it; if you think it does, redesign (see #360: "avoid unnecessary unsafe").
 - **Docs discipline scales with audience**: `ra-tls` enforces `#![deny(missing_docs)]`;
   published crates get READMEs and doctests; internal crates get module-level `//!` docs

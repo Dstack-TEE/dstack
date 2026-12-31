@@ -83,22 +83,29 @@ Options: `subject`, `altNames`, `usageRaTls`, `usageServerAuth` (default `true`)
 
 The key is freshly generated on every call and is not derived from the app identity — two identical requests return two unrelated keys. v0 called this `getTlsKey`, which named the by-product rather than the request. Use `getKey` for stable, attestable material.
 
-### `getKey(domain, algorithm)`
+### `getKey(domain, algorithm, rootEpoch?, appEpoch?)`
 
 Derive a deterministic application key.
 
 ```typescript
 const enc = await client.getKey('storage-encryption', 'secp256k1')
-const sig = await client.getKey('backup-signing', 'ed25519')   // unrelated key material
+const old = await client.getKey('storage-encryption', 'secp256k1', 2, 1)
 
 enc.key             // Uint8Array, 32 bytes
 enc.public_key      // Uint8Array — SEC1 compressed (33) for secp256k1, raw (32) for ed25519
 enc.signature_chain // Uint8Array[], exactly 2 links
+enc.root_epoch      // KMS root epoch actually used
+enc.app_epoch       // application key epoch actually used
 ```
 
-Both arguments are required. `algorithm` is exactly `'secp256k1'` or `'ed25519'` — there is no default and no `k256` alias, because v0's defaulting meant a typo silently produced a key of the wrong type under a name the caller thought meant something else.
+The first two arguments are required. `algorithm` is exactly `'secp256k1'` or `'ed25519'` — there is no default and no `k256` alias, because v0's defaulting meant a typo silently produced a key of the wrong type under a name the caller thought meant something else.
+
+`rootEpoch` and `appEpoch` are optional uint32 selectors. Omit either one to use the current epoch; pass `0` to select epoch zero explicitly. The request uses the proto JSON names `root_epoch` and `app_epoch`, and the client rejects a response that returns different epochs than requested.
 
 `domain` is an opaque domain-separation string, not a DNS name and not a path. Derivation is **flat**: `'a/b'` is a string that happens to contain a slash, not a child of `'a'`, and no key derived here can derive another. It replaces v0's `path` plus `purpose`; both `domain` and `algorithm` now feed the KDF.
+
+Derived keys are a function of the KMS root, so they are not suitable for
+holding assets; see [Blockchain helpers](#blockchain-helpers).
 
 `signature_chain` has two links: the app root key over the v1 key claim, then the KMS root key over the app root public key. `docs/guest-api-v1.md` is the normative spec for verifying it — it gives the claim encoding, the recovery steps, and, critically, why the KMS root key has to come from a source you trust independently of the agent you are checking.
 
@@ -164,6 +171,11 @@ Flat, with no `tcb_info` blob and no `app_cert`. The measurement registers and t
 
 Do not parse and re-serialize `app_compose` before hashing it — key order, whitespace and unknown fields all change the digest, and that digest is what gets whitelisted on chain.
 
+Client requests default to a 30-second timeout. For long-running GPU attestation,
+pass milliseconds: `new DstackClient(endpoint, { timeoutMs: 300_000 })`.
+`timeoutMs` must be an integer from 1 through 2,147,483,647. `DstackClientV0`
+and `TappdClient` accept the same option.
+
 ### `version()`
 
 Returns `{ version, rev }` of the guest agent.
@@ -185,7 +197,13 @@ const hash = getComposeHash(compose)
 const normalized = getComposeHash(compose, true) // strip bash_script/docker_compose_file overlap
 ```
 
-Pure function — no TEE call required. Produces the canonical SHA-256 used by the on-chain KMS allowlist.
+Pure function — no TEE call required. Its SHA-256 matches the on-chain KMS allowlist only when the exact serialized bytes it hashes are deployed. Otherwise, use the provisioned compose hash or hash the verbatim deployed file.
+
+The SDK hash is not a Rust parse-and-reserialize round-trip. Apart from field-specific omissions and optional normalization, SDKs preserve input presence and form: they do not add Rust defaults, retain empty arrays, and keep `init_script` in its input string or array form.
+
+Pass plain JSON data to `getComposeHash`. JavaScript sorts property names by UTF-16 code unit; names containing characters above U+FFFF can sort differently in SDKs that use Unicode code point order.
+
+Numeric edge cases can differ across SDKs: Go and JavaScript can lose precision for numeric `swap_size` values above 2^53, and Python serializes a float such as `2.0` as `2.0` while Go and JavaScript emit `2`.
 
 ## Encrypted environment variables
 
@@ -243,6 +261,8 @@ Verify functions return the signer's compressed public key (hex) on success, or 
 The SDK's release versions track guest agent versions — `0.6.0-x` targets dstack 0.6.0+, and still speaks the frozen v0 surface to older agents.
 
 ## Development
+
+Building and testing the SDK needs Node 22.18+ (the minimum for tsdown and vitest); the published package does not.
 
 Run the standalone simulator instead of a real TDX host:
 
@@ -396,6 +416,17 @@ const keypair = toKeypairSecure(key)
 
 Given a `GetTlsKeyResponse` both helpers hash the PEM key with SHA-256 first, which is what makes them "secure" relative to `toViemAccount` and `toKeypair`; those unhashed variants are kept for migration only and emit a warning.
 
+> **Do not hold assets in a wallet derived from `getKey`.** Derived keys are a
+> function of the KMS root: if the root leaks, anyone holding it can compute
+> the wallet's private key. Moving funds after a root rotation, or after
+> advancing the app epoch (the new key still comes from the same root), is a
+> race against whoever holds the leaked root, not a recovery. These helpers
+> suit low-value or rotatable signing only. To hold assets, make the derived key
+> a signer of a smart account whose owner can be replaced and which enforces
+> limits or a timelock, or generate a random key and keep it sealed under the
+> derived key. Signatures stay usable for authentication as long as relying
+> parties reject signature chains from old root epochs (`root_epoch`).
+
 ### Migrating v0 to v1
 
 | v0 | v1 |
@@ -421,6 +452,34 @@ Migrate a surface at a time: both clients can talk to the same agent at once, so
 | `client.deriveKey(path, subject)` | `client.issueCert({ subject })` |
 | `client.tdxQuote(data)` | `client.attest(bytes)` — **bytes only**, where v0 UTF-8 encoded a string |
 | `/var/run/tappd.sock` | `/var/run/dstack.sock` |
+
+### Sealed environment variables
+
+`sealEnv` produces the version-1 HPKE JSON for `.sealed-env`, with uint32
+`root_epoch` and `app_epoch` fields matching the HPKE context. Fetch
+`GetSealedEnvPubKey`, verify its signature and timestamp with
+`verifySealedEnvPublicKey`, and compare the returned signer with a trusted
+root key for the response's epoch before encrypting. Pass both epochs of the
+response: the guest decrypts with the key of the epochs the envelope names.
+Send the UTF-8 JSON bytes in the VMM's `sealed_env` field (hex for JSON RPC),
+not `encrypted_env`.
+
+```ts
+import { sealEnv, verifySealedEnvPublicKey } from '@phala/dstack-sdk'
+// The decoded response carries public_key and signature as Uint8Arrays.
+const publicKeyBytes = response.public_key
+const signer = verifySealedEnvPublicKey(
+  publicKeyBytes, response.signature, appId, response.root_epoch, response.app_epoch, response.timestamp,
+)
+// trustedSigner is pinned independently for response.root_epoch.
+if (!signer || !trustedSigner || signer !== trustedSigner) throw new Error('untrusted SealedEnv key')
+const sealed = await sealEnv(
+  envs, Buffer.from(publicKeyBytes).toString('hex'), response.root_epoch, response.app_epoch,
+)
+```
+
+Legacy `encryptEnvVars` remains available for old guest images. See
+[the SealedEnv protocol](../../docs/sealed-env.md) for migration and rollback.
 
 ## License
 

@@ -68,23 +68,33 @@ pub(crate) fn auth_unit_file(bin: &str, allowlist: &Path, port: u16, prefix: &Pa
          [Install]\nWantedBy=multi-user.target\n",
         bin = systemd_arg(bin),
         cfg = systemd_arg(&allowlist.display().to_string()),
-        wd = systemd_arg(&prefix.display().to_string()),
+        wd = systemd_path(&prefix.display().to_string()),
     )
 }
 
 pub(crate) fn vmm_unit_file(bin: &str, config: &Path, prefix: &Path, auth_unit: &str) -> String {
     // KillMode defaults to control-group, so `systemctl stop` tears down the
     // VMM + supervisor + CVM qemus together (deterministic teardown).
+    //
+    // The host API listens on vsock CID 2, which only exists once the
+    // vhost_vsock transport is loaded. /dev/vhost-vsock is a static device node
+    // that loads the module on first open, so it can exist without the module.
     format!(
         "[Unit]\nDescription=dstack VMM\nAfter=network.target docker.service {auth}.service\nWants={auth}.service\n\n\
-         [Service]\nExecStart={bin} -c {cfg}\nRestart=always\nRestartSec=2\n\
+         [Service]\nExecStartPre=/sbin/modprobe vhost_vsock\nExecStart={bin} -c {cfg}\nRestart=always\nRestartSec=2\n\
          TimeoutStopSec=120\nWorkingDirectory={wd}\n\n\
          [Install]\nWantedBy=multi-user.target\n",
         auth = auth_unit,
         bin = systemd_arg(bin),
         cfg = systemd_arg(&config.display().to_string()),
-        wd = systemd_arg(&prefix.display().to_string()),
+        wd = systemd_path(&prefix.display().to_string()),
     )
+}
+
+/// `WorkingDirectory=` takes a bare absolute path; systemd does not unquote it
+/// (systemd 259 rejects a quoted value as "path is not absolute").
+fn systemd_path(value: &str) -> String {
+    value.replace('%', "%%")
 }
 
 fn systemd_arg(value: &str) -> String {
@@ -108,6 +118,35 @@ fn systemd_arg(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_directory_is_a_bare_path() {
+        let prefix = Path::new("/var/lib/dstack");
+        for unit in [
+            auth_unit_file("/bin/auth", Path::new("/etc/a.json"), 8001, prefix),
+            vmm_unit_file(
+                "/bin/vmm",
+                Path::new("/etc/vmm.toml"),
+                prefix,
+                "dstack-auth",
+            ),
+        ] {
+            assert!(
+                unit.contains("\nWorkingDirectory=/var/lib/dstack\n"),
+                "{unit}"
+            );
+        }
+        assert_eq!(systemd_path("/srv/100%"), "/srv/100%%");
+    }
+
+    #[test]
+    fn vmm_unit_loads_vhost_vsock_first() {
+        let unit = vmm_unit_file("/bin/vmm", Path::new("/etc/vmm.toml"), Path::new("/d"), "a");
+        let pre = unit
+            .find("ExecStartPre=/sbin/modprobe vhost_vsock\n")
+            .unwrap();
+        assert!(pre < unit.find("ExecStart=").unwrap());
+    }
 
     #[test]
     fn systemd_arg_quotes_paths_and_escapes_specifiers() {

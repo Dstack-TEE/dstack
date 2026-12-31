@@ -39,6 +39,18 @@ const VMSA_GPA: u64 = 0x0000_FFFF_FFFF_F000;
 /// the same bit layout the SEV-SNP ABI's `GUEST_FEATURES` field in
 /// `SNP_LAUNCH_START` carries). Set on every SNP guest.
 const SEV_FEATURE_SNP_ACTIVE: u64 = 1 << 0;
+/// `SecureTSC`, bit 9: the PSP fixes the guest TSC scale and offset, so the
+/// hypervisor can no longer intercept or skew the guest's TSC.
+const SEV_FEATURE_SECURE_TSC: u64 = 1 << 9;
+
+/// `SEV_FEATURES` dstack launches an amd sev-snp guest with.
+pub fn launch_guest_features(secure_tsc: bool) -> u64 {
+    if secure_tsc {
+        SEV_FEATURE_SNP_ACTIVE | SEV_FEATURE_SECURE_TSC
+    } else {
+        SEV_FEATURE_SNP_ACTIVE
+    }
+}
 
 /// `SEV_FEATURES` bits a dstack launch may carry.
 ///
@@ -55,16 +67,13 @@ const SEV_FEATURE_SNP_ACTIVE: u64 = 1 << 0;
 /// SecureTSC (bit 9) or VmsaRegProt (bit 14) likewise removes a guest-side
 /// protection the operator may believe is on.
 ///
-/// dstack has exactly one launch path, and it sets no feature property:
-/// `sev-snp-guest,id=sev0,policy=0x30000,...` in `dstack/vmm/src/app/qemu.rs`,
-/// which leaves KVM to start the guest with `SNPActive` alone, and the VMM
-/// writes the matching `guest_features: 1` into the measurement document
-/// (`dstack/vmm/src/app.rs`). `1` is therefore the only value dstack has ever
-/// produced — the captured real-hardware vector in this module's tests carries
-/// it too — so it is the only value accepted. Widening this is a one-line
-/// change once a launch path actually sets another bit; accepting bits nothing
-/// emits would only ever admit a guest dstack did not configure.
-const ALLOWED_GUEST_FEATURES: u64 = SEV_FEATURE_SNP_ACTIVE;
+/// dstack has exactly one launch path, `sev-snp-guest,id=sev0,policy=0x30000,...`
+/// in `dstack/vmm/src/app/qemu.rs`. It starts the guest with `SNPActive`, plus
+/// `SecureTSC` when the app compose sets `secure_time`, and the VMM writes the
+/// matching `guest_features` into the measurement document
+/// (`dstack/vmm/src/app.rs`). Those are the only bits accepted; accepting bits
+/// nothing emits would only ever admit a guest dstack did not configure.
+const ALLOWED_GUEST_FEATURES: u64 = SEV_FEATURE_SNP_ACTIVE | SEV_FEATURE_SECURE_TSC;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -150,7 +159,7 @@ pub fn validate_measurement_input(input: &MeasurementInput) -> Result<()> {
     if unexpected_features != 0 {
         bail!(
             "guest_features {:#x} carries unsupported SEV_FEATURES bits {unexpected_features:#x}; \
-             dstack launches amd sev-snp guests with SNPActive only ({ALLOWED_GUEST_FEATURES:#x})",
+             dstack launches amd sev-snp guests with at most {ALLOWED_GUEST_FEATURES:#x}",
             input.guest_features
         );
     }
@@ -188,7 +197,7 @@ pub fn validate_measurement_input(input: &MeasurementInput) -> Result<()> {
 
     let mut has_kernel_hashes_section = false;
     let mut measured_pages = 0u64;
-    for section in &input.ovmf_sections {
+    for (i, section) in input.ovmf_sections.iter().enumerate() {
         if section.size == 0 {
             bail!("ovmf section size must be greater than zero");
         }
@@ -198,6 +207,11 @@ pub fn validate_measurement_input(input: &MeasurementInput) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("ovmf metadata page count overflow"))?;
         if measured_pages > MAX_OVMF_METADATA_PAGES {
             bail!("ovmf metadata page count must not exceed {MAX_OVMF_METADATA_PAGES}");
+        }
+        // `update_zero_pages` measures the page at `gpa + offset`. Without this
+        // check that addition wraps in a release build and panics in a debug one.
+        if section.gpa.checked_add(section.size).is_none() {
+            bail!("ovmf section {i} guest address range wraps past the end of the address space");
         }
         let section_type = SectionType::from_u32(section.section_type).ok_or_else(|| {
             anyhow::anyhow!("unknown ovmf section_type {:#x}", section.section_type)
@@ -1274,6 +1288,23 @@ mod tests {
         assert!(validate_measurement_input(&input).is_err());
     }
 
+    /// The measured address of a page is `gpa + offset`, and the document names both.
+    #[test]
+    fn rejects_an_ovmf_section_that_wraps_past_the_address_space() {
+        let mut input = valid_input();
+        input.ovmf_sections[0].gpa = 0xffff_ffff_ffff_f000;
+        input.ovmf_sections[0].size = 0x2000;
+        let vm_config = synthetic_vm_config(&input, &synthetic_mr_config());
+
+        let err = verify_sev_launch(&[0; 48], &[0; 32], &vm_config)
+            .expect_err("a wrapping section must be rejected");
+        assert!(
+            err.to_string()
+                .contains("ovmf section 0 guest address range wraps"),
+            "unexpected error: {err:?}"
+        );
+    }
+
     fn valid_input() -> MeasurementInput {
         let rootfs_hash = hex_of(0x33, 32);
         MeasurementInput {
@@ -1657,7 +1688,7 @@ mod tests {
         let cases: [(&str, u64); 4] = [
             ("RestrictedInjection", SNP_ACTIVE | (1 << 3)),
             ("DebugSwap", SNP_ACTIVE | (1 << 5)),
-            ("SecureTSC", SNP_ACTIVE | (1 << 9)),
+            ("VmsaRegProt", SNP_ACTIVE | (1 << 14)),
             ("reserved bit 63", SNP_ACTIVE | (1 << 63)),
         ];
         for (name, features) in cases {
@@ -1683,10 +1714,12 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // The one value dstack's launch path produces stays accepted.
-        let mut input = valid_input();
-        input.guest_features = SNP_ACTIVE;
-        validate_measurement_input(&input).expect("SNPActive-only launch is accepted");
+        // The values dstack's launch path produces stay accepted.
+        for secure_tsc in [false, true] {
+            let mut input = valid_input();
+            input.guest_features = launch_guest_features(secure_tsc);
+            validate_measurement_input(&input).expect("dstack launch features are accepted");
+        }
     }
 
     #[test]

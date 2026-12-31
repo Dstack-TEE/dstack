@@ -85,7 +85,6 @@ pub(crate) fn build_amd_snp_boot_info(
         &host_data,
         verified_chip_id,
         "UpToDate",
-        &[],
         input,
         &os_image_hash,
         &mr_config_document,
@@ -98,7 +97,6 @@ fn build_amd_snp_boot_info_with_tcb_status(
     verified_host_data: &[u8; 32],
     verified_chip_id: &[u8; 64],
     tcb_status: &str,
-    advisory_ids: &[String],
     input: &MeasurementInput,
     os_image_hash: &[u8],
     mr_config_document: &str,
@@ -121,7 +119,7 @@ fn build_amd_snp_boot_info_with_tcb_status(
         device_id: Sha256::digest(verified_chip_id).to_vec(),
         key_provider_info,
         tcb_status: tcb_status.to_string(),
-        advisory_ids: advisory_ids.to_vec(),
+        advisory_ids: Vec::new(),
     })
 }
 
@@ -146,8 +144,7 @@ pub(crate) fn build_amd_snp_boot_info_from_verified_attestation(
         &verified.measurement,
         &verified.host_data,
         &verified.chip_id,
-        verified.tcb_info.tcb_status(),
-        &verified.advisory_ids,
+        &verified.tcb_status,
         input,
         os_image_hash,
         mr_config_document,
@@ -318,6 +315,7 @@ mod tests {
             config: String::new(),
             report: ra_tls::attestation::DstackVerifiedReport::DstackAmdSevSnp(
                 dstack_attest::amd_sev_snp::VerifiedAmdSnpReport {
+                    cpuid: None,
                     measurement,
                     report_data: [0x42; 64],
                     host_data: MrConfigV3::snp_host_data_from_document(
@@ -325,7 +323,7 @@ mod tests {
                     ),
                     chip_id,
                     tcb_info: dstack_attest::amd_sev_snp::AmdSnpTcbInfo::default(),
-                    advisory_ids: Vec::new(),
+                    tcb_status: "UpToDate".into(),
                 },
             ),
         }
@@ -419,17 +417,6 @@ mod tests {
         let chip_id = [0xbc; 64];
         let mr_config = valid_mr_config(&input)?;
         let mr_config_document = mr_config.to_canonical_json();
-        let tcb = dstack_attest::amd_sev_snp::AmdSnpTcbVersion {
-            fmc: None,
-            bootloader: 1,
-            tee: 2,
-            snp: 3,
-            microcode: 4,
-        };
-        let stale_tcb = dstack_attest::amd_sev_snp::AmdSnpTcbVersion {
-            microcode: 3,
-            ..tcb
-        };
         let attestation = ra_tls::attestation::VerifiedAttestation {
             quote: ra_tls::attestation::AttestationQuote::DstackAmdSevSnp(
                 ra_tls::attestation::SnpQuote {
@@ -443,17 +430,13 @@ mod tests {
             config: String::new(),
             report: ra_tls::attestation::DstackVerifiedReport::DstackAmdSevSnp(
                 dstack_attest::amd_sev_snp::VerifiedAmdSnpReport {
+                    cpuid: None,
                     measurement: verified,
                     report_data: [0x42; 64],
                     host_data: MrConfigV3::snp_host_data_from_document(&mr_config_document),
                     chip_id,
-                    tcb_info: dstack_attest::amd_sev_snp::AmdSnpTcbInfo {
-                        current: tcb,
-                        reported: tcb,
-                        committed: tcb,
-                        launch: stale_tcb,
-                    },
-                    advisory_ids: vec!["SNP-TEST-ADVISORY".to_string()],
+                    tcb_info: dstack_attest::amd_sev_snp::AmdSnpTcbInfo::default(),
+                    tcb_status: "OutOfDate".into(),
                 },
             ),
         };
@@ -467,7 +450,7 @@ mod tests {
         .expect("verified snp attestation should feed boot info helper");
 
         assert_eq!(boot_info.tcb_status, "OutOfDate");
-        assert_eq!(boot_info.advisory_ids, vec!["SNP-TEST-ADVISORY"]);
+        assert!(boot_info.advisory_ids.is_empty());
         assert_ne!(boot_info.tcb_status, "snp-verified-basic-policy");
         Ok(())
     }
@@ -633,7 +616,6 @@ mod tests {
             &host_data,
             &chip_id,
             "UpToDate",
-            &[],
             &input,
             &os_image_hash,
             &mr_config_document,
@@ -653,7 +635,6 @@ mod tests {
             &changed_host_data,
             &chip_id,
             "UpToDate",
-            &[],
             &input,
             &os_image_hash,
             &changed_mr_config_document,

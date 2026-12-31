@@ -110,9 +110,10 @@ impl std::error::Error for VerificationError {
     }
 }
 
+/// The checks a refused quote passed; the others failed or were not reached.
+/// The AK certificate chain is checked last, so it is never among them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerificationStatus {
-    pub ak_verified: bool,
     pub signature_verified: bool,
     pub pcr_verified: bool,
 }

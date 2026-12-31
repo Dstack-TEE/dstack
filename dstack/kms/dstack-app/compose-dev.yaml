@@ -8,22 +8,36 @@ services:
     build:
       context: .
       dockerfile_inline: |
-        FROM node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
+        FROM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
         WORKDIR /app
 
-        RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+        RUN apk add --no-cache git ca-certificates
         RUN git clone ${GIT_REPOSITORY} && \
             cd dstack && \
             git checkout ${GIT_REV}
         WORKDIR /app/dstack/dstack/kms/auth-eth
-        RUN npm ci
-        RUN npm run build
-        CMD node dist/main.js
+        RUN bun install --frozen-lockfile --production --ignore-scripts
+        ENV NODE_ENV=production
+        CMD ["bun", "index.ts"]
     environment:
-      - HOST=0.0.0.0
-      - PORT=8000
-      - ETH_RPC_URL=${ETH_RPC_URL}
-      - KMS_CONTRACT_ADDR=${KMS_CONTRACT_ADDR}
+      PORT: 8000
+      # One endpoint per line. Every read must be answered alike by n of the m
+      # endpoints, with ETH_RPC_QUORUM as n/m. A ${NAME} is an API key from
+      # env in the unmeasured .user-config; its allowed_envs spec keeps it
+      # to one path segment, so it cannot change an endpoint or add one.
+      ETH_RPC_URLS: |
+        ${ETH_RPC_URLS}
+      ETH_RPC_QUORUM: ${ETH_RPC_QUORUM}
+      # finalized on L1; an OP-stack chain read through Helios requires latest.
+      ETH_BLOCK_TAG: ${ETH_BLOCK_TAG}
+      ETH_FINALITY_CONFIRMATIONS: ${ETH_FINALITY_CONFIRMATIONS}
+      # Empty disables the block age check.
+      ETH_MAX_BLOCK_AGE: "${ETH_MAX_BLOCK_AGE}"
+      # Empty disables the chain ID check.
+      ETH_CHAIN_ID: "${ETH_CHAIN_ID}"
+      # Empty keeps app authorization on the DstackKms/DstackApp contracts.
+      APP_AUTH_URL: ${APP_AUTH_URL}
+      KMS_CONTRACT_ADDR: "${KMS_CONTRACT_ADDR}"
     restart: unless-stopped
     ports:
       - 8001:8000
@@ -35,6 +49,7 @@ services:
       - /var/run/dstack.sock:/var/run/dstack.sock
     ports:
       - 8000:8000
+      - 8002:8001
     depends_on:
       - auth-api
     restart: unless-stopped
@@ -48,20 +63,22 @@ volumes:
 
 configs:
   kms_config:
+    # For KMS 0.6.5 and later. Older images ignore [listeners.*] and need the
+    # older names, [rpc] and [core.admin]: take this file from their release.
     content: |
-      [rpc]
-      address = "0.0.0.0"
-      port = 8000
-
-      [rpc.tls]
+      [listeners.default.tls]
       key = "/kms/certs/rpc.key"
       certs = "/kms/certs/rpc.crt"
 
+      [listeners.guest]
+      address = "0.0.0.0"
+      port = 8000
+
       [core]
       cert_dir = "/kms/certs"
+      keyring_dir = "/kms/keyring"
 
       [core.image]
-      verify = true
       cache_dir = "/kms/images"
       download_url = "${IMAGE_DOWNLOAD_URL}"
       download_timeout = "2m"
@@ -72,8 +89,18 @@ configs:
       [core.auth_api.webhook]
       url = "http://auth-api:8000"
 
+      [listeners.admin]
+      enabled = true
+      # The onboarding KMS reaches it through the CVM port 8002.
+      address = "0.0.0.0"
+      port = 8001
+      # SHA-256 of the admin token, which stays with the operator.
+      auth_token_hash = "${ADMIN_TOKEN_HASH}"
+
+      [listeners.onboard]
+      address = "0.0.0.0"
+      port = 8000
+
       [core.onboard]
       enabled = true
       auto_bootstrap_domain = ""
-      address = "0.0.0.0"
-      port = 8000

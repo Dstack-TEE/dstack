@@ -11,10 +11,31 @@ package kms;
 message GetAppKeyRequest {
   uint32 api_version = 1;
   string vm_config = 2;
+  // Root key epoch to derive from; unset means the current epoch. Epoch 0 is
+  // the original root keys. Older epochs remain available so CVMs can migrate.
+  optional uint32 root_epoch = 3;
+  optional uint32 app_epoch = 4;
+  // The launch ticket from the CVM's sys-config; empty when it has none. Its
+  // hash is checked against the app's allowlist.
+  string launch_ticket = 5;
 }
 
 message AppId {
   bytes app_id = 1;
+}
+
+message SealedEnvPubKeyRequest {
+  bytes app_id = 1;
+  // App epoch of the key, at most the current one; unset means the current one.
+  optional uint32 app_epoch = 2;
+}
+
+message SealedEnvPubKeyResponse {
+  bytes public_key = 1;
+  uint32 root_epoch = 2;
+  uint64 timestamp = 3;
+  bytes signature = 4;
+  uint32 app_epoch = 5;
 }
 
 message PublicKeyResponse {
@@ -46,6 +67,11 @@ message AppKeyResponse {
   string gateway_app_id = 7;
   // OS Image hash
   bytes os_image_hash = 8;
+  // Root key epoch all epoch-dependent fields above were derived from.
+  uint32 root_epoch = 9;
+  // X25519 private key for the SealedEnv HPKE receiver, derived for this epoch.
+  bytes sealed_env_key = 10;
+  uint32 app_epoch = 11;
 }
 
 message GetMetaResponse {
@@ -55,33 +81,44 @@ message GetMetaResponse {
   BootstrapResponse bootstrap_info = 4;
   bool is_dev = 5;
   optional string gateway_app_id = 6;
+  // Deprecated: read `kmsContractAddr` from `auth_api_info` instead.
   optional string kms_contract_address = 7;
+  // Deprecated: read `chainId` from `auth_api_info` instead.
   optional uint64 chain_id = 8;
+  // Deprecated: read `appImplementation` from `auth_api_info` instead.
   optional string app_auth_implementation = 9;
-  // `[core.image] verify`: whether `os_image_hash` is checked against the
-  // booted image. Unset on older KMS; do not treat unset as true.
+  // Whether `os_image_hash` is checked against the booted image; always true
+  // now. Unset on older KMS; do not treat unset as true.
   optional bool os_image_verification = 10;
+  // Public metadata the auth backend reports as `authApiInfo` in its GET /
+  // response, forwarded verbatim and opaque to KMS; its format is defined by
+  // the backend (a JSON object for auth-eth). Unset when the backend reports
+  // none.
+  optional string auth_api_info = 11;
 }
 
 message GetKmsKeyRequest {
   string vm_config = 1;
+  // The joining instance's launch ticket; empty when it has none. Its hash is
+  // checked against the KMS allowlist.
+  string launch_ticket = 2;
 }
 
 message KmsKeys {
   string ca_key = 1;
   bytes k256_key = 2;
+  // Attestation produced when this epoch's keys were generated, as registered
+  // with governance; empty if none. Archived by the receiver, not verified.
+  bytes attestation = 3;
 }
 
 message KmsKeyResponse {
+  // Retained for legacy KMS onboarding. This public CA authenticates no caller.
   string temp_ca_key = 1;
+  // Root keys of every epoch the KMS holds; the index is the epoch.
   repeated KmsKeys keys = 2;
 }
 
-// See the note on `GetTempCaCert`.
-//
-// `temp_ca_key` is a CA private key handed to any caller, so it authenticates
-// nobody. It exists because the KMS pinned this CA for mutual TLS, which left a
-// self-issued RA-TLS certificate with nothing to chain to.
 message GetTempCaCertResponse {
   string temp_ca_cert = 1;
   string temp_ca_key = 2;
@@ -93,6 +130,8 @@ message SignCertRequest {
   bytes csr = 2;
   bytes signature = 3;
   string vm_config = 4;
+  // As in GetAppKeyRequest.
+  string launch_ticket = 5;
 }
 
 message SignCertResponse {
@@ -107,28 +146,26 @@ service KMS {
   rpc GetKmsKey(GetKmsKeyRequest) returns (KmsKeyResponse);
   // Request the app environment encryption public key given the app id
   rpc GetAppEnvEncryptPubKey(AppId) returns (PublicKeyResponse);
+  rpc GetSealedEnvPubKey(SealedEnvPubKeyRequest) returns (SealedEnvPubKeyResponse);
   // Request the KMS instance metadata for use as a probe and health check.
   rpc GetMeta(google.protobuf.Empty) returns (GetMetaResponse);
-  // Request the temporary CA certificate and key.
-  //
-  // Both current callers - guests at boot, and KMS-to-KMS onboarding - fetch this CA
-  // and mint their client certificate from it, because the KMS used to pin the CA for
-  // mutual TLS and a self-issued certificate had nothing to chain to.
-  //
-  // That pin is gone: the KMS now verifies client certificates by the attestation
-  // they carry and ignores the issuer, so a self-issued certificate would be accepted
-  // on the same terms. Neither caller has been migrated yet, so this RPC still has to
-  // work; it is scheduled for removal once both are.
-  //
-  // Do not build new callers on it. A caller that only needs the KMS root CA can read
-  // `ca_cert` from `GetMeta` instead.
+  // Compatibility for existing OS images and tokenless legacy onboarding.
   rpc GetTempCaCert(google.protobuf.Empty) returns (GetTempCaCertResponse);
   // Sign a certificate
   rpc SignCert(SignCertRequest) returns (SignCertResponse);
 }
 
+// The read-only subset of the KMS service, served on the optional
+// `[listeners.public]` listener. None of these release secrets or need a client
+// certificate.
+service ReadOnly {
+  rpc GetMeta(google.protobuf.Empty) returns (GetMetaResponse);
+  rpc GetAppEnvEncryptPubKey(AppId) returns (PublicKeyResponse);
+  rpc GetSealedEnvPubKey(SealedEnvPubKeyRequest) returns (SealedEnvPubKeyResponse);
+}
+
 // The KMS admin RPC service. Served on a separate admin listener
-// (`[core.admin]`) behind the shared HTTP authenticator, so the credential
+// (`[listeners.admin]`) behind the shared HTTP authenticator, so the credential
 // travels in the `Authorization`/`X-Admin-Token` header rather than the
 // request body.
 service Admin {
@@ -158,11 +195,21 @@ message OnboardRequest {
   string domain = 2;
   // Optional bearer token for the source KMS admin listener.
   string source_token = 3;
+  // Import the source's epochs 0..N-1 and generate epoch N locally. The source
+  // must be at the current epoch N-1.
+  bool rotate = 4;
+  // This instance's launch ticket, presented to the source; empty when the
+  // KMS policy requires none.
+  string launch_ticket = 5;
 }
 
 message OnboardResponse {
-  // k256 public key (secp256k1) inherited from source KMS
+  // k256 public key (secp256k1) of the latest epoch held after onboarding
   bytes k256_pubkey = 1;
+  // Set only by a rotation: the generated CA public key and the attestation
+  // binding the new epoch's public keys.
+  bytes ca_pubkey = 2;
+  bytes attestation = 3;
 }
 
 // Attestation info needed for on-chain KMS authorization.
@@ -185,6 +232,18 @@ message AttestationInfoResponse {
   bytes ppid = 8;
 }
 
+// Public material already written by Bootstrap or Onboard, so the setup page
+// can resume after a refresh without repeating those RPCs.
+message SetupStatusResponse {
+  bool provisioned = 1;
+  bytes k256_pubkey = 2;
+  bytes ca_pubkey = 3;
+  bytes attestation = 4;
+  // All key and certificate files are present, so Finish can start the KMS.
+  // If ready is true, provisioned is also true.
+  bool ready = 5;
+}
+
 // The Onboard RPC service.
 service Onboard {
   // Bootstrap a new KMS
@@ -193,6 +252,8 @@ service Onboard {
   rpc Onboard(OnboardRequest) returns (OnboardResponse);
   // Get attestation info for on-chain KMS authorization
   rpc GetAttestationInfo(google.protobuf.Empty) returns (AttestationInfoResponse);
+  // Public keys already stored for this KMS, if any
+  rpc GetSetupStatus(google.protobuf.Empty) returns (SetupStatusResponse);
   // Finish onboarding
   rpc Finish(google.protobuf.Empty) returns (google.protobuf.Empty);
 }

@@ -17,9 +17,8 @@ clap = { workspace = true, features = ["derive", "string"] }
 dashmap.workspace = true
 fs-err.workspace = true
 dstack-build-info.workspace = true
-libc.workspace = true
 load_config.workspace = true
-nix = { workspace = true, features = ["resource"] }
+nix = { workspace = true, features = ["process", "resource"] }
 notify.workspace = true
 or-panic.workspace = true
 rocket = { workspace = true, features = ["json"] }

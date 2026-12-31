@@ -50,7 +50,7 @@ pub use sync_service::{fetch_peers_from_bootnode, PersistentWriteNotifier, WaveK
 use tracing::{error, warn};
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::Ipv4Addr,
     path::Path,
     time::Duration,
@@ -130,6 +130,15 @@ pub struct InstanceRecord {
     /// a rollback and forward again.
     #[serde(default)]
     pub health_check: Option<bool>,
+    /// Token this CVM minted for the gateway's `Health` poll. `None` for a CVM
+    /// that predates the field, or one that could not mint it.
+    ///
+    /// Per-instance rather than per-app: the token is bound to the instance's
+    /// app id and expires within the hour, and the CVM re-registers every
+    /// three minutes anyway. `Option` for the same reason as `health_check`:
+    /// a pre-field record has to read as "not known", not "empty token".
+    #[serde(default)]
+    pub agent_token: Option<String>,
 }
 
 /// What an operator has said about an instance's ports, under
@@ -193,6 +202,7 @@ impl From<&InstanceInfo> for InstanceRecord {
             // `Health` is this node's own observation, and a shared one would
             // outlive the instance that earned it.
             health_check: Some(info.health_check()),
+            agent_token: info.agent_token.clone(),
         }
     }
 }
@@ -306,6 +316,10 @@ pub struct CertData {
 pub struct CertRenewLock {
     pub started_at: u64,
     pub started_by: NodeId,
+    /// Tells apart two acquisitions by one node within one second, e.g. right
+    /// after a force release.
+    #[serde(default)]
+    pub nonce: u64,
 }
 
 /// Certificate attestation (TDX Quote of certificate public key)
@@ -455,6 +469,19 @@ pub struct GlobalTombstoneGcConfig {
     pub writes_per_collection: u64,
 }
 
+/// WireGuard key proof policy (stored in KV, synced across nodes).
+///
+/// A node verifies only the registrations it receives and its peers trust
+/// what it replicates, so the policy only protects the cluster when every node
+/// enforces it. Storing it in the replicated KV makes it one switch, toggled at
+/// runtime. An absent record means "not required"; a corrupt one means
+/// "required".
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalWgKeyProofConfig {
+    /// Refuse registrations without a valid WireGuard key proof.
+    pub require_key_proof: bool,
+}
+
 // Key prefixes and builders
 pub mod keys {
     use super::NodeId;
@@ -480,6 +507,7 @@ pub mod keys {
     pub const GLOBAL_PREFIX: &str = "global/";
     pub const GLOBAL_CERTBOT_CONFIG: &str = "global/certbot_config";
     pub const GLOBAL_TOMBSTONE_GC_CONFIG: &str = "global/tombstone_gc_config";
+    pub const GLOBAL_WG_KEY_PROOF_CONFIG: &str = "global/wg_key_proof_config";
     pub const GLOBAL_ACME_CREDENTIALS: &str = "global/acme_credentials";
     pub const GLOBAL_ACME_ATTESTATION: &str = "global/acme_attestation";
     pub const GLOBAL_ACME_ROTATION_LOCK: &str = "global/acme_rotation_lock";
@@ -713,6 +741,20 @@ trait GetPutCodec {
         &self,
         prefix: &str,
     ) -> impl Iterator<Item = (String, Result<T>)>;
+}
+
+/// See [`KvStore::is_peer_removed`].
+fn has_removal_marker(state: &NodeState, node_id: NodeId) -> bool {
+    match state.decode_strict::<PeerRemovalRecord>(&keys::peer_removed(node_id)) {
+        Ok(record) => record.is_some(),
+        Err(err) => {
+            warn!(
+                "the removal marker for node {node_id} is unreadable, \
+                 treating the node as removed: {err:#}"
+            );
+            true
+        }
+    }
 }
 
 impl GetPutCodec for NodeState {
@@ -1362,6 +1404,15 @@ impl KvStore {
             .collect()
     }
 
+    /// WireGuard public keys of every gateway node in the store.
+    pub fn gateway_wg_public_keys(&self) -> HashSet<String> {
+        self.load_all_nodes()
+            .into_values()
+            .map(|node| node.wg_public_key)
+            .filter(|key| !key.is_empty())
+            .collect()
+    }
+
     /// Remove a gateway node from replicated state.
     ///
     /// Writes tombstones for the node's info, status, and sync address, and
@@ -1662,6 +1713,26 @@ impl KvStore {
         Ok(())
     }
 
+    /// Get the WireGuard key proof policy, if an operator has stored one.
+    ///
+    /// `None` means "not required". A corrupt record is an error, which registration reads as "required" (fails closed, see
+    /// `ProxyInner::require_wg_key_proof`).
+    pub fn get_wg_key_proof_config(&self) -> Result<Option<GlobalWgKeyProofConfig>> {
+        self.persistent
+            .read()
+            .decode_strict(keys::GLOBAL_WG_KEY_PROOF_CONFIG)
+    }
+
+    /// Store the WireGuard key proof policy, replicating it to every node.
+    pub fn set_wg_key_proof_config(&self, config: &GlobalWgKeyProofConfig) -> Result<()> {
+        self.persistent.write().put_encoded(
+            keys::GLOBAL_WG_KEY_PROOF_CONFIG.to_string(),
+            config,
+            true,
+        )?;
+        Ok(())
+    }
+
     pub fn persist_if_dirty(&self) -> Result<bool> {
         self.persistent.persist_if_dirty()
     }
@@ -1681,6 +1752,39 @@ impl KvStore {
         self.persistent.write().add_peer(peer_id)?;
         self.ephemeral.write().add_peer(peer_id)?;
         Ok(())
+    }
+
+    /// Add the sender of a sync request to the peer set of both stores.
+    ///
+    /// wavekv merges an envelope without making its sender a peer. A node that
+    /// nobody told about the sender would then never sync to it, and would
+    /// collect tombstones the sender has not seen yet, so the deleted records
+    /// come back with the sender's next rounds.
+    ///
+    /// A sender without an address is not added, since it could not be reached,
+    /// nor is one an operator has removed. Both are read under the lock that
+    /// covers the addition: [`Self::mark_peer_removed`] comes before
+    /// [`Self::remove_peer`], so a removal at the same time either stops the
+    /// addition or drops the peer after it.
+    ///
+    /// Returns whether the persistent store did not have it as a peer.
+    pub fn learn_peer(&self, node_id: NodeId) -> Result<bool> {
+        let known = |node: &Node| node.read().get_peers().contains(&node_id);
+        if known(&self.persistent) && known(&self.ephemeral) {
+            return Ok(false);
+        }
+        let mut persistent = self.persistent.write();
+        let has_url = persistent
+            .decode::<String>(&keys::peer_addr(node_id))
+            .is_some();
+        if !has_url || has_removal_marker(&persistent, node_id) {
+            return Ok(false);
+        }
+        let added = persistent.add_peer(node_id)?;
+        // Still under the persistent lock, or a removal could run in between
+        // and leave the node a peer of this store only.
+        self.ephemeral.write().add_peer(node_id)?;
+        Ok(added)
     }
 
     /// Drop a node from the sync peer set of both stores.
@@ -1727,20 +1831,7 @@ impl KvStore {
     /// clears it -- while admitting a removed node's full dump can resurrect
     /// every record whose delete the cluster has already collected.
     pub fn is_peer_removed(&self, node_id: NodeId) -> bool {
-        match self
-            .persistent
-            .read()
-            .decode_strict::<PeerRemovalRecord>(&keys::peer_removed(node_id))
-        {
-            Ok(record) => record.is_some(),
-            Err(err) => {
-                warn!(
-                    "the removal marker for node {node_id} is unreadable, \
-                     treating the node as removed: {err:#}"
-                );
-                true
-            }
-        }
+        has_removal_marker(&self.persistent.read(), node_id)
     }
 
     /// Watch for changes to replicated removal markers
@@ -2118,46 +2209,84 @@ impl KvStore {
 
     // ==================== Renew / Rotation Locks ====================
 
-    /// Try to take the lease at `key`, returning the value written; pass it to
-    /// [`Self::release_lock`]. A crashed holder is covered by the timeout.
+    /// Try to take the lease at `key`; pass the result to [`Self::release_lock`].
+    /// A crashed holder is covered by the timeout.
     ///
     /// Read, expiry check and write share one write guard, so this is mutual
     /// exclusion within a node. Across nodes it is best-effort: WaveKV is
     /// last-writer-wins without compare-and-swap, so two nodes can both acquire
-    /// during a replication gap, which the loser's release then detects.
+    /// during a replication gap.
     fn try_acquire_lock(&self, key: String, lock_timeout_secs: u64) -> Option<CertRenewLock> {
         let now = now_secs();
         let mut state = self.persistent.write();
         // A corrupt record decodes as absent (logged and counted) and is
         // overwritten here, so it heals instead of wedging the key.
+        // A lease stamped beyond the drift bound (a clock since stepped back,
+        // or a corrupt value) would otherwise hold the key until wall time
+        // catches up; treat it as expired.
         if let Some(existing) = state.decode::<CertRenewLock>(&key) {
-            if now < existing.started_at.saturating_add(lock_timeout_secs) {
+            let plausible = existing.started_at <= now.saturating_add(MAX_CLOCK_DRIFT_SECS);
+            if plausible && now < existing.started_at.saturating_add(lock_timeout_secs) {
                 return None;
             }
         }
         let lock = CertRenewLock {
             started_at: now,
             started_by: self.my_node_id,
+            nonce: rand::random(),
         };
         state.put_encoded(key, &lock, false).ok()?;
         Some(lock)
     }
 
-    /// Release the lease at `key` only if it still holds `acquired`, so a
-    /// holder that outlived the timeout cannot delete its successor's lock.
-    fn release_lock(&self, key: String, acquired: &CertRenewLock) -> Result<()> {
-        let mut state = self.persistent.write();
-        if let Some(current) = state.decode::<CertRenewLock>(&key) {
-            if current != *acquired {
-                warn!(
-                    "not releasing lock {key}: node {} took it over after this holder exceeded the lock timeout",
-                    current.started_by
-                );
-                return Ok(());
-            }
+    /// Release the lease at `key` if it still holds `acquired` and has not
+    /// expired by the local clock.
+    ///
+    /// A delete is stamped with local wall time, and a peer can take over only
+    /// once its own clock reads `started_at + lock_timeout_secs`, stamping its
+    /// lock no earlier. So a delete before the local clock reaches that point
+    /// cannot beat a takeover, whatever the clock skew; past it, the delete
+    /// could wipe a successor's lock this node has not received yet, so the
+    /// lease is left to expire instead. The same holds for a successor after a
+    /// force release, which did not wait for expiry: hence the delete only
+    /// when the current value is `acquired`, told apart by its nonce from a
+    /// same-second re-acquisition, and never for an already-released key.
+    fn release_lock(
+        &self,
+        key: String,
+        acquired: &CertRenewLock,
+        lock_timeout_secs: u64,
+    ) -> Result<()> {
+        if now_secs() >= acquired.started_at.saturating_add(lock_timeout_secs) {
+            warn!("not releasing lock {key}: it has expired, leaving it to be taken over");
+            return Ok(());
         }
-        state.delete(key)?;
+        let mut state = self.persistent.write();
+        match state.decode::<CertRenewLock>(&key) {
+            Some(current) if current == *acquired => {
+                state.delete(key)?;
+            }
+            Some(current) => warn!(
+                "not releasing lock {key}: node {} holds it now",
+                current.started_by
+            ),
+            None => warn!("not releasing lock {key}: it was already released"),
+        }
         Ok(())
+    }
+
+    /// Whether the lease at `key` still holds `acquired` and has not expired by
+    /// the local clock, the same condition [`Self::release_lock`] deletes on.
+    /// Checked before each write made under the lease: past this point a
+    /// successor may be doing the same work.
+    fn lease_still_held(
+        &self,
+        key: &str,
+        acquired: &CertRenewLock,
+        lock_timeout_secs: u64,
+    ) -> bool {
+        now_secs() < acquired.started_at.saturating_add(lock_timeout_secs)
+            && self.persistent.read().decode::<CertRenewLock>(key).as_ref() == Some(acquired)
     }
 
     /// Try to acquire the per-domain certificate renew lock.
@@ -2169,8 +2298,22 @@ impl KvStore {
         self.try_acquire_lock(keys::cert_lock(domain), lock_timeout_secs)
     }
 
-    pub fn release_cert_lock(&self, domain: &str, acquired: &CertRenewLock) -> Result<()> {
-        self.release_lock(keys::cert_lock(domain), acquired)
+    pub fn release_cert_lock(
+        &self,
+        domain: &str,
+        acquired: &CertRenewLock,
+        lock_timeout_secs: u64,
+    ) -> Result<()> {
+        self.release_lock(keys::cert_lock(domain), acquired, lock_timeout_secs)
+    }
+
+    pub fn cert_lock_still_held(
+        &self,
+        domain: &str,
+        acquired: &CertRenewLock,
+        lock_timeout_secs: u64,
+    ) -> bool {
+        self.lease_still_held(&keys::cert_lock(domain), acquired, lock_timeout_secs)
     }
 
     /// Delete the certificate renew lock whoever holds it, for
@@ -2190,8 +2333,24 @@ impl KvStore {
         self.try_acquire_lock(keys::GLOBAL_ACME_ROTATION_LOCK.into(), lock_timeout_secs)
     }
 
-    pub fn release_rotation_lock(&self, acquired: &CertRenewLock) -> Result<()> {
-        self.release_lock(keys::GLOBAL_ACME_ROTATION_LOCK.into(), acquired)
+    pub fn release_rotation_lock(
+        &self,
+        acquired: &CertRenewLock,
+        lock_timeout_secs: u64,
+    ) -> Result<()> {
+        self.release_lock(
+            keys::GLOBAL_ACME_ROTATION_LOCK.into(),
+            acquired,
+            lock_timeout_secs,
+        )
+    }
+
+    pub fn rotation_lock_still_held(
+        &self,
+        acquired: &CertRenewLock,
+        lock_timeout_secs: u64,
+    ) -> bool {
+        self.lease_still_held(keys::GLOBAL_ACME_ROTATION_LOCK, acquired, lock_timeout_secs)
     }
 
     // ==================== Certificate Attestation ====================
@@ -2349,42 +2508,41 @@ mod acme_credentials_tests {
         );
     }
 
+    /// A lease from a clock within the drift bound is honoured; one stamped
+    /// beyond it (here `u64::MAX`) would otherwise wedge the key until wall
+    /// time catches up, so it is treated as expired.
     #[test]
-    fn lease_expiry_does_not_overflow() {
+    fn a_lease_stamped_beyond_the_drift_bound_is_treated_as_expired() {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         let kv = test_kv(dir.path());
-        kv.persistent
-            .write()
-            .put_encoded(
-                keys::GLOBAL_ACME_ROTATION_LOCK.to_string(),
-                &CertRenewLock {
-                    started_at: u64::MAX,
-                    started_by: 2,
-                },
-                false,
-            )
-            .expect("lock write should succeed");
+        let plant = |key: String, started_at: u64| {
+            kv.persistent
+                .write()
+                .put_encoded(
+                    key,
+                    &CertRenewLock {
+                        started_at,
+                        started_by: 2,
+                        nonce: 0,
+                    },
+                    false,
+                )
+                .expect("lock write should succeed");
+        };
 
+        plant(
+            keys::cert_lock("ahead.example"),
+            now_secs() + MAX_CLOCK_DRIFT_SECS / 2,
+        );
         assert!(
-            kv.try_acquire_rotation_lock(600).is_none(),
-            "a non-expired lock with a saturated expiry must remain held"
+            kv.try_acquire_cert_lock("ahead.example", 600).is_none(),
+            "a peer clock ahead within the drift bound still holds the lease"
         );
 
-        kv.persistent
-            .write()
-            .put_encoded(
-                keys::cert_lock("overflow.example"),
-                &CertRenewLock {
-                    started_at: u64::MAX,
-                    started_by: 2,
-                },
-                false,
-            )
-            .expect("certificate lock write should succeed");
-        assert!(
-            kv.try_acquire_cert_lock("overflow.example", 600).is_none(),
-            "a non-expired certificate lock with a saturated expiry must remain held"
-        );
+        plant(keys::GLOBAL_ACME_ROTATION_LOCK.to_string(), u64::MAX);
+        assert!(kv.try_acquire_rotation_lock(600).is_some());
+        plant(keys::cert_lock("overflow.example"), u64::MAX);
+        assert!(kv.try_acquire_cert_lock("overflow.example", 600).is_some());
     }
 }
 
@@ -2411,17 +2569,87 @@ mod cert_lock_tests {
                 &CertRenewLock {
                     started_at: acquired.started_at + 1,
                     started_by: 2,
+                    nonce: 0,
                 },
                 false,
             )
             .expect("takeover write should succeed");
 
-        kv.release_cert_lock("takeover.example", &acquired)
+        kv.release_cert_lock("takeover.example", &acquired, 600)
             .expect("release should not error");
         assert!(
             kv.try_acquire_cert_lock("takeover.example", 600).is_none(),
             "the new holder lock must survive the old holder release"
         );
+    }
+
+    /// After a force release the same node can re-acquire within the same
+    /// second, writing the same started_at and started_by; the nonce keeps the
+    /// stale holder's release from matching.
+    #[test]
+    fn a_force_released_holder_does_not_release_a_same_second_successor() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let kv = test_kv(dir.path());
+        let stale = kv
+            .try_acquire_cert_lock("forced.example", 600)
+            .expect("first acquisition should succeed");
+        kv.force_release_cert_lock("forced.example")
+            .expect("force release should succeed");
+        // The successor's value differs from the stale one only in its nonce.
+        kv.persistent
+            .write()
+            .put_encoded(
+                keys::cert_lock("forced.example"),
+                &CertRenewLock {
+                    nonce: stale.nonce.wrapping_add(1),
+                    ..stale.clone()
+                },
+                false,
+            )
+            .expect("successor write should succeed");
+
+        kv.release_cert_lock("forced.example", &stale, 600)
+            .expect("release should not error");
+        assert!(
+            kv.try_acquire_cert_lock("forced.example", 600).is_none(),
+            "the successor lock must survive the stale release"
+        );
+    }
+
+    /// A released key holds a tombstone; releasing again must not write a
+    /// fresh one, which would beat a successor's lock not yet received.
+    #[test]
+    fn releasing_an_absent_lock_writes_nothing() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let kv = test_kv(dir.path());
+        let held = kv
+            .try_acquire_cert_lock("absent.example", 600)
+            .expect("acquisition should succeed");
+        kv.force_release_cert_lock("absent.example")
+            .expect("force release should succeed");
+        let key = keys::cert_lock("absent.example");
+        let tombstone = || kv.persistent.read().get_including_tombstones(&key);
+        let before = tombstone().expect("force release leaves a tombstone");
+
+        kv.release_cert_lock("absent.example", &held, 600)
+            .expect("release should not error");
+        assert_eq!(tombstone().map(|e| e.meta), Some(before.meta));
+    }
+
+    /// Past its expiry a peer may already have taken the lease over unseen,
+    /// and a delete now would beat that takeover, so the holder leaves it.
+    #[test]
+    fn an_expired_lease_is_left_to_be_taken_over() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let kv = test_kv(dir.path());
+        let held = kv
+            .try_acquire_cert_lock("slow.example", 600)
+            .expect("acquisition should succeed");
+
+        // Released as if under a timeout that has already run out.
+        kv.release_cert_lock("slow.example", &held, 0)
+            .expect("release should not error");
+        assert!(kv.try_acquire_cert_lock("slow.example", 600).is_none());
     }
 
     #[test]
@@ -2488,6 +2716,7 @@ mod value_encoding_tests {
         let encoded = encode(&CertRenewLock {
             started_at: 1_700_000_000,
             started_by: 7,
+            nonce: 0,
         })
         .expect("encode should succeed");
 
@@ -2503,6 +2732,7 @@ mod value_encoding_tests {
         let encoded = encode(&CertRenewLock {
             started_at: 1_700_000_000,
             started_by: 7,
+            nonce: 0,
         })
         .expect("encode should succeed");
 
@@ -2518,11 +2748,9 @@ mod value_encoding_tests {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
         let kv = KvStore::new(1, vec![], dir.path(), None).expect("failed to create kv store");
 
-        let legacy = rmp_serde::encode::to_vec(&CertRenewLock {
-            started_at: 1_700_000_000,
-            started_by: 7,
-        })
-        .expect("legacy encode should succeed");
+        // An older gateway's two-field `CertRenewLock`, as a positional array.
+        let legacy = rmp_serde::encode::to_vec(&(1_700_000_000u64, 7 as NodeId))
+            .expect("legacy encode should succeed");
         assert!(
             starts_with_msgpack_array(&legacy),
             "fixture must be a positional array to exercise the legacy path"
@@ -2541,6 +2769,7 @@ mod value_encoding_tests {
             .expect("a record written by an older gateway must stay readable");
         assert_eq!(decoded.started_at, 1_700_000_000);
         assert_eq!(decoded.started_by, 7);
+        assert_eq!(decoded.nonce, 0);
     }
 
     /// `DnsCredential` is the most demanding value type in the set: it nests an
@@ -2729,6 +2958,7 @@ mod value_encoding_tests {
                 port_policy: None,
                 port_policy_hash: String::new(),
                 health_check: None,
+                agent_token: None,
             },
         )
         .expect("sync should succeed");
@@ -3003,6 +3233,7 @@ mod corruption_tests {
                 port_policy: None,
                 port_policy_hash: String::new(),
                 health_check: None,
+                agent_token: None,
             },
         )
         .expect("seed");
@@ -3473,6 +3704,7 @@ mod corruption_tests {
                     port_policy: None,
                     port_policy_hash: String::new(),
                     health_check: None,
+                    agent_token: None,
                 },
             )
             .expect("sync should succeed");
@@ -3659,6 +3891,7 @@ mod tombstone_gc_tests {
                 port_policy: None,
                 port_policy_hash: String::new(),
                 health_check: None,
+                agent_token: None,
             },
         )
         .expect("seed");
@@ -3756,10 +3989,11 @@ mod tombstone_gc_tests {
     }
 
     /// The property the ack watermark buys, and the one a TTL cannot: age plays
-    /// no part. A tombstone written a moment ago is collectable the instant
-    /// every peer covers the delete -- and until then it is kept no matter how
-    /// long that takes, where a TTL would drop it and let the peer push the
-    /// record it still holds back as a live value.
+    /// no part. A tombstone written a moment ago is collected by the second GC
+    /// call after every peer covers the delete (wavekv keeps it for one call so
+    /// an envelope still in flight meets it) -- and until then it is kept no
+    /// matter how long that takes, where a TTL would drop it and let the peer
+    /// push the record it still holds back as a live value.
     #[test]
     fn a_tombstone_is_collected_on_coverage_not_on_age() {
         let left_dir = tempfile::tempdir().expect("temp dir");
@@ -3790,6 +4024,14 @@ mod tombstone_gc_tests {
             right.load_all_instances().decoded.is_empty(),
             "the peer must have applied the delete"
         );
+        assert_eq!(
+            left.collect_tombstone_garbage()
+                .expect("collect")
+                .persistent,
+            0,
+            "the first call after coverage only marks the tombstone"
+        );
+        assert!(key_is_held(&left, &keys::inst("cvm")));
         assert!(
             left.collect_tombstone_garbage()
                 .expect("collect")
@@ -4040,6 +4282,35 @@ mod peer_removal_tests {
             !kv.peer_ids().contains(&2),
             "the marker prunes without any tombstone to read"
         );
+    }
+
+    /// A sender becomes a peer of both stores once its address is known, and
+    /// not while it is marked as removed, even if its address is still there:
+    /// that is the state between the first and the last write of a removal.
+    #[test]
+    fn a_sender_is_learned_only_with_an_address_and_without_a_marker() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let kv = test_kv(dir.path());
+        let is_peer = || {
+            let ephemeral = kv.ephemeral.read().get_peers().contains(&2);
+            assert_eq!(kv.peer_ids().contains(&2), ephemeral, "the stores differ");
+            ephemeral
+        };
+
+        assert!(!kv.learn_peer(2).expect("no address"));
+        assert!(!is_peer());
+
+        kv.register_peer_url(2, "https://gw2.example.com:9202")
+            .expect("register");
+        kv.mark_peer_removed(2).expect("mark");
+        kv.remove_peer(2).expect("drop peer");
+        assert!(!kv.learn_peer(2).expect("marked"));
+        assert!(!is_peer());
+
+        kv.clear_peer_removed(2).expect("clear");
+        assert!(kv.learn_peer(2).expect("learn"));
+        assert!(is_peer());
+        assert!(!kv.learn_peer(2).expect("already a peer"));
     }
 
     /// Re-admission is one explicit call: clearing the marker, whose own

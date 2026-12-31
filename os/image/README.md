@@ -2,7 +2,7 @@
 
 `assemble.sh` consumes the versioned manifest in
 `../spec/artifact-manifest.schema.json`. It must not inspect a backend build
-tree or invoke backend-specific tools such as BitBake.
+tree or invoke backend-specific tools.
 
 The assembler creates the partitioned rootfs, metadata, measurement CBOR files,
 unified digest, and release archives. Backend exporters may use symlinks for
@@ -40,8 +40,8 @@ match, UKI assembly fails.
 
 `mk-image-mr.sh <release.tar.gz>` creates the flattened, rootfs-free
 `mr_<digest>.tar.gz` bundle consumed by verifier/KMS image-download endpoints.
-Because this is release-format post-processing rather than a Yocto operation,
-the helper lives beside the common assembler.
+Because this is release-format post-processing rather than a backend
+operation, the helper lives beside the common assembler.
 
 ## Kernel build tree
 
@@ -99,8 +99,8 @@ served.
 
 `assemble.sh` records this in `metadata.json` as `"kernel_header_normalized":
 true`. What makes that declaration true is the OVMF half, which the same build
-applies -- `ovmf-build.sh` and the bitbake recipe both fail if the patch does
-not apply, so an image cannot ship the flag with firmware that ignores it.
+applies -- `ovmf-build.sh` fails if the patch does not apply, so an image
+cannot ship the flag with firmware that ignores it.
 Images without the field are the ones built before this existed; `dstack-mr`
 measures those the old way, against QEMU's rewritten header.
 

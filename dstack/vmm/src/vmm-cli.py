@@ -12,12 +12,14 @@ import http.client
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import sys
 import tempfile
+import time
 import urllib.parse
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple, Union
 
 # Optional cryptography imports - only needed for encrypted environment variables
 try:
@@ -33,7 +35,10 @@ except ImportError:
 
 # Default config file locations
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.dstack-vmm/config.json")
-DEFAULT_KMS_WHITELIST_PATH = os.path.expanduser("~/.dstack-vmm/kms-whitelist.json")
+DEFAULT_KMS_WHITELIST_PATH = os.environ.get(
+    "DSTACK_VMM_KMS_WHITELIST_PATH",
+    os.path.expanduser("~/.dstack-vmm/kms-whitelist.json"),
+)
 
 
 # VMM discovery directories
@@ -310,6 +315,93 @@ def cmd_switch_vmm(args):
     print(f"Switched to VMM {selected['id'][:8]} ({url})")
 
 
+def seal_env(envs, hex_public_key: str, root_epoch: int, app_epoch: int) -> str:
+    """Return hex-encoded SealedEnv JSON using RFC 9180 base mode."""
+    from pyhpke import AEADId, CipherSuite, KDFId, KEMId
+
+    validate_uint(root_epoch, 32, "root_epoch")
+    validate_uint(app_epoch, 32, "app_epoch")
+    info = f"dstack-sealed-env-v1:{root_epoch}:{app_epoch}"
+    suite = CipherSuite.new(
+        KEMId.DHKEM_X25519_HKDF_SHA256, KDFId.HKDF_SHA256, AEADId.AES256_GCM
+    )
+    public_key = suite.kem.deserialize_public_key(
+        bytes.fromhex(hex_public_key.removeprefix("0x"))
+    )
+    enc, context = suite.create_sender_context(public_key, info=info.encode("utf-8"))
+    plaintext = json.dumps({"env": envs}).encode("utf-8")
+    envelope = {
+        "version": 1,
+        "root_epoch": root_epoch,
+        "app_epoch": app_epoch,
+        "enc": base64.b64encode(enc).decode("ascii"),
+        "ciphertext": base64.b64encode(context.seal(plaintext, aad=b"")).decode(
+            "ascii"
+        ),
+    }
+    return json.dumps(envelope, separators=(",", ":")).encode("utf-8").hex()
+
+
+def validate_uint(value: int, bits: int, name: str) -> None:
+    """Require an integer in the specified unsigned range."""
+    if type(value) is not int or not 0 <= value < 1 << bits:
+        raise ValueError(f"{name} must be a uint{bits}")
+
+
+def verify_sealed_env_pubkey(
+    response: Dict, app_id: str, pinned_app_epoch: Optional[int] = None
+) -> None:
+    """Authenticate a SealedEnv key against the locally pinned epoch signers.
+
+    With a pinned epoch, only that epoch's key is accepted; the KMS signs the
+    key of an app epoch older than the current one with a separate tag.
+    """
+    if not CRYPTO_AVAILABLE:
+        raise ImportError("Install the VMM CLI requirements to verify SealedEnv keys")
+    app_id_bytes = bytes.fromhex(app_id.removeprefix("0x"))
+    public_key = bytes.fromhex(response["public_key"].removeprefix("0x"))
+    signature = bytes.fromhex(response["signature"].removeprefix("0x"))
+    epoch, timestamp = response["root_epoch"], response["timestamp"]
+    response_app_epoch = response.get("app_epoch", 0)
+    validate_uint(response_app_epoch, 32, "app_epoch")
+    validate_uint(epoch, 32, "root_epoch")
+    validate_uint(timestamp, 64, "timestamp")
+    if pinned_app_epoch is not None and response_app_epoch != pinned_app_epoch:
+        raise ValueError(
+            f"the KMS returned the key of app epoch {response_app_epoch} instead of "
+            f"the pinned {pinned_app_epoch}; it may predate app epoch selection"
+        )
+    now = int(time.time())
+    if now - timestamp > 300:
+        raise ValueError("SealedEnv public key timestamp is stale")
+    if timestamp - now > 60:
+        raise ValueError("SealedEnv public key timestamp is in the future")
+    if len(app_id_bytes) != 20 or len(public_key) != 32 or len(signature) != 65:
+        raise ValueError("Invalid SealedEnv app ID, public key or signature length")
+    message = (
+        app_id_bytes
+        + epoch.to_bytes(4, "big")
+        + response_app_epoch.to_bytes(4, "big")
+        + public_key
+        + timestamp.to_bytes(8, "big")
+    )
+    prefixes = [b"dstack-sealed-env-pubkey-v1:"]
+    if pinned_app_epoch is not None:
+        prefixes.append(b"dstack-sealed-env-pubkey-historical-v1:")
+    pins = {bytes.fromhex(pin.removeprefix("0x")) for pin in load_whitelist()}
+    signature = keys.Signature(signature_bytes=signature)
+    if not any(
+        signature.recover_public_key_from_msg_hash(
+            keccak(prefix + message)
+        ).to_compressed_bytes()
+        in pins
+        for prefix in prefixes
+    ):
+        raise ValueError(
+            "SealedEnv signer is not pinned; configure a trusted epoch signer with kms add"
+        )
+
+
 def encrypt_env(envs, hex_public_key: str) -> str:
     """Encrypts environment variables using a one-time X25519 key exchange and AES-GCM.
 
@@ -428,6 +520,33 @@ def read_utf8(filepath: str) -> str:
     """Read a file and return its contents as a UTF-8 string."""
     with open(filepath, "rb") as f:
         return f.read().decode("utf-8")
+
+
+def read_launch_ticket(filepath: str) -> str:
+    """Read a launch ticket file, ignoring surrounding whitespace."""
+    ticket = read_utf8(filepath).strip()
+    if not 32 <= len(ticket.encode()) <= 1024:
+        raise Exception("launch ticket must be 32 to 1024 bytes")
+    return ticket
+
+
+def launch_ticket_hash(ticket: str) -> str:
+    """Return the hash to allow on chain: sha256("dstack-launch-ticket/v1:" || ticket)."""
+    return (
+        "0x" + hashlib.sha256(f"dstack-launch-ticket/v1:{ticket}".encode()).hexdigest()
+    )
+
+
+def cmd_launch_ticket(args) -> None:
+    """Create a launch ticket file, or print the hash of one."""
+    if args.launch_ticket_command == "new":
+        ticket = secrets.token_urlsafe(32)
+        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(ticket + "\n")
+    else:
+        ticket = read_launch_ticket(args.file)
+    print(launch_ticket_hash(ticket))
 
 
 class UnixSocketHTTPConnection(http.client.HTTPConnection):
@@ -776,6 +895,72 @@ class VmmCLI:
         rows = [[img["name"], img.get("version", "-")] for img in images]
         print(format_table(rows, headers))
 
+    def image_supports(self, image: Optional[str], capability: str) -> bool:
+        """Read an image capability, treating missing metadata as legacy."""
+        if not image:
+            return False
+        images = self.rpc_call("ListImages").get("images", [])
+        return any(
+            item.get("name") == image and item.get(capability) is True
+            for item in images
+        )
+
+    def ensure_app_epoch_pin(self, image: Optional[str]) -> None:
+        """Refuse a pin before any change lands; a VMM predating pins reports no image supporting them."""
+        if not self.image_supports(image, "app_epoch_pin"):
+            raise Exception(
+                f"image {image} does not support app epoch pins, "
+                "or the VMM predates them (needs dstack-vmm >= 0.6.7)"
+            )
+
+    def get_sealed_env_pub_key(
+        self,
+        app_id: str,
+        kms_url: Optional[str] = None,
+        app_epoch: Optional[int] = None,
+    ) -> Dict:
+        """Return the authenticated key of `app_epoch` (default current); never downgrade on an unsigned error."""
+        # KMS RA-TLS is authenticated by the pinned signer below. The VMM
+        # path retains its configured TLS verification and authentication.
+        client = VmmClient(kms_url, verify_tls=False) if kms_url else self.client
+        status, response = client.request(
+            "POST",
+            "/prpc/GetSealedEnvPubKey?json",
+            headers={"Content-Type": "application/json"},
+            body={"app_id": app_id}
+            if app_epoch is None
+            else {"app_id": app_id, "app_epoch": app_epoch},
+        )
+        if status != 200:
+            raise RuntimeError(f"GetSealedEnvPubKey failed with HTTP {status}")
+        if not isinstance(response, dict):
+            raise ValueError("Invalid GetSealedEnvPubKey response")
+        verify_sealed_env_pubkey(response, app_id, app_epoch)
+        return response
+
+    def encrypt_env_payload(
+        self,
+        envs: Dict[str, str],
+        app_id: str,
+        kms_url: Optional[str],
+        supports_sealed_env: bool,
+        app_epoch: Optional[int] = None,
+    ) -> Dict:
+        """Select encryption using the target image capability and KMS RPC support."""
+        envs_list = [{"key": k, "value": v} for k, v in envs.items()]
+        if supports_sealed_env:
+            key = self.get_sealed_env_pub_key(app_id, kms_url, app_epoch)
+            return {
+                "sealed_env": seal_env(
+                    envs_list,
+                    key["public_key"],
+                    key["root_epoch"],
+                    key.get("app_epoch", 0),
+                )
+            }
+        public_key = self.get_app_env_encrypt_pub_key(app_id, kms_url)
+        return {"encrypted_env": encrypt_env(envs_list, public_key)}
+
     def get_app_env_encrypt_pub_key(
         self, app_id: str, kms_url: Optional[str] = None
     ) -> Dict:
@@ -828,7 +1013,10 @@ class VmmCLI:
 
         if signer_pubkey:
             whitelist = load_whitelist()
-            if whitelist and signer_pubkey not in whitelist:
+            normalized_signer = signer_pubkey.removeprefix("0x")
+            if whitelist and normalized_signer not in {
+                pin.removeprefix("0x") for pin in whitelist
+            }:
                 print(
                     f"WARNING: Signer {signer_pubkey} is not in the trusted whitelist!"
                 )
@@ -918,7 +1106,7 @@ class VmmCLI:
             "key_provider_id": args.key_provider_id or "",
             "public_logs": args.public_logs,
             "public_sysinfo": args.public_sysinfo,
-            "allowed_envs": [k for k in envs.keys()],
+            "allowed_envs": allowed_envs(args.env_spec, envs),
             "no_instance_id": args.no_instance_id,
             "secure_time": args.secure_time,
         }
@@ -933,6 +1121,15 @@ class VmmCLI:
             app_compose["pre_launch_script"] = (
                 open(args.prelaunch_script, "rb").read().decode("utf-8")
             )
+        if args.init_script:
+            scripts = [read_utf8(path) for path in args.init_script]
+            if len(scripts) == 1:
+                # A lone script stays a string, which guests before 0.6.0 require.
+                app_compose["init_script"] = scripts[0]
+            else:
+                # A string version makes older guests fail closed.
+                app_compose["manifest_version"] = "3"
+                app_compose["init_script"] = scripts
         if args.swap is not None:
             swap_bytes = max(0, int(round(args.swap)) * 1024 * 1024)
             if swap_bytes > 0:
@@ -943,6 +1140,11 @@ class VmmCLI:
             app_compose["event_log_version"] = args.event_log_version
         elif args.event_log_version == 1:
             app_compose.pop("event_log_version", None)
+
+        if "APP_LAUNCH_TOKEN" in envs:
+            app_compose["launch_token_hash"] = hashlib.sha256(
+                envs["APP_LAUNCH_TOKEN"].encode("utf-8")
+            ).hexdigest()
 
         compose_file = json.dumps(app_compose, indent=4, ensure_ascii=False).encode(
             "utf-8"
@@ -963,11 +1165,11 @@ class VmmCLI:
 
         envs = parse_env_file(args.env_file)
 
-        # Validate: --env-file requires --kms-url and kms_enabled in compose
+        # Validate: --env-file requires --kms-url or --kms-encrypt-url, and kms_enabled in compose
         if envs:
-            if not args.kms_url:
+            if not args.kms_url and not args.kms_encrypt_url:
                 raise Exception(
-                    "--env-file requires --kms-url to encrypt environment variables"
+                    "--env-file requires --kms-url or --kms-encrypt-url to encrypt environment variables"
                 )
             try:
                 compose_json = json.loads(compose_content)
@@ -1000,6 +1202,12 @@ class VmmCLI:
             "no_tee": args.no_tee,
             "annotations": args.annotation or {},
         }
+        if args.launch_ticket_file:
+            params["launch_ticket"] = read_launch_ticket(args.launch_ticket_file)
+        if args.app_epoch is not None:
+            validate_uint(args.app_epoch, 32, "app_epoch")
+            self.ensure_app_epoch_pin(args.image)
+            params["app_epoch"] = args.app_epoch
         if args.disk_prealloc:
             params["disk_prealloc"] = args.disk_prealloc
         if args.simulated_tee:
@@ -1039,80 +1247,39 @@ class VmmCLI:
             encrypt_url = args.kms_encrypt_url or (
                 args.kms_url[0] if args.kms_url else None
             )
-            encrypt_pubkey = self.get_app_env_encrypt_pub_key(app_id, encrypt_url)
-            print(f"Encrypting environment variables with key: {encrypt_pubkey}")
-            envs_list = [{"key": k, "value": v} for k, v in envs.items()]
-            params["encrypted_env"] = encrypt_env(envs_list, encrypt_pubkey)
-        response = self.rpc_call("CreateVm", params)
-        print(f"Created VM with ID: {response.get('id')}")
-        return response.get("id")
-
-    def update_vm_env(
-        self, vm_id: str, envs: Dict[str, str], kms_urls: Optional[List[str]] = None
-    ) -> None:
-        """Update environment variables for a VM."""
-        # Validate: requires --kms-url
-        if not kms_urls:
-            raise Exception("--kms-url is required to encrypt environment variables")
-
-        envs = envs or {}
-        # First get the VM info to retrieve the app_id
-        vm_info_response = self.rpc_call("GetInfo", {"id": vm_id})
-
-        if not vm_info_response.get("found", False) or "info" not in vm_info_response:
-            raise Exception(f"VM with ID {vm_id} not found")
-
-        app_id = vm_info_response["info"]["app_id"]
-        print(f"Retrieved app ID: {app_id}")
-        vm_configuration = vm_info_response["info"].get("configuration") or {}
-        compose_file = vm_configuration.get("compose_file")
-
-        # Now get the encryption key for the app
-        encrypt_pubkey = self.get_app_env_encrypt_pub_key(
-            app_id, kms_urls[0] if kms_urls else None
-        )
-        print(f"Encrypting environment variables with key: {encrypt_pubkey}")
-        envs_list = [{"key": k, "value": v} for k, v in envs.items()]
-        encrypted_env = encrypt_env(envs_list, encrypt_pubkey)
-
-        # Use UpdateApp with the VM ID
-        payload = {"id": vm_id, "encrypted_env": encrypted_env}
-
-        if compose_file:
-            try:
-                app_compose = json.loads(compose_file)
-            except json.JSONDecodeError:
-                app_compose = {}
-            compose_changed = False
-            allowed_envs = list(envs.keys())
-            if app_compose.get("allowed_envs") != allowed_envs:
-                app_compose["allowed_envs"] = allowed_envs
-                compose_changed = True
-            launch_token_value = envs.get("APP_LAUNCH_TOKEN")
-            if launch_token_value is not None:
-                launch_token_hash = hashlib.sha256(
-                    launch_token_value.encode("utf-8")
-                ).hexdigest()
-                if app_compose.get("launch_token_hash") != launch_token_hash:
-                    app_compose["launch_token_hash"] = launch_token_hash
-                    compose_changed = True
-            if compose_changed:
-                payload["compose_file"] = json.dumps(
-                    app_compose, indent=4, ensure_ascii=False
+            params.update(
+                self.encrypt_env_payload(
+                    envs,
+                    app_id,
+                    encrypt_url,
+                    self.image_supports(args.image, "sealed_env"),
+                    args.app_epoch,
                 )
+            )
+        response = self.rpc_call("CreateVm", params)
+        vm_id = response.get("id")
+        print(f"Created VM with ID: {vm_id}")
+        return vm_id
 
-        self.rpc_call("UpgradeApp", payload)
-        print(f"Environment variables updated for VM {vm_id}")
+    @staticmethod
+    def sealing_app_epoch(
+        vm_id: str, configuration: Dict, app_epoch: Optional[int], no_app_epoch: bool
+    ) -> Optional[int]:
+        """Return the app epoch to seal at, never one only the host reports."""
+        if app_epoch is not None or no_app_epoch:
+            return app_epoch
+        pinned = configuration.get("app_epoch")
+        if pinned is not None:
+            raise Exception(
+                f"VM {vm_id} is pinned to app epoch {pinned}; "
+                f"pass --app-epoch {pinned} to seal the env at it"
+            )
+        return None
 
     def update_vm_user_config(self, vm_id: str, user_config: str) -> None:
         """Update user config for a VM."""
         self.rpc_call("UpgradeApp", {"id": vm_id, "user_config": user_config})
         print(f"User config updated for VM {vm_id}")
-
-    def update_vm_app_compose(self, vm_id: str, app_compose: str) -> None:
-        """Update app compose for a VM."""
-        self.rpc_call("UpgradeApp", {"id": vm_id, "compose_file": app_compose})
-        print(f"App compose updated for VM {vm_id}")
 
     def update_vm_ports(self, vm_id: str, ports: List[str]) -> None:
         """Update port mapping for a VM."""
@@ -1129,9 +1296,7 @@ class VmmCLI:
         memory: Optional[int] = None,
         disk_size: Optional[int] = None,
         image: Optional[str] = None,
-        docker_compose_content: Optional[str] = None,
-        prelaunch_script: Optional[str] = None,
-        swap_size: Optional[int] = None,
+        app_compose: Optional[str] = None,
         env_file: Optional[str] = None,
         user_config: Optional[str] = None,
         ports: Optional[List[str]] = None,
@@ -1140,18 +1305,30 @@ class VmmCLI:
         attach_all: bool = False,
         no_gpus: bool = False,
         kms_urls: Optional[List[str]] = None,
+        kms_encrypt_url: Optional[str] = None,
         no_tee: Optional[bool] = None,
         net: Optional[str] = None,
         net_vhost: Optional[bool] = None,
         net_vhost_inherit: bool = False,
         net_queues: Optional[Union[int, str]] = None,
         annotations: Optional[Dict[str, str]] = None,
+        launch_ticket: Optional[str] = None,
+        app_epoch: Optional[int] = None,
+        no_app_epoch: bool = False,
     ) -> None:
         """Update multiple aspects of a VM in one command."""
-        # Validate: --env-file requires --kms-url
-        if env_file and not kms_urls:
+        if app_epoch is not None:
+            validate_uint(app_epoch, 32, "app_epoch")
+            target_image = image
+            if target_image is None:
+                info = self.rpc_call("GetInfo", {"id": vm_id}).get("info") or {}
+                target_image = (info.get("configuration") or {}).get("image")
+            self.ensure_app_epoch_pin(target_image)
+        encrypt_url = kms_encrypt_url or (kms_urls[0] if kms_urls else None)
+        if env_file and not encrypt_url:
             raise Exception(
-                "--env-file requires --kms-url to encrypt environment variables"
+                "--env-file requires --kms-encrypt-url or --kms-url to encrypt "
+                "environment variables"
             )
 
         updates = []
@@ -1171,103 +1348,74 @@ class VmmCLI:
             resize_params["image"] = image
             updates.append(f"image: {image}")
 
-        if resize_params:
+        # Applied together with an env or pin change, so a rejected update
+        # leaves the VM unchanged.
+        atomic = env_file or app_epoch is not None or no_app_epoch
+        if resize_params and not atomic:
             resize_params["id"] = vm_id
             self.rpc_call("ResizeVm", resize_params)
 
         # handle upgrade operations (compose, env, user_config, ports, gpu)
         upgrade_params = {"id": vm_id}
+        if atomic:
+            upgrade_params.update(resize_params)
 
-        # handle compose file updates (docker-compose, prelaunch script, swap)
-        needs_compose_update = (
-            docker_compose_content
-            or prelaunch_script is not None
-            or swap_size is not None
-        )
+        if app_compose is not None:
+            upgrade_params["compose_file"] = app_compose
+            updates.append("app compose")
+
         vm_info_response = None
-
-        if needs_compose_update or env_file:
-            vm_info_response = self.rpc_call("GetInfo", {"id": vm_id})
-            if (
-                not vm_info_response.get("found", False)
-                or "info" not in vm_info_response
-            ):
-                raise Exception(f"VM with ID {vm_id} not found")
-
-        if needs_compose_update:
-            vm_configuration = vm_info_response["info"].get("configuration") or {}
-            compose_file_content = vm_configuration.get("compose_file")
-
-            try:
-                app_compose = (
-                    json.loads(compose_file_content) if compose_file_content else {}
-                )
-            except json.JSONDecodeError:
-                app_compose = {}
-
-            if docker_compose_content:
-                app_compose["docker_compose_file"] = docker_compose_content
-                updates.append("docker compose")
-
-            if prelaunch_script is not None:
-                script_stripped = prelaunch_script.strip()
-                if script_stripped:
-                    app_compose["pre_launch_script"] = script_stripped
-                    updates.append("prelaunch script")
-                elif "pre_launch_script" in app_compose:
-                    del app_compose["pre_launch_script"]
-                    updates.append("prelaunch script (removed)")
-
-            if swap_size is not None:
-                swap_bytes = max(0, int(round(swap_size)) * 1024 * 1024)
-                if swap_bytes > 0:
-                    app_compose["swap_size"] = swap_bytes
-                    updates.append(f"swap: {swap_size}MB")
-                elif "swap_size" in app_compose:
-                    del app_compose["swap_size"]
-                    updates.append("swap (disabled)")
-
-            upgrade_params["compose_file"] = json.dumps(
-                app_compose, indent=4, ensure_ascii=False
-            )
-
         if env_file:
             envs = parse_env_file(env_file)
             if envs:
-                app_id = vm_info_response["info"]["app_id"]
+                vm_info_response = self.rpc_call("GetInfo", {"id": vm_id})
+                if (
+                    not vm_info_response.get("found", False)
+                    or "info" not in vm_info_response
+                ):
+                    raise Exception(f"VM with ID {vm_id} not found")
                 vm_configuration = vm_info_response["info"].get("configuration") or {}
-                compose_file_content = vm_configuration.get("compose_file")
-
-                encrypt_pubkey = self.get_app_env_encrypt_pub_key(
-                    app_id, kms_urls[0] if kms_urls else None
+                compose = json.loads(
+                    app_compose or vm_configuration.get("compose_file") or "{}"
                 )
-                envs_list = [{"key": k, "value": v} for k, v in envs.items()]
-                upgrade_params["encrypted_env"] = encrypt_env(envs_list, encrypt_pubkey)
+                # An entry may be `NAME: spec`.
+                allowed = {
+                    entry.split(":", 1)[0].strip()
+                    for entry in compose.get("allowed_envs") or []
+                }
+                unknown = set(envs) - allowed
+                if unknown:
+                    raise Exception(
+                        f"{', '.join(sorted(unknown))} not in allowed_envs; "
+                        "pass --compose made by `compose --env-file`"
+                    )
+                token = envs.get("APP_LAUNCH_TOKEN")
+                if (
+                    token is not None
+                    and compose.get("launch_token_hash")
+                    != hashlib.sha256(token.encode("utf-8")).hexdigest()
+                ):
+                    raise Exception(
+                        "APP_LAUNCH_TOKEN does not match launch_token_hash; "
+                        "pass --compose made by `compose --env-file`"
+                    )
+                upgrade_params.update(
+                    self.encrypt_env_payload(
+                        envs,
+                        vm_info_response["info"]["app_id"],
+                        encrypt_url,
+                        self.image_supports(
+                            image
+                            if image is not None
+                            else vm_configuration.get("image"),
+                            "sealed_env",
+                        ),
+                        self.sealing_app_epoch(
+                            vm_id, vm_configuration, app_epoch, no_app_epoch
+                        ),
+                    )
+                )
                 updates.append("environment variables")
-
-                # update allowed_envs in compose file if needed
-                if compose_file_content:
-                    try:
-                        app_compose = json.loads(compose_file_content)
-                    except json.JSONDecodeError:
-                        app_compose = {}
-                    compose_changed = False
-                    allowed_envs = list(envs.keys())
-                    if app_compose.get("allowed_envs") != allowed_envs:
-                        app_compose["allowed_envs"] = allowed_envs
-                        compose_changed = True
-                    launch_token_value = envs.get("APP_LAUNCH_TOKEN")
-                    if launch_token_value is not None:
-                        launch_token_hash = hashlib.sha256(
-                            launch_token_value.encode("utf-8")
-                        ).hexdigest()
-                        if app_compose.get("launch_token_hash") != launch_token_hash:
-                            app_compose["launch_token_hash"] = launch_token_hash
-                            compose_changed = True
-                    if compose_changed:
-                        upgrade_params["compose_file"] = json.dumps(
-                            app_compose, indent=4, ensure_ascii=False
-                        )
 
         if net or net_vhost is not None or net_vhost_inherit or net_queues:
             # The RPC replaces the whole NIC list, so merge into what the VM
@@ -1389,6 +1537,22 @@ class VmmCLI:
             upgrade_params["annotations"] = annotations
             updates.append(f"annotations ({len(annotations)})")
 
+        if launch_ticket is not None:
+            upgrade_params["launch_ticket"] = launch_ticket
+            updates.append(
+                "launch ticket" if launch_ticket else "launch ticket removed"
+            )
+
+        if app_epoch is not None or no_app_epoch:
+            upgrade_params["update_app_epoch"] = True
+            if app_epoch is not None:
+                upgrade_params["app_epoch"] = app_epoch
+            updates.append(
+                f"app epoch: {app_epoch}"
+                if app_epoch is not None
+                else "app epoch unpinned"
+            )
+
         if no_tee is not None:
             upgrade_params["no_tee"] = no_tee
             updates.append("TEE disabled" if no_tee else "TEE enabled")
@@ -1423,6 +1587,9 @@ class VmmCLI:
         print(f"Uptime:        {info.get('uptime', '-')}")
         print(f"App ID:        {info.get('app_id', '-')}")
         print(f"Instance ID:   {info.get('instance_id', '-') or '-'}")
+        print(f"Launch Ticket: {info.get('launch_ticket_hash') or '-'}")
+        app_epoch = config.get("app_epoch")
+        print(f"App Epoch:     {'-' if app_epoch is None else app_epoch}")
         print(f"App URL:       {info.get('app_url', '-') or '-'}")
         print(f"Image:         {config.get('image', '-')}")
         print(f"Image Version: {info.get('image_version', '-')}")
@@ -1533,6 +1700,21 @@ def format_table(rows, headers):
     table.append(bottom_border)
 
     return "\n".join(table)
+
+
+def env_spec(entry: str) -> str:
+    """Check an `--env-spec` argument: `NAME` or `NAME: SPEC`."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(:\s*\S.*)?", entry):
+        raise argparse.ArgumentTypeError(
+            f"expected NAME or 'NAME: SPEC', with NAME a valid variable name: {entry!r}"
+        )
+    return entry
+
+
+def allowed_envs(specs: List[str], names: Iterable[str]) -> List[str]:
+    """Return the `--env-spec` entries, then the other names of the env file."""
+    listed = {spec.split(":", 1)[0] for spec in specs}
+    return [*specs, *(name for name in names if name not in listed)]
 
 
 def parse_env_file(file_path: str) -> Dict[str, str]:
@@ -1938,6 +2120,14 @@ def main():
     compose_parser.add_argument(
         "--prelaunch-script", default=None, help="Path to prelaunch script"
     )
+    compose_parser.add_argument(
+        "--init-script",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Path to a Bash script to run before dockerd starts "
+        "(can be used multiple times)",
+    )
     compose_parser.add_argument("--kms", action="store_true", help="Enable KMS")
     compose_parser.add_argument(
         "--gateway", action="store_true", help="Enable dstack-gateway"
@@ -1947,9 +2137,9 @@ def main():
     )
     compose_parser.add_argument(
         "--key-provider",
-        choices=["none", "kms", "local", "tpm"],
+        choices=["none", "kms", "local", "tpm", "sev-snp", "tdx-seal"],
         default=None,
-        help="Override key provider type (none, kms, local, or tpm)",
+        help="Override key provider type",
     )
     compose_parser.add_argument(
         "--key-provider-id",
@@ -1964,6 +2154,15 @@ def main():
     )
     compose_parser.add_argument(
         "--env-file", help="File with environment variables to encrypt", default=None
+    )
+    compose_parser.add_argument(
+        "--env-spec",
+        action="append",
+        default=[],
+        type=env_spec,
+        metavar="NAME[: SPEC]",
+        help="Allow an environment variable and optionally constrain its value, "
+        "e.g. 'PORT: int(1..=65535)' (can be used multiple times)",
     )
     compose_parser.add_argument(
         "--no-instance-id", action="store_true", help="Disable instance ID"
@@ -2057,6 +2256,17 @@ def main():
         help="Annotation for host-side tooling (can be repeated)",
     )
     deploy_parser.add_argument(
+        "--launch-ticket-file",
+        help="File holding the launch ticket the guest presents to the KMS "
+        "(requires dstack-vmm >= 0.6.5)",
+    )
+    deploy_parser.add_argument(
+        "--app-epoch",
+        type=int,
+        help="Pin the app key epoch the guest requests from the KMS "
+        "(requires dstack-vmm >= 0.6.7)",
+    )
+    deploy_parser.add_argument(
         "--disk-prealloc",
         choices=["off", "metadata", "falloc", "full"],
         default=None,
@@ -2147,18 +2357,6 @@ def main():
         "--json", action="store_true", help="Output in JSON format for automation"
     )
 
-    # Update environment variables command
-    update_env_parser = subparsers.add_parser(
-        "update-env", help="Update environment variables for a VM"
-    )
-    update_env_parser.add_argument("vm_id", help="VM ID to update")
-    update_env_parser.add_argument(
-        "--env-file", required=True, help="File with environment variables to encrypt"
-    )
-    update_env_parser.add_argument(
-        "--kms-url", action="append", type=str, help="KMS URL"
-    )
-
     # Whitelist command
     kms_parser = subparsers.add_parser("kms", help="Manage trusted KMS whitelist")
     kms_subparsers = kms_parser.add_subparsers(dest="kms_action", help="KMS actions")
@@ -2177,15 +2375,6 @@ def main():
         "remove", help="Remove public key from trusted signers"
     )
     remove_kms_parser.add_argument("pubkey", help="Public key to remove")
-
-    # Update app compose
-    update_app_compose_parser = subparsers.add_parser(
-        "update-app-compose", help="Update app compose for a VM"
-    )
-    update_app_compose_parser.add_argument("vm_id", help="VM ID to update")
-    update_app_compose_parser.add_argument(
-        "compose", help="Path to app-compose.json file"
-    )
 
     # Update user config
     update_user_config_parser = subparsers.add_parser(
@@ -2226,9 +2415,8 @@ def main():
     update_parser.add_argument("--image", type=str, help="Image name")
 
     # Application options
-    update_parser.add_argument("--compose", help="Path to app-compose.json file")
     update_parser.add_argument(
-        "--prelaunch-script", help="Path to pre-launch script file"
+        "--compose", help="Path to an app-compose.json file made by `compose`"
     )
     update_parser.add_argument(
         "--env-file", help="File with environment variables to encrypt"
@@ -2283,12 +2471,6 @@ def main():
         action="store_true",
         help="Remove all port mappings from the VM",
     )
-    update_parser.add_argument(
-        "--swap",
-        type=parse_memory_size,
-        help="Swap size (e.g. 4G). Set to 0 to disable",
-    )
-
     # GPU options (mutually exclusive)
     gpu_group = update_parser.add_mutually_exclusive_group()
     gpu_group.add_argument(
@@ -2325,7 +2507,17 @@ def main():
     update_parser.set_defaults(no_tee=None)
 
     # KMS URL for environment encryption
-    update_parser.add_argument("--kms-url", action="append", type=str, help="KMS URL")
+    update_parser.add_argument(
+        "--kms-url",
+        action="append",
+        type=str,
+        help="Replace the VM's KMS URLs with these (can be used multiple times)",
+    )
+    update_parser.add_argument(
+        "--kms-encrypt-url",
+        type=str,
+        help="KMS URL used only to encrypt --env-file, leaving the VM's KMS URLs as they are",
+    )
     annotations_group = update_parser.add_mutually_exclusive_group()
     annotations_group.add_argument(
         "--annotation",
@@ -2336,6 +2528,36 @@ def main():
     annotations_group.add_argument(
         "--no-annotations", action="store_true", help="Remove all annotations"
     )
+    launch_ticket_group = update_parser.add_mutually_exclusive_group()
+    launch_ticket_group.add_argument(
+        "--launch-ticket-file",
+        help="Replace the launch ticket with this file's (requires dstack-vmm >= 0.6.5)",
+    )
+    launch_ticket_group.add_argument(
+        "--no-launch-ticket", action="store_true", help="Remove the launch ticket"
+    )
+    app_epoch_group = update_parser.add_mutually_exclusive_group()
+    app_epoch_group.add_argument(
+        "--app-epoch",
+        type=int,
+        help="Pin the app key epoch (requires dstack-vmm >= 0.6.7)",
+    )
+    app_epoch_group.add_argument(
+        "--no-app-epoch", action="store_true", help="Remove the app epoch pin"
+    )
+
+    launch_ticket_parser = subparsers.add_parser(
+        "launch-ticket", help="Create launch tickets and print their on-chain hash"
+    )
+    launch_ticket_subparsers = launch_ticket_parser.add_subparsers(
+        dest="launch_ticket_command", required=True
+    )
+    for name, help_text in [
+        ("new", "Write a new random ticket to FILE"),
+        ("hash", "Print the hash of the ticket in FILE"),
+    ]:
+        sub = launch_ticket_subparsers.add_parser(name, help=help_text)
+        sub.add_argument("file", metavar="FILE")
 
     args = parser.parse_args()
 
@@ -2347,6 +2569,9 @@ def main():
             cmd_switch_vmm(args)
         else:
             vmm_parser.print_help()
+        return
+    if args.command == "launch-ticket":
+        cmd_launch_ticket(args)
         return
 
     # Resolve the URL with auto-discovery
@@ -2391,23 +2616,11 @@ def main():
         cli.list_images(args.json)
     elif args.command == "lsgpu":
         cli.list_gpus(args.json)
-    elif args.command == "update-env":
-        cli.update_vm_env(
-            args.vm_id, parse_env_file(args.env_file), kms_urls=args.kms_url
-        )
     elif args.command == "update-user-config":
         cli.update_vm_user_config(args.vm_id, open(args.user_config, "r").read())
-    elif args.command == "update-app-compose":
-        cli.update_vm_app_compose(args.vm_id, open(args.compose, "r").read())
     elif args.command == "update-ports":
         cli.update_vm_ports(args.vm_id, args.port)
     elif args.command == "update":
-        compose_content = None
-        if args.compose:
-            compose_content = read_utf8(args.compose)
-        prelaunch_content = None
-        if hasattr(args, "prelaunch_script") and args.prelaunch_script:
-            prelaunch_content = read_utf8(args.prelaunch_script)
         user_config_content = None
         if args.user_config:
             user_config_content = read_utf8(args.user_config)
@@ -2417,9 +2630,7 @@ def main():
             memory=args.memory,
             disk_size=args.disk,
             image=args.image,
-            docker_compose_content=compose_content,
-            prelaunch_script=prelaunch_content,
-            swap_size=args.swap if hasattr(args, "swap") else None,
+            app_compose=args.compose and read_utf8(args.compose),
             env_file=args.env_file,
             user_config=user_config_content,
             ports=args.port,
@@ -2428,12 +2639,21 @@ def main():
             attach_all=args.ppcie,
             no_gpus=args.no_gpus if hasattr(args, "no_gpus") else False,
             kms_urls=args.kms_url,
+            kms_encrypt_url=args.kms_encrypt_url,
             no_tee=args.no_tee,
             net=args.net,
             net_vhost=args.net_vhost,
             net_vhost_inherit=getattr(args, "net_vhost_inherit", False),
             net_queues=args.net_queues,
             annotations={} if args.no_annotations else args.annotation,
+            launch_ticket=(
+                ""
+                if args.no_launch_ticket
+                else args.launch_ticket_file
+                and read_launch_ticket(args.launch_ticket_file)
+            ),
+            app_epoch=args.app_epoch,
+            no_app_epoch=args.no_app_epoch,
         )
     elif args.command == "kms":
         if not args.kms_action:
