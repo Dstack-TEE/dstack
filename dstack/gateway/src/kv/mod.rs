@@ -2400,7 +2400,7 @@ impl KvStore {
             })
             .collect();
         // Sort by generated_at descending (newest first)
-        attestations.sort_by(|a, b| b.generated_at.cmp(&a.generated_at));
+        attestations.sort_by_key(|attestation| std::cmp::Reverse(attestation.generated_at));
         attestations
     }
 

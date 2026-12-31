@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-FROM rust:1.92.0-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS verifier-builder
+FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS verifier-builder
 COPY --chmod=0755 --from=build-shared pin-packages.sh /build/
 COPY --chmod=0644 builder/shared/*-pinned-packages.txt /build/
 ARG DSTACK_REV

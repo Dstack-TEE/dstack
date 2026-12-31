@@ -151,7 +151,7 @@ version.
 ## Verifying the build
 
 The published wasm is built in a digest-pinned `linux/amd64` container
-(`rust:1.92.0-bookworm@sha256:5c38a9e735664861e84ce6918e98ce7f05dbac210230d45381bcf870b2d58083`)
+(`rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb`)
 so the host toolchain binaries (LLVM codegen and/or rust-lld) cannot affect
 it. Rebuild with `scripts/build-in-container.sh` on a **linux/amd64** host
 (native or an x86_64 VM) and compare the sha256 of the decoded wasm. They

@@ -77,7 +77,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: 1.92.0
+          toolchain: 1.95.0
           # The container image is built around a static binary.
           targets: x86_64-unknown-linux-musl
 

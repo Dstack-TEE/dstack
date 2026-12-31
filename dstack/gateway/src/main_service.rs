@@ -2680,7 +2680,7 @@ impl ProxyState {
         retain_healthy(&mut self.state, id, &mut instances, |candidate| {
             candidate.healthy
         });
-        instances.sort_by(|a, b| a.handshake_age.cmp(&b.handshake_age));
+        instances.sort_by_key(|instance| instance.handshake_age);
         instances.truncate(n);
         let selected: AddressGroup = instances
             .into_iter()
