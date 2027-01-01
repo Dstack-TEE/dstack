@@ -21,7 +21,10 @@
 # without a seed, so the default simulator can only show the refusal; the
 # suites reach a real secret through this one. Every key it serves differs
 # from the default simulator's, which is why it is a second process and not a
-# change to `appkeys.json`. Traps stay
+# change to `appkeys.json`. A caller whose suites never call `GetSecret` sets
+# SIMULATOR_SKIP_V2=1 before `simulator_start`: then the second simulator is
+# not started and cannot fail the run, and DSTACK_SIMULATOR_V2_ENDPOINT is
+# left unset. Traps stay
 # with the caller so that cleanup order is visible in the script that owns it;
 # the caller is expected to install `simulator_stop` on EXIT and
 # `simulator_print_logs` on ERR.
@@ -132,7 +135,11 @@ simulator_start() {
 
     export DSTACK_SIMULATOR_ENDPOINT="$DSTACK_SOCKET"
     export TAPPD_SIMULATOR_ENDPOINT="$TAPPD_SOCKET"
-    export DSTACK_SIMULATOR_V2_ENDPOINT="$DSTACK_V2_SOCKET"
+    if [[ "${SIMULATOR_SKIP_V2:-}" == 1 ]]; then
+        unset DSTACK_SIMULATOR_V2_ENDPOINT
+    else
+        export DSTACK_SIMULATOR_V2_ENDPOINT="$DSTACK_V2_SOCKET"
+    fi
 
     simulator_build
 
@@ -163,13 +170,17 @@ simulator_start() {
 
     # Same binary, the keys file with an app key seed. `exec` for the reason
     # above.
-    (
-        cd "$SIMULATOR_DIR" || exit 1
-        exec ./dstack-simulator -c dstack-v2.toml >"$SIMULATOR_V2_LOG" 2>&1
-    ) &
-    SIMULATOR_V2_PID=$!
+    if [[ "${SIMULATOR_SKIP_V2:-}" != 1 ]]; then
+        (
+            cd "$SIMULATOR_DIR" || exit 1
+            exec ./dstack-simulator -c dstack-v2.toml >"$SIMULATOR_V2_LOG" 2>&1
+        ) &
+        SIMULATOR_V2_PID=$!
+    fi
 
     simulator_wait_for_socket "$DSTACK_SOCKET" "dstack"
     simulator_wait_for_socket "$TAPPD_SOCKET" "tappd"
-    simulator_wait_for_socket "$DSTACK_V2_SOCKET" "dstack (app key seed)" "$SIMULATOR_V2_PID"
+    if [[ "${SIMULATOR_SKIP_V2:-}" != 1 ]]; then
+        simulator_wait_for_socket "$DSTACK_V2_SOCKET" "dstack (app key seed)" "$SIMULATOR_V2_PID"
+    fi
 }

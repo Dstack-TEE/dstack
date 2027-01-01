@@ -407,7 +407,11 @@ pdm run check
 ```
 
 `make install` / `make test` wrap the same commands and additionally assert that
-`DSTACK_SIMULATOR_ENDPOINT` and `TAPPD_SIMULATOR_ENDPOINT` are set.
+`DSTACK_SIMULATOR_ENDPOINT`, `TAPPD_SIMULATOR_ENDPOINT` and
+`DSTACK_SIMULATOR_V2_ENDPOINT` are set. The third is the socket of the simulator
+started from `sdk/simulator/dstack-v2.toml`, which has an app key seed and is
+the only one that serves `GetSecret`. `sdk/simulator/lifecycle.sh` starts both
+simulators and exports all three.
 
 ---
 

@@ -26,6 +26,7 @@ from typing import Optional
 
 from pydantic import BaseModel
 from pydantic import BeforeValidator
+from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import PlainSerializer
 from pydantic import ValidationError
@@ -92,6 +93,26 @@ HexBytes = Annotated[
 ]
 
 
+def _decode_secret_hex(value: Any) -> Any:
+    """Decode wire hex like ``_decode_hex``, without quoting what it rejects.
+
+    The value is a secret, and an error message ends up in a log.
+    """
+    if isinstance(value, str):
+        if not _HEX_ONLY.match(value):
+            raise ValueError("expected an even-length hex string")
+        return bytes.fromhex(value)
+    return value
+
+
+#: ``HexBytes`` for a field that holds a secret.
+SecretHexBytes = Annotated[
+    bytes,
+    BeforeValidator(_decode_secret_hex),
+    PlainSerializer(lambda value: value.hex(), return_type=str, when_used="json"),
+]
+
+
 class IssueCertResponseV1(BaseModel):
     # PEM-encoded private key, freshly generated for this call. It is not
     # derived from the app identity: two calls with the same arguments return
@@ -117,10 +138,15 @@ class GetKeyResponseV1(BaseModel):
 
 
 class GetSecretResponseV1(BaseModel):
+    # pydantic quotes the input it rejects in its error. Here that input is the
+    # secret, or the object that holds it, so the model leaves it out: an error
+    # names the field and the reason only.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     # As many bytes as were asked for. There is no public key and no chain.
     # Left out of repr(), so printing or logging the response does not
     # disclose it.
-    secret: HexBytes = Field(repr=False)
+    secret: SecretHexBytes = Field(repr=False)
     # KMS root and application key epochs the secret was derived from. Store
     # them next to whatever the secret protects. Both are required, zero
     # included: every agent that serves GetSecret names them, unlike GetKey,

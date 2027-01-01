@@ -176,6 +176,18 @@ pub fn secret_derivation_info(domain: &str, length: u32) -> Result<Vec<u8>> {
     Ok(info)
 }
 
+/// Whether `length` is one the v1 API serves a secret of.
+///
+/// Separate from [`derive_app_secret`] so a caller can reject a bad request
+/// before it looks for the seed: a request that is wrong should be told so,
+/// whatever the root it would have been served from.
+pub fn check_secret_length(length: u32) -> Result<()> {
+    if !(SECRET_MIN_LEN..=SECRET_MAX_LEN).contains(&length) {
+        bail!("length must be between {SECRET_MIN_LEN} and {SECRET_MAX_LEN} bytes, got {length}");
+    }
+    Ok(())
+}
+
 /// Derive a v1 secret of `length` bytes.
 ///
 /// HKDF-SHA256 over the app key seed, under [`KDF_SALT`], with the `info` from
@@ -187,9 +199,7 @@ pub fn secret_derivation_info(domain: &str, length: u32) -> Result<Vec<u8>> {
 /// seed that is the app root secp256k1 key is not: its public key is in every
 /// signature chain.
 pub fn derive_app_secret(app_key_seed: &[u8], domain: &str, length: u32) -> Result<Vec<u8>> {
-    if !(SECRET_MIN_LEN..=SECRET_MAX_LEN).contains(&length) {
-        bail!("length must be between {SECRET_MIN_LEN} and {SECRET_MAX_LEN} bytes, got {length}");
-    }
+    check_secret_length(length)?;
     let info = secret_derivation_info(domain, length)?;
     derive_key_with_salt(KDF_SALT, app_key_seed, &[&info], length as usize)
         .map_err(|_| anyhow!("failed to derive the secret"))
@@ -647,8 +657,13 @@ mod tests {
                 err.to_string(),
                 format!("length must be between 16 and 64 bytes, got {length}")
             );
+            assert_eq!(
+                check_secret_length(length).unwrap_err().to_string(),
+                err.to_string()
+            );
         }
         for length in [SECRET_MIN_LEN, SECRET_MAX_LEN] {
+            check_secret_length(length).unwrap();
             let secret = derive_app_secret(&TEST_APP_ROOT_KEY, "d", length).unwrap();
             assert_eq!(secret.len(), length as usize);
         }

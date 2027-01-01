@@ -37,6 +37,10 @@ test:
 		echo "error: TAPPD_SIMULATOR_ENDPOINT environment variable is not set"; \
 		exit 1; \
 	fi
+	@if [ -z "$$DSTACK_SIMULATOR_V2_ENDPOINT" ]; then \
+		echo "error: DSTACK_SIMULATOR_V2_ENDPOINT environment variable is not set"; \
+		exit 1; \
+	fi
 	@if [[ "$$DSTACK_SIMULATOR_ENDPOINT" == /* ]] && [ ! -e "$$DSTACK_SIMULATOR_ENDPOINT" ]; then \
 		echo "error: dstack socket file $$DSTACK_SIMULATOR_ENDPOINT does not exist"; \
 		exit 1; \

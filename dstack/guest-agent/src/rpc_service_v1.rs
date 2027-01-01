@@ -38,7 +38,7 @@ use dstack_guest_agent_rpc::v1::{
 use dstack_types::GPU_ATTESTATION_OUTPUT;
 use fs_err as fs;
 use ra_rpc::{CallContext, RpcCall};
-use ra_tls::api_v1::derive_app_secret;
+use ra_tls::api_v1::{check_secret_length, derive_app_secret};
 use tracing::warn;
 
 use crate::rpc_service::{issue_cert_for_request, pad64, AppState, AttestationWire};
@@ -223,6 +223,9 @@ impl DstackGuestRpc for V1RpcHandler {
     ///
     /// Refused unless the root has an app key seed; see `AppRoot::secret_seed`.
     async fn get_secret(self, request: GetSecretRequest) -> Result<GetSecretResponse> {
+        // Before the root: a bad length is the caller's to fix (400) under any
+        // root, and must not cost a KMS round trip for a historical epoch.
+        check_secret_length(request.length)?;
         let root = self
             .state
             .app_root(request.root_epoch, request.app_epoch)
@@ -506,6 +509,26 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(ra_rpc::code_of(&err), None, "a bad length is a 400");
+            assert!(format!("{err:#}").contains("between 16 and 64"), "{err:#}");
+        }
+    }
+
+    /// A bad length is a 400 whatever the root. Without a seed it is not the
+    /// 501 that tells a caller to give up, and with an epoch the agent does
+    /// not have it is reported before any root is looked for.
+    #[tokio::test]
+    async fn get_secret_rejects_a_bad_length_before_it_looks_at_the_root() {
+        let (state, _guard) = state().await;
+        for (root_epoch, app_epoch) in [(None, None), (Some(9), None), (None, Some(9))] {
+            let err = V1RpcHandler::new(state.clone())
+                .get_secret(GetSecretRequest {
+                    root_epoch,
+                    app_epoch,
+                    ..get_secret_request("storage-encryption", 15)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(ra_rpc::code_of(&err), None, "{err:#}");
             assert!(format!("{err:#}").contains("between 16 and 64"), "{err:#}");
         }
     }

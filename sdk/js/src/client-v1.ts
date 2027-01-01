@@ -455,6 +455,11 @@ export class DstackClientV1 {
    * help. An agent that predates the method answers `HTTP 404`,
    * `Service not found: GetSecret`.
    *
+   * The response does not serialize its secret: `JSON.stringify`, and anything
+   * built on it such as Node IPC or a JSON logger, gets the string
+   * `<N bytes redacted>` in its place, without an error. To pass the secret
+   * on, read `secret` and encode it yourself.
+   *
    * @param domain Caller-chosen domain-separation string. May be empty.
    * @param length Length of the secret in bytes, from 16 to 64. No default.
    * @param rootEpoch KMS root key epoch to derive from; unset is the current one.

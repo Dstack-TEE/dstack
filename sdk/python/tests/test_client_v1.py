@@ -348,6 +348,23 @@ async def test_async_v1_get_secret_errors_do_not_repeat_the_answer(
     assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # One digit too many: nearly all of a real secret.
+        {"secret": "ab" * 32 + "c", "root_epoch": 0, "app_epoch": 0},
+        {"secret": "ab" * 32, "root_epoch": 0},
+        {"secret": "ab" * 32, "root_epoch": 0, "app_epoch": "x"},
+    ],
+)
+def test_v1_get_secret_response_errors_do_not_repeat_the_input(answer):
+    """The model is safe to build directly: its errors leave the input out."""
+    with pytest.raises(ValueError) as caught:
+        GetSecretResponseV1(**answer)
+    assert "abab" not in str(caught.value)
+    assert "abab" not in repr(caught.value)
+
+
 def test_v1_get_secret_response_needs_both_epochs():
     """The model itself is strict, for a caller that builds one from JSON."""
     assert GetSecretResponseV1(secret="aabb", root_epoch=0, app_epoch=0).root_epoch == 0

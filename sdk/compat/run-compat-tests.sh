@@ -348,7 +348,10 @@ main() {
         fi
     done
 
-    simulator_start
+    # The released SDKs never call `GetSecret`, so the simulator with an app
+    # key seed is not part of what this job tests and must not be able to
+    # fail it.
+    SIMULATOR_SKIP_V2=1 simulator_start
 
     for tag in "$@"; do
         run_tag "$tag"

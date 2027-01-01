@@ -801,8 +801,10 @@ test suites read (`sdk/simulator/lifecycle.sh` does both for you):
 source sdk/simulator/lifecycle.sh
 simulator_start
 
-# from sdk/go; simulator_start exports both endpoint variables
-# (DSTACK_SIMULATOR_ENDPOINT and TAPPD_SIMULATOR_ENDPOINT)
+# from sdk/go; simulator_start exports the endpoint variables
+# (DSTACK_SIMULATOR_ENDPOINT, TAPPD_SIMULATOR_ENDPOINT and
+# DSTACK_SIMULATOR_V2_ENDPOINT, the simulator started from dstack-v2.toml,
+# which has an app key seed and is the only one that serves GetSecret)
 (cd dstack && go test -v .)
 (cd tappd && go test -v .)
 
