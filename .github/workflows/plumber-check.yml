@@ -40,7 +40,7 @@ jobs:
           persist-credentials: false
 
       - name: Run Plumber
-        uses: getplumber/plumber@v0.7.37
+        uses: getplumber/plumber@v0.7.39
         with:
           # Pull requests from forks get a read-only token, so the code
           # scanning upload is skipped there. The report stays a workflow

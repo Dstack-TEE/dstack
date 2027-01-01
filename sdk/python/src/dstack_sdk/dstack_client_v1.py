@@ -124,6 +124,7 @@ class GpuEvidenceBundleV1(BaseModel):
       against the nonce passed to ``attest_gpu()``.
     - ``nvidia-nvattest-boottime-json-v1`` -- the record nvattest wrote at guest
       boot, against its own nonce.
+    - ``nvidia-nvattest-boottime-ppcie-json-v1`` -- the same for a PPCIe launch.
     """
 
     vendor: str

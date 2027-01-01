@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(offset_of!(KeyRequest, tcb_version), 24);
         assert_eq!(size_of::<KeyResponse>(), 64);
         assert_eq!(offset_of!(KeyResponse, key), 32);
-        assert_eq!(SNP_GET_DERIVED_KEY, 0xc0205301);
+        assert_eq!(SNP_GET_DERIVED_KEY as u32, 0xc0205301);
         let request = KeyRequest::new(0x1234);
         assert_eq!(request.root_key_select & 1, 0);
         assert_eq!(request.root_key_select >> 1, 1);

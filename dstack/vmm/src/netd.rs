@@ -44,7 +44,7 @@ use crate::config::{NetdConfig, NetworkFilterConfig};
 
 /// Bounds a whole call from the VMM, including waiting for netd to finish the
 /// operations queued ahead of it.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on listing nwfilter bindings. See [`existing_bindings`].
 const LISTING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -202,6 +202,13 @@ pub async fn serve(config: NetdConfig) -> Result<()> {
         None => bind_listener(&config)?,
     };
     info!(address = ?listener.local_addr()?, "netd listening");
+    let policy = config.filter_policy();
+    info!(
+        required = policy.requires_binding(),
+        filter = %policy.filter,
+        parameters = ?policy.parameters,
+        "bridge filter policy"
+    );
     // Access is authorized by the Unix socket's owner, group, and mode. Any
     // process that can connect is trusted with every netd method.
     // Rocket's defaults only: a root daemon should not pick up a `Rocket.toml`

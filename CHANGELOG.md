@@ -16,6 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not restore the parameters. Move their state, such as KMS roots, to a
   new CVM on the new guest OS first. Changing the OS image of an existing CVM
   in place changes its key and does not unlock the old disk.
+- **The guest formats an encrypted data disk only if it is blank.** If the
+  `dstack-data` partition has no valid LUKS header and its first 32 KiB are not
+  all zeros, the boot now stops instead of formatting it. Restore the header
+  from a backup, to the partition or, for a disk created by 0.5.x, to the whole
+  disk. To give the data up, zero the first 32 KiB of the partition, not of the
+  disk. Disks with `requirements.ephemeral_data_disk` are still formatted on
+  every boot.
+- **New CVMs need guest OS 0.5.6 or later.** The VMM refuses to create one on
+  an older image, or to start one that has no instance ID seed yet. Existing
+  CVMs on those images still start if they finished their first boot. Move a
+  CVM that has never booted to a newer image.
+- **Let CVMs finish their first boot before upgrading the VMM.** The new VMM
+  generates the instance ID seed itself and no longer stores one reported by a
+  guest. A CVM still in its first boot during the upgrade gets another seed on
+  its next start and cannot unlock its disk.
+- **A CVM does not start if its stored app ID differs from its manifest.**
 
 ### Added
 
@@ -38,6 +54,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer stores them (GHSA-r4xv-86gh-2vwg). A microcode, TDX module or SNP
   firmware update that raises the TCB now changes the key; migrate state off
   these CVMs before such an update.
+
+### Added
+
+- **HGX H200 Protected PCIe boots under the default GPU policy.** The guest
+  attests the 8 GPUs and 4 NVSwitches and accepts CC off only if the signed
+  claims show PPCIe mode, locked NVSwitches and one complete fabric. The
+  measured `gpu-attestation` event has `version: 4` and `cc_mode: "ppcie"`, and
+  the boot evidence uses the new format
+  `nvidia-nvattest-boottime-ppcie-json-v1`. CC launches are unchanged.
+
+### Changed
+
+- guest: with storage encryption on, `requirements.ephemeral_data_disk`
+  encrypts the data disk with a random per-boot key instead of the app's disk
+  key, and a boot that turns the option off initializes the disk again. A disk
+  last formatted by 0.6.3 to 0.6.8 still opens with its old data; boot this
+  release once with the option on before turning it off.
+- Guest: a data disk key epoch migration
+  (`requirements.unsafe_allow_disk_migration`) changes the validated in-memory
+  copy of the LUKS header and writes it to the disk, instead of changing the
+  header on the disk and reading it again.
+- **`dstack-util` in the guest OS is statically linked**, so it also runs in
+  containers with another libc. The parts that need NVML moved to a new
+  `dstack-gpu` binary, and `dstack-util gpu-info` is now `dstack-gpu info`.
+  A script run through `dstack-util exec-with-env` now needs a `#!` line.
+- **The instance ID is stable with `key_provider: none`.** The VMM stores the
+  seed on the first launch and the guest keeps it, instead of picking a new one
+  on every boot.
 
 ## [0.6.8] - 2026-12-10
 
@@ -383,10 +427,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Gateway WireGuard key proofs are off until you turn them on.** A CVM now
   proves it holds the WireGuard key it registers. Old CVMs and gateways keep
-  working, and a missing proof is only logged, so the logs show when the fleet
-  is ready; then require proofs with `SetWgKeyProofConfig`. The squatting it
-  stops is closed only once every gateway node runs 0.6.6 and proofs are
-  required (#1615).
+  working, and a missing proof is logged only at `debug` level. Once [every CVM
+  sends one](docs/dstack-gateway.md#check-that-every-cvm-sends-a-proof), require
+  proofs with `SetWgKeyProofConfig`. The squatting it stops is closed only once
+  every gateway node runs 0.6.6, proofs are required, and the [unproven records
+  from before](docs/dstack-gateway.md#records-from-before-the-policy) are
+  removed (#1615).
 
 - **The guest agent logs every API request to the serial console**: socket,
   caller pid and uid, method, status and latency, never the arguments. Whoever

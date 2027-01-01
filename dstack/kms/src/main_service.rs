@@ -67,10 +67,10 @@ const AUTH_INFO_MAX_STALE: Duration = Duration::from_secs(30 * 60);
 /// auth API; limit them per source in a proxy in front of the KMS.
 const APP_EPOCH_CACHE_CAPACITY: u64 = 10_000;
 
-/// Successful `GetAppEnvEncryptPubKey` responses, keyed by served root epoch
-/// and app ID. The pubkey is derived from the root CA and app ID, so it is
-/// safe to cache. 10 minutes bounds how long an app that switches to
-/// epoch-aware still gets the legacy key, without another live chain read.
+/// Pubkeys of successful `GetAppEnvEncryptPubKey` calls, keyed by app ID for the
+/// root of the running TLS listener. They derive from that root CA and the app
+/// ID, so they are safe to cache. 10 minutes bounds how long an app that switches
+/// to epoch-aware still gets the legacy key, without another live chain read.
 const ENV_ENCRYPT_PUBKEY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const ENV_ENCRYPT_PUBKEY_CACHE_CAPACITY: u64 = 10_000;
 
@@ -602,8 +602,8 @@ impl KmsState {
 }
 
 /// Wait for the registered current roots to issue the RPC certificate at startup.
-/// An epoch-0 keyring may start while the info endpoint is unreachable, but
-/// key release still requires an authorization result with registered roots.
+/// An epoch-0 keyring starts on any `get_info` failure, even an undecodable answer,
+/// but key release still requires an authorization result with registered roots.
 pub(crate) async fn wait_for_servable_epoch(
     config: &KmsConfig,
     keyring: &Keyring,

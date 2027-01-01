@@ -146,13 +146,6 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Verify a plaintext token against the legacy wire/config representation of
-/// a SHA-256 digest. Invalid digest lengths simply fail authentication.
-pub fn verify_sha256_token(token: &str, expected: &[u8]) -> bool {
-    let candidate = sha256(token.as_bytes());
-    expected.len() == candidate.len() && bool::from(candidate.as_slice().ct_eq(expected))
-}
-
 #[derive(Clone)]
 pub struct HttpAuthConfig {
     pub realm: String,

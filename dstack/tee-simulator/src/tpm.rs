@@ -688,6 +688,86 @@ mod tests {
         config.vm_config = Some("{}".into());
         assert!(validate_gcp_event_log(&config, &event_log).is_err());
     }
+
+    /// A TPM that answers every PCR read with zeros.
+    fn tpm_with_zero_pcrs() -> UnixStream {
+        let (backend, mut tpm) = UnixStream::pair().unwrap();
+        thread::spawn(move || {
+            let mut command = [0; 20];
+            while tpm.read_exact(&mut command).is_ok() {
+                let response = [
+                    // The header of a 78-byte success, and the update counter
+                    &[0x80, 1, 0, 0, 0, 78, 0, 0, 0, 0, 0, 0, 0, 0][..],
+                    // The requested selection
+                    &command[10..],
+                    // One SHA-384 digest
+                    &[0, 0, 0, 1, 0, 48],
+                    &[0; 48],
+                ]
+                .concat();
+                tpm.write_all(&response).unwrap();
+            }
+        });
+        backend
+    }
+
+    #[tokio::test]
+    async fn nitro_tpm_evidence_verifies_under_the_published_anchors() {
+        use dstack_attest::attestation::{
+            AttestationV1, AttestationVerifier, AttestationVerifierConfig, PlatformEvidence,
+            StackEvidence,
+        };
+
+        let seed = [0x31; 32];
+        let config = TeeSimulatorConfig {
+            mock_attestation_seed: Some(hex::encode(seed)),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        crate::publish_trust_anchors(dir.path(), &config).unwrap();
+        let anchors = crate::trust_anchor_dir(dir.path());
+        let verifier = AttestationVerifier::load(&AttestationVerifierConfig {
+            insecure_allow_external_trust_anchors: true,
+            root_ca: dstack_attest::trust_anchors::load_anchors(&anchors)
+                .unwrap()
+                .unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let report_data = vec![0x42; 64];
+        let request = NsmRequest::Attestation {
+            user_data: Some(report_data.clone().into()),
+            nonce: None,
+            public_key: None,
+        };
+        let response = handle_nsm_vendor_command(
+            &NsmGenerator::from_seed(seed).unwrap(),
+            &NvWriteTemplate {
+                request: serde_cbor::to_vec(&request).unwrap(),
+            },
+            &mut tpm_with_zero_pcrs(),
+        )
+        .unwrap();
+        let NsmResponse::Attestation { document } = serde_cbor::from_slice(&response).unwrap()
+        else {
+            panic!("expected an attestation document");
+        };
+
+        let evidence = PlatformEvidence::AwsNitroTpm {
+            attestation_doc: document,
+        };
+        let stack = StackEvidence::Dstack {
+            report_data,
+            // Their replay is the zero in PCR 14.
+            runtime_events: Vec::new(),
+            config: String::new(),
+        };
+        AttestationV1::new(evidence, stack)
+            .verify(&verifier)
+            .await
+            .unwrap();
+    }
 }
 
 fn nv_read_response(command: &[u8], contents: &[u8]) -> Result<Vec<u8>> {

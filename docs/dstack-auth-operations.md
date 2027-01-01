@@ -233,7 +233,7 @@ openssl rand -hex 20
 
 ### Step 2: Get Compose Hash
 
-The compose hash is computed from the normalized docker-compose file. The VMM displays it when deploying:
+The compose hash is the SHA-256 of the deployed `app-compose.json`. The VMM displays it when deploying:
 
 ```
 Docker compose file:

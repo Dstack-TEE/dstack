@@ -69,6 +69,9 @@ pub fn router(state: Arc<MockCollateralState>) -> Router {
         .route("/vcek/v1/Milan/cert_chain", get(sev_ca_chain))
         .route("/vcek/v1/Milan/crl", get(sev_crl))
         .route("/vcek/v1/Milan/{chip_id}", get(sev_vcek))
+        // Verifiers that trust the mock root for every product can settle on another
+        // one: the report does not name its own.
+        .route("/vcek/v1/{product}/crl", get(sev_crl))
         .route("/tpm/aia/root.pem", get(tpm_root))
         .route("/tpm/aia/intermediate.der", get(tpm_intermediate))
         .route("/tpm/crl/root.crl", get(tpm_root_crl))
@@ -281,16 +284,21 @@ mod tests {
 
         let sev_evidence = state.sev_snp.attest([0x43; 64]).unwrap();
         let kds = sev_snp_qvl::AmdKdsClient::with_base_url(format!("{base}/vcek/v1")).unwrap();
-        let sev_verifier = sev_snp_qvl::QuoteVerifier::new_with_root(
+        let root = state.sev_snp.root_ca_pem().into_bytes();
+        let milan = sev_snp_qvl::QuoteVerifier::new_with_root(
             sev_snp_qvl::AmdSnpProduct::Milan,
-            state.sev_snp.root_ca_pem().into_bytes(),
+            root.clone(),
         );
-        // Fetched and supplied certificates are both checked against the CRL.
-        for cert_chain in [&[][..], &sev_evidence.cert_chain] {
-            sev_verifier
-                .fetch_and_verify(&kds, &sev_evidence.report, cert_chain, &[0x43; 64])
-                .await
-                .unwrap();
+        // The simulator publishes the one root for every product.
+        let every_product = sev_snp_qvl::QuoteVerifier::new(root.clone(), root.clone(), root);
+        for sev_verifier in [milan, every_product] {
+            // Fetched and supplied certificates are both checked against the CRL.
+            for cert_chain in [&[][..], &sev_evidence.cert_chain] {
+                sev_verifier
+                    .fetch_and_verify(&kds, &sev_evidence.report, cert_chain, &[0x43; 64])
+                    .await
+                    .unwrap();
+            }
         }
         task.abort();
     }

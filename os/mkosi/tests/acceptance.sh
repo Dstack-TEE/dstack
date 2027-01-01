@@ -210,6 +210,7 @@ fi
 grep -q '"firmware_sev":"files/ovmf-sev.fd"' "$D/scripts/make-release-artifacts.sh"
 grep -q 'measurement.snp.cbor' "$D/tests/check-output.sh"
 grep -q '0002-validate-ocsp-response-freshness.patch' "$D/components/nvattest/nvattest-build.sh"
+grep -q '0003-expose-signed-ppcie-claims.patch' "$D/components/nvattest/nvattest-build.sh"
 grep -q -- '--fuzz=0' "$D/components/nvattest/nvattest-build.sh"
 grep -q '0001-pin-fetchcontent-inputs.patch' "$D/components/nvattest/nvattest-build.sh"
 grep -q 'COMPONENT_PATH/patches/0001-pin-fetchcontent-inputs.patch' "$D/components/nvattest/nvattest.sh"
@@ -267,6 +268,10 @@ for flag in systemd.gpt_auto=0 systemd.import_credentials=no; do
 done
 grep -q 'Archiving UKI image' "$D/../image/assemble.sh"
 grep -Fq "FLAVORS=\${FLAVORS:-prod}" "$D/build.sh"
+for flavor in "$D"/flavors/*.env; do
+  diff <(cut -d= -f1 "$D/flavors/prod.env") <(cut -d= -f1 "$flavor") || {
+    echo "$flavor does not set the same options as prod.env" >&2; exit 1; }
+done
 # A cache hit must never be able to answer the question repro-check asks.
 grep -Fq "if [[ \$action == repro-check ]]; then cache=0; fi" "$D/build.sh"
 # repro-check compares the release tarballs, so it must archive unconditionally
@@ -302,6 +307,7 @@ done
 # The image build and OVMF each implement the setup-header normalization; if
 # they drift, every CVM fails on RTMR[1] and nothing points at why.
 "$D/../tests/test-kernel-header-normalization.sh"
+"$D/../tests/test-data-disk-choice.sh"
 "$D/tests/test-dev-cache.sh"
 "$D/tests/test-component-framework.sh"
 "$D/tests/test-component-merge.sh"

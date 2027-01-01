@@ -38,7 +38,7 @@ def resolves_in_rootfs(root: str, path: str) -> bool:
     return resolve_in_rootfs(root, path) is not None
 
 
-spec_path, rootfs, kernel_tree, flavor = sys.argv[1:]
+spec_path, rootfs, kernel_tree = sys.argv[1:]
 with open(spec_path, encoding="utf-8") as f:
     spec = json.load(f)
 missing = []
@@ -51,6 +51,8 @@ for component, patterns in spec.get("required_rootfs_globs", {}).items():
         if not glob.glob(os.path.join(rootfs, pattern)):
             missing.append(f"{component}:/{pattern}")
 for component, patterns in spec["required_kernel_globs"].items():
+    if component == "zfs" and os.environ["DSTACK_ZFS_MODULE"] != "true":
+        continue
     for pattern in patterns:
         if not glob.glob(os.path.join(kernel_tree, pattern)):
             missing.append(f"{component}: kernel module ({pattern})")
@@ -65,7 +67,7 @@ else:
         effective = f"# {symbol} is not set" if value == "n" else setting
         if effective not in config:
             missing.append(f"kernel-config: {setting}")
-if flavor == "dev":
+if os.environ["DSTACK_IS_DEV"] == "true":
     for path in spec["dev_only_paths"]:
         if not resolves_in_rootfs(rootfs, path):
             missing.append(f"dev:/{path}")

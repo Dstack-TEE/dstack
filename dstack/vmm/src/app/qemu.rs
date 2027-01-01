@@ -155,7 +155,6 @@ pub struct VmConfig {
     pub manifest: Manifest,
     pub image: Image,
     pub cid: u32,
-    pub workdir: PathBuf,
     pub gateway_enabled: bool,
 }
 
@@ -1584,7 +1583,6 @@ mod tests {
                 gcp_tpm_replay: None,
             },
             cid: 100,
-            workdir: PathBuf::from("/does-not-exist/vm-1"),
             gateway_enabled: false,
         };
         let prepared = PreparedQemuLaunch {

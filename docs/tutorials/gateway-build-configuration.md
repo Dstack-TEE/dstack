@@ -480,8 +480,8 @@ export DSTACK_VMM_AUTH_PASSWORD=$(cat ~/.dstack/secrets/vmm-auth-token)
 |------|---------|
 | `--kms` | Enable KMS integration for TDX attestation and certificate provisioning |
 | `--env-file` | Pass runtime environment variables into the CVM |
-| `--public-logs` | Allow log access via VMM API |
-| `--public-sysinfo` | Allow system info queries via VMM API |
+| `--public-logs` | Let the guest agent serve container logs on port 8090, to callers with the `guest:logs` [scope](../guest-api-auth.md#scopes) |
+| `--public-sysinfo` | Let the guest agent serve system and GPU metrics on port 8090, to callers with the `guest:metrics` [scope](../guest-api-auth.md#scopes) |
 | `--no-instance-id` | Don't append instance ID to app name |
 
 > **Note:** Do NOT use the `--secure-time` flag — it causes the CVM to hang during boot waiting for time synchronization.

@@ -28,6 +28,7 @@ members = [
     "sev-snp-qvl",
     "nsm-qvl",
     "dstack-attest",
+    "dstack-gpu",
     "dstack-util",
     "iohash",
     "guest-agent",

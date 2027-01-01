@@ -250,7 +250,7 @@ You can have multiple image versions installed simultaneously:
 
 ```bash
 # Download additional version
-DSTACK_VERSION="0.5.3"
+DSTACK_VERSION="0.5.16"
 wget https://github.com/Dstack-TEE/meta-dstack/releases/download/v${DSTACK_VERSION}/dstack-${DSTACK_VERSION}.tar.gz
 
 # Extract to images directory (tarball already contains dstack-X.Y.Z/ folder)

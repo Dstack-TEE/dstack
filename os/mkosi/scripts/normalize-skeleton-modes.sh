@@ -4,15 +4,15 @@ set -euo pipefail
 
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TREE=${1:?rootfs tree required}
-FLAVOR=${2:-}
+: "${DSTACK_MKOSI_PROFILE:?}"
 
 # Git tracks regular files as either non-executable or executable, but a
 # shared checkout can add group-write bits. mkosi correctly preserves source
 # modes, so canonicalize only those two Git-representable classes after the
 # native SkeletonTrees= copy.
 skeletons=("$SELF/mkosi.skeleton")
-if [[ -n $FLAVOR && -d $SELF/mkosi.profiles/$FLAVOR/mkosi.skeleton ]]; then
-    skeletons+=("$SELF/mkosi.profiles/$FLAVOR/mkosi.skeleton")
+if [[ -d $SELF/mkosi.profiles/$DSTACK_MKOSI_PROFILE/mkosi.skeleton ]]; then
+    skeletons+=("$SELF/mkosi.profiles/$DSTACK_MKOSI_PROFILE/mkosi.skeleton")
 fi
 
 for skeleton in "${skeletons[@]}"; do

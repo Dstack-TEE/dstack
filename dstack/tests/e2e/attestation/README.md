@@ -22,7 +22,7 @@ The Compose suite runs these six cases:
 - AWS Nitro Enclave
 - AWS NitroTPM
 
-Every case must produce all of the following results:
+Every case but the legacy one must produce all of the following results:
 
 ```text
 is_valid=true
@@ -30,6 +30,11 @@ quote_verified=true
 event_log_verified=true
 os_image_hash_verified=true
 ```
+
+A legacy boot is verified against the OS image, which the suite does not have.
+The verifier must accept its quote and still refuse the boot for the missing
+image. It must not verify it as lite, although the config also carries a
+`tdx_measurement` document.
 
 ## Requirements
 
@@ -84,7 +89,8 @@ material:
 
 | Case | Image binding material |
 | --- | --- |
-| TDX legacy/lite | `tdx_measurement`, VM parameters, and the CCEL ACPI event digests |
+| TDX legacy | None: `tdx_measurement` is present, but must not replace the missing OS image |
+| TDX lite | `tdx_measurement`, VM parameters, and the CCEL ACPI event digests |
 | GCP TDX | `gcp_measurement` bound to the UKI Authenticode event and vTPM PCRs |
 | AMD SEV-SNP | `sev_snp_measurement` and `mr_config`, bound to report `MEASUREMENT` and `HOST_DATA` |
 | Nitro Enclave | NSM-signed PCR0/1/2 |

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 DEST=${1:?staging tree required}
 DEST=$(realpath -m "$DEST")
-FLAVOR=${2:-prod}
+: "${DSTACK_TEE_SIMULATOR:?}"
 install -d "$DEST/usr/bin" "$DEST/usr/lib/systemd/system" \
   "$DEST/etc/systemd/journald.conf.d" "$DEST/etc/systemd/resolved.conf.d" \
   "$DEST/usr/lib/systemd/system/docker.service.d" \
@@ -70,11 +70,17 @@ if [[ ${DSTACK_SKIP_RUST:-0} != 1 ]]; then
   # hosts with different CPU counts while retaining parallel crate builds.
   export RUSTFLAGS="${RUSTFLAGS:-} $target_remap $home_remap --remap-path-prefix=$ROOT=/usr/src/dstack --remap-path-prefix=$build_root=/usr/src/dstack-build -C codegen-units=1 -C strip=debuginfo"
   cargo build --locked --release --manifest-path "$ROOT/dstack/Cargo.toml" \
-    -p dstack-guest-agent -p dstack-util -p dstack-volume
+    -p dstack-guest-agent -p dstack-gpu -p dstack-volume
   install -m0755 "$CARGO_TARGET_DIR/release/dstack-guest-agent" \
-    "$CARGO_TARGET_DIR/release/dstack-util" \
+    "$CARGO_TARGET_DIR/release/dstack-gpu" \
     "$CARGO_TARGET_DIR/release/dstack-volume" "$DEST/usr/bin/"
-  if [[ $FLAVOR == dev ]]; then
+  # Static, so that it also runs outside the rootfs, e.g. bind-mounted into a
+  # container with another libc.
+  cargo build --locked --release --manifest-path "$ROOT/dstack/Cargo.toml" \
+    --target x86_64-unknown-linux-musl -p dstack-util
+  install -m0755 "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/dstack-util" \
+    "$DEST/usr/bin/"
+  if [[ $DSTACK_TEE_SIMULATOR == true ]]; then
     cargo build --locked --release --manifest-path "$ROOT/dstack/Cargo.toml" \
       -p dstack-tee-simulator
     install -m0755 "$CARGO_TARGET_DIR/release/dstack-tee-simulator" "$DEST/usr/bin/"

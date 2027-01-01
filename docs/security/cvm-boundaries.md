@@ -34,9 +34,9 @@ This is the main configuration file for the application in JSON format:
 | gateway_enabled | 0.3.1 | boolean | Enable/disable gateway |
 | local_key_provider_enabled | 0.3.1 | boolean | Use a local key provider |
 | key_provider_id | 0.5.1 | string | Optional pin for the key provider identity (hex-encoded bytes). For `kms` this is the KMS CA public key; for `local` the sealing-provider MR. For `tpm`, `sev-snp`, `tdx-seal` and `none` it must be an empty string — the TPM app-root public key is instance-specific and is not used as a provider id or measured as one. When empty, any provider is accepted; its identity is still recorded in the `key-provider` launch event. |
-| public_logs | 0.3.3 | boolean | Whether logs are publicly visible |
-| public_sysinfo | 0.3.3 | boolean | Whether system info is public. Covers the guest dashboard and `/metrics`, including the `dstack_gpu_*` series (since 0.6.0), which expose each GPU's UUID and PCI bus address alongside utilization, memory, temperature and power. `dstack_gpu_info` also carries each GPU's PCIe Device Serial Number. |
-| public_tcbinfo | 0.5.1 | boolean | Whether TCB info is public |
+| public_logs | 0.3.3 | boolean | Whether the guest agent serves container logs on port 8090. Defaults to `false`. |
+| public_sysinfo | 0.3.3 | boolean | Whether the guest agent serves system info on port 8090. Defaults to `false`. Covers the sysinfo and GPU blocks of the dashboard and `/metrics`, including the `dstack_gpu_*` series (since 0.6.0), which expose each GPU's UUID and PCI bus address alongside utilization, memory, temperature and power. `dstack_gpu_info` also carries each GPU's PCIe Device Serial Number. |
+| public_tcbinfo | 0.5.1 | boolean | Whether `Info` on port 8090 includes the app-compose document, the VM config and the TCB info. Defaults to `true`. Attestations carry the VM config either way; see [the two gates](../guest-api-auth.md#the-two-gates). |
 | allowed_envs | 0.4.2 | array of string | List of allowed environment variable names. An entry may be `NAME: spec` to also constrain the value, see [Environment value specs](#environment-value-specs). |
 | no_instance_id | 0.4.2 | boolean | Disable instance ID generation |
 | secure_time | 0.5.0 | boolean | Whether secure time is enabled |
@@ -45,7 +45,7 @@ This is the main configuration file for the application in JSON format:
 | storage_fs | 0.5.5 | string | Filesystem type for the data disk of the CVM. Supported values: "zfs", "ext4". default to "zfs". **ZFS:** Checksums every block, so a modified block fails the read. **ext4:** Lower overhead and faster I/O for database workloads; checksums metadata but not file data, so a modified block is not detected. |
 | storage_discard | 0.6.0 | boolean | Return unused data-disk blocks to the host. Defaults to `true` so encrypted sparse images track live data instead of historical writes. Set to `false` if revealing filesystem allocation and deletion patterns to the host is unacceptable. |
 | requirements.platforms | 0.6.0 | array of string | Attestation platforms the guest may boot on: `dstack-tdx`, `dstack-gcp-tdx`, `dstack-amd-sev-snp`, `dstack-nitro-enclave`, `dstack-aws-nitro-tpm`. The guest refuses to start on any other platform. Omitted means any supported platform, so the compose boots wherever its KMS admits it; an empty list allows none. Set it to the platforms the app is actually deployed on, with string `manifest_version: "3"` so older guests fail closed instead of ignoring it. |
-| requirements.ephemeral_data_disk | 0.6.3 | boolean | Start every boot with an empty data disk. The guest formats the data disk before any app code runs, so app code sees nothing an earlier boot wrote. With storage encryption on (the default), each format generates a fresh LUKS volume key, so earlier ciphertext, including a disk image the host rolled back, can no longer be decrypted. With encryption off, old blocks may remain readable on the raw device. Images and container layers live on the data disk, so every boot pulls them again. Defaults to `false`. Requires string `manifest_version: "3"`. |
+| requirements.ephemeral_data_disk | 0.6.3 | boolean | Start every boot with an empty data disk. The guest formats the data disk before any app code runs, so app code sees nothing an earlier boot wrote. With storage encryption on (the default), each boot formats the disk with a fresh LUKS volume key. Guest OS releases after 0.6.8 also protect it with a random key that exists only in guest memory, so ciphertext they wrote with this option on, including a disk image the host rolled back, can no longer be decrypted, and a later boot without this option initializes the disk again. Releases 0.6.3 to 0.6.8 use the app's disk key instead: whoever holds that key and an old disk image can decrypt it, and a boot without this option opens the disk with the data of the last boot. When upgrading from them, boot once with the option still on before turning it off. With encryption off, old blocks may remain readable on the raw device. Images and container layers live on the data disk, so every boot pulls them again. Defaults to `false`. Requires string `manifest_version: "3"`. |
 | requirements.unsafe_allow_disk_migration | 0.6.7 | boolean | **Strongly discouraged.** Let the guest re-key a data disk left at older KMS key epochs after a key rotation instead of refusing to boot on it. Re-keying keeps the volume key, which the old root and any copy of the old LUKS header (held by every host or snapshot that saw the disk) reveal, so whoever holds them can read and modify the disk for good, including after the migration; disabling the flag later does not help. Use a fresh data disk instead. Defaults to `false`. Requires string `manifest_version: "3"`. |
 | swap_size | 0.5.5 | string/integer | The linux swap size. default to 0. Can be in byte or human-readable format (e.g., "1G", "256M"). |
 | key_provider | 0.5.6 | string | Key provider type. Supported values: "none", "kms", "local", "tpm", "sev-snp", "tdx-seal". `sev-snp` and `tdx-seal` derive keys from the CPU's hardware sealing key on the current host. GCP vTPM and AWS EC2 NitroTPM are part of their platform trust models. The Dstack platform can use VMM-managed swtpm for seal/unseal and restart persistence, but it offers no protection against the host and is intentionally not accepted by remote verifiers. |
@@ -62,7 +62,7 @@ This file contains metadata about the application instance:
 | Field | Description |
 |-------|-------------|
 | app_id | The application ID. This is the deploy-time `app_id` from this file; when it is unset it defaults to the SHA256 digest of the app-compose.json (truncated to the first 20 bytes). The deploy-time value is honored in all key-provider modes. |
-| instance_id | The instance ID: the SHA256 digest of instance_id_seed \|\| app_id, followed on GCP and AWS by a per-instance platform binding, truncated to the first 20 bytes. Empty if no_instance_id is true in app-compose.json. The host supplies the seed, so the instance ID is unique only together with the app ID: identify an instance by the (app_id, instance_id) pair |
+| instance_id | The instance ID: the SHA256 digest of instance_id_seed \|\| app_id, followed on GCP and AWS by a per-instance platform binding, truncated to the first 20 bytes. Empty if no_instance_id is true in app-compose.json. The CVM computes it itself, and the VMM leaves it empty in this file when it cannot know the result. The host supplies the seed, so the instance ID is unique only together with the app ID: identify an instance by the (app_id, instance_id) pair |
 | instance_id_seed | The 20-byte random seed that determines the instance ID. Generated by the CVM when empty. A seed of another length is used as given, with a warning, so an existing CVM keeps its instance ID |
 
 The hash of this file is not extended as a single measurement. Instead, the `app_id` and `instance_id` are extended as separate dstack launch events named `app-id` and `instance-id`. On TDX-family platforms those events go into RTMR3. On AWS NitroTPM they go into SHA384 PCR14.
@@ -191,9 +191,14 @@ The dstack-guest-agent listens on VSOCK port 8000 inside the CVM, providing inte
 |--------|-------------|------------|
 | Info | Get basic guest information | GuestInfo |
 | SysInfo | Get system information | SystemInfo |
+| GpuInfo | Get GPU information | GpuInfoResponse |
 | NetworkInfo | Get network configuration | NetworkInformation |
 | ListContainers | List running containers | ListContainersResponse |
 | Shutdown | Gracefully shut down the guest | Empty |
+
+Only `Info` reads a `public_*` switch: `tcb_info` is empty when `public_tcbinfo`
+is `false`. The host gets the system, GPU and network information and the
+container list whatever the app-compose says.
 
 Full specification: [guest_api.proto](../../dstack/guest-api/proto/guest_api.proto)
 
@@ -223,10 +228,12 @@ by a signed token or by the host's `guest_agent_api` sys-config. Anonymous acces
 is an explicit host choice. [guest-api-auth.md](../guest-api-auth.md) covers the
 scope vocabulary and the token issuers.
 
-Anonymous access is an exposure decision, not a confidentiality one. Whether the
-data may leave the TEE at all is still decided by the app's measured
-`public_logs` / `public_sysinfo` / `public_tcbinfo` switches, which a scope
-cannot widen.
+Anonymous access is an exposure decision, not a confidentiality one. Whether
+container logs, sysinfo and the app-compose document are served here at all is
+still decided by the app's measured `public_logs` / `public_sysinfo` /
+`public_tcbinfo` switches, which a scope cannot widen.
+[The two gates](../guest-api-auth.md#the-two-gates) lists what they do not
+cover.
 
 Since dstack 0.6.0 the listener serves two API surfaces, selected by URL path
 alone: the frozen v0.5.11 `Worker` service at `/prpc` (equivalently
@@ -256,22 +263,23 @@ it.
 
 | Method | Description | Return Type |
 |--------|-------------|------------|
-| Info | Get application identity, plus configuration when `public_tcbinfo` is set | InfoResponse |
+| Info | Get application identity, plus configuration unless `public_tcbinfo` is `false` | InfoResponse |
 | Version | Get guest agent version | VersionResponse |
 | Health | Report whether the application is serving | HealthResponse |
 
-Everything on this listener is unauthenticated, so each method is bounded in
-what it costs and in what it says:
+The host can open every method to anonymous callers, so each is bounded in what
+it costs and in what it says:
 
 - `Health` (v1) answers from a cache the agent refreshes on its own timer, so a
   call costs a lock and a clone however many callers there are. It reveals
   whether the app opted into health gating, its current verdict, and — when the
   app declared a `health_status_file` — the path it named and which parsing
   rule failed. That last part is a narrow oracle for whether a path exists and
-  what shape its first two lines have; the path itself is already public, since
-  it is measured into the compose hash. The file's *contents* are never quoted
-  back. Container names and statuses were already public through the dashboard
-  below.
+  what shape its first two lines have; the path itself is part of the
+  app-compose document, and `Health` can show it even when `public_tcbinfo` is
+  `false`. The file's *contents* are never quoted back. If the app opted in
+  without such a file, `Health` names the containers that are not healthy; like
+  the dashboard's container table below, that has no `public_*` switch.
 - `GetAttestationForAppKey` (frozen) generates a fresh platform attestation per
   call, and is the only method here that does so unconditionally. It has no
   v1 counterpart on purpose: a v1 application attests its own key through the
@@ -279,9 +287,9 @@ what it costs and in what it says:
   itself, so the public listener never gained a second attestation-on-demand
   entry point.
 - Both `Info` methods serve identity from a cache decoded once at startup; if
-  that decode failed, retries are throttled to one attempt per interval. The
-  frozen `Info` still quotes to serve `tcb_info`, which on this listener only
-  happens when the app set `public_tcbinfo`. It also starts the demo
+  that decode failed, retries are throttled to one attempt per interval. Unless
+  `public_tcbinfo` is `false`, the frozen `Info` reads `tcb_info` on every call,
+  with a quote where the platform has no local read. It also starts the demo
   certificate request behind `app_cert` (a quote plus a KMS round trip), which
   runs one at a time and, after a failure, at most once per interval.
 - Both `Info` methods honour the app's `public_tcbinfo` choice, with different

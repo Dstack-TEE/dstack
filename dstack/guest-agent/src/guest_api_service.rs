@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitStatus,
     time::Duration,
 };
@@ -13,7 +13,6 @@ use std::{
 use anyhow::{Context, Result};
 use bollard::{container::ListContainersOptions, Docker};
 use dstack_guest_agent_rpc::v0::worker_server::WorkerRpc as _;
-use dstack_types::shared_filenames::{HOST_SHARED_DIR, SYS_CONFIG};
 use dstack_types::SysConfig;
 use fs_err as fs;
 use guest_api::{
@@ -66,10 +65,11 @@ impl GuestApiRpc for GuestApiHandler {
     }
 
     async fn shutdown(self) -> Result<()> {
+        let sys_config_file = self.state.config().sys_config_file.clone();
         tokio::spawn(async move {
             let _ = timeout(
                 SHUTDOWN_NOTIFY_TIMEOUT,
-                notify_host("shutdown.progress", "powering off"),
+                notify_host(&sys_config_file, "shutdown.progress", "powering off"),
             )
             .await;
             let mut command = Command::new("systemctl");
@@ -300,10 +300,8 @@ fn ensure_command_success(command: &str, status: ExitStatus) -> Result<()> {
     Ok(())
 }
 
-pub async fn notify_host(event: &str, payload: &str) -> Result<()> {
-    let local_config: SysConfig = serde_json::from_str(&fs::read_to_string(format!(
-        "{HOST_SHARED_DIR}/{SYS_CONFIG}"
-    ))?)?;
+pub async fn notify_host(sys_config_file: &Path, event: &str, payload: &str) -> Result<()> {
+    let local_config: SysConfig = serde_json::from_str(&fs::read_to_string(sys_config_file)?)?;
     let Some(host_api_url) = local_config.host_api_url else {
         anyhow::bail!("host_api_url not configured");
     };
@@ -324,7 +322,7 @@ fn perr<T, E: Debug>(result: Result<T, E>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_command_success, wg_preshared_key_usage};
+    use super::{ensure_command_success, fs, notify_host, wg_preshared_key_usage};
     use std::{collections::HashMap, os::unix::process::ExitStatusExt, process::ExitStatus};
 
     #[test]
@@ -335,6 +333,14 @@ mod tests {
             wg_preshared_key_usage(output),
             HashMap::from([("dstack-wg0", true), ("dstack-wg1", false)])
         );
+    }
+
+    #[tokio::test]
+    async fn notify_host_reads_the_configured_sys_config() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), r#"{"vm_config":""}"#).unwrap();
+        let err = notify_host(file.path(), "test", "").await.unwrap_err();
+        assert!(err.to_string().contains("host_api_url"), "{err:#}");
     }
 
     #[test]

@@ -35,7 +35,7 @@ workflows:
     '.github/workflows/go-sdk-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         - 'softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/halmos.yml':
@@ -81,20 +81,20 @@ workflows:
         - 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
-        - 'actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1'
+        - 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
     '.github/workflows/plumber-check.yml':
         - 'actions/checkout@v7'
-        - 'getplumber/plumber@v0.7.37'
+        - 'getplumber/plumber@v0.7.39'
     '.github/workflows/prek-check.yml':
         - 'actions/checkout@v7'
         - 'actions/setup-go@v7'
-        - 'actions/setup-python@v5'
+        - 'actions/setup-python@v7'
         - 'dtolnay/rust-toolchain@v1'
     '.github/workflows/python-sdk-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065'
+        - 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
         - 'pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086'
         - 'softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5'
     '.github/workflows/qemu-acpi-differential.yml':
@@ -112,20 +112,20 @@ workflows:
         - 'actions/checkout@v7'
         - 'actions/setup-go@v7'
         - 'actions/setup-node@v7'
-        - 'actions/setup-python@v5'
+        - 'actions/setup-python@v7'
         - 'dtolnay/rust-toolchain@v1'
         - 'swatinem/rust-cache@v2'
     '.github/workflows/sdk.yaml':
         - 'actions/checkout@v7'
         - 'actions/setup-node@v7'
-        - 'actions/setup-python@v5'
+        - 'actions/setup-python@v7'
         - 'dtolnay/rust-toolchain@v1'
         - 'swatinem/rust-cache@v2'
     '.github/workflows/simulator-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         - 'softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5'
-        - 'swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6'
+        - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/spdx-check.yml':
         - 'actions/checkout@v7'
         - 'fsfe/reuse-action@v6'
@@ -148,7 +148,7 @@ workflows:
     '.github/workflows/vmm-ui.yml':
         - 'actions/checkout@v7'
         - 'actions/setup-node@v7'
-        - 'actions/setup-python@v5'
+        - 'actions/setup-python@v7'
     '.github/workflows/vulnerability-scan.yml':
         - 'actions/checkout@v7'
         - 'aquasecurity/trivy-action@v0.36.0'
@@ -226,9 +226,9 @@ dependencies:
         commit: 'sha1-8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
         owner_id: 44036562
         repo_id: 189476904
-    'actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065':
-        ref: 'v5.6.0'
-        commit: 'sha1-a26af69be951a213d495a4c3e4e4022e16d87065'
+    'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0':
+        ref: 'v7.1.0'
+        commit: 'sha1-6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
         owner_id: 44036562
         repo_id: 192625525
     'actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405':
@@ -236,14 +236,9 @@ dependencies:
         commit: 'sha1-a309ff8b426b58ec0e2a45f0f869d46889d02405'
         owner_id: 44036562
         repo_id: 192625525
-    'actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1':
-        ref: 'v6.3.0'
-        commit: 'sha1-ece7cb06caefa5fff74198d8649806c4678c61a1'
-        owner_id: 44036562
-        repo_id: 192625525
-    'actions/setup-python@v5':
-        ref: 'v5'
-        commit: 'sha1-a26af69be951a213d495a4c3e4e4022e16d87065'
+    'actions/setup-python@v7':
+        ref: 'v7'
+        commit: 'sha1-6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
         owner_id: 44036562
         repo_id: 192625525
     'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9':
@@ -297,9 +292,9 @@ dependencies:
         commit: 'sha1-f87e5991a6d7451dcb8d9637bfbc97413f497069'
         owner_id: 5429470
         repo_id: 288485773
-    'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8':
+    'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31':
         ref: 'v1'
-        commit: 'sha1-683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+        commit: 'sha1-d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         owner_id: 1940490
         repo_id: 260749683
     'dtolnay/rust-toolchain@v1':
@@ -322,9 +317,9 @@ dependencies:
         commit: 'sha1-676e2d560c9a403aa252096d99fcab3e1132b0f5'
         owner_id: 27927890
         repo_id: 244390200
-    'getplumber/plumber@v0.7.37':
-        ref: 'v0.7.37'
-        commit: 'sha1-35d38449efa72a2192dc82fb9ff1fff9b169fd17'
+    'getplumber/plumber@v0.7.39':
+        ref: 'v0.7.39'
+        commit: 'sha1-09facb2dc36d715eaa31dc0a4a97008cde99cf5e'
         owner_id: 255179076
         repo_id: 1137327132
         uses:
@@ -369,11 +364,6 @@ dependencies:
         commit: 'sha1-76df9a0d4636bcedaa4271df5a97749b18adabf5'
         owner_id: 2242
         repo_id: 204253808
-    'swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6':
-        ref: 'v2.9.2'
-        commit: 'sha1-6323deb102c322ba6fcbdcafc7e3dddab59af2b6'
-        owner_id: 580492
-        repo_id: 298565987
     'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0':
         ref: 'v2.9.3'
         commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'

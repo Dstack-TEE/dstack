@@ -104,6 +104,7 @@ export interface AttestResponseV1 {
  *   `attestGpu`, against the nonce you passed.
  * - `nvidia-nvattest-boottime-json-v1` -- the record written at boot, carried
  *   by `attest`.
+ * - `nvidia-nvattest-boottime-ppcie-json-v1` -- the same for a PPCIe launch.
  */
 export interface GpuEvidenceBundleV1 {
   /** Stable GPU vendor identifier, for example `nvidia`. */

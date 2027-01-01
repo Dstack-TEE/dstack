@@ -165,6 +165,8 @@ This allows a simple deployment order:
 3. Gateway-2 fetches peers from gateway-1 and starts syncing
 4. Gateway-1 auto-discovers gateway-2 from the incoming sync request
 
+When you retire a node for good, call `RemoveNode` with its ID on the admin API of a remaining node. Until then the others keep trying to reach it, and keep every deleted record on disk as a tombstone.
+
 ### 2.5 Consistency Model and Operational Constraints
 
 WaveKV provides per-key, last-writer-wins eventual consistency. It does not
@@ -428,7 +430,7 @@ The `.env` file configures the deployment. Key variables:
 | `BOOTNODE_URL` | No | Another node's RPC URL for initial peer discovery |
 | `SUBNET_INDEX` | No | Subnet index (0-3), determines WG IP allocation. Default: 0 |
 | `NET_MODE` | No | `bridge` or `user` (default: `user`). In `user` mode, ports are explicitly forwarded from host to guest. In `bridge` mode, the CVM gets its own IP on the host bridge and all ports are directly accessible — no host port mapping needed, but the VMM must have a bridge interface configured (see [Networking Modes](#networking-modes)) |
-| `OS_IMAGE` | No | dstack OS image name. Default: `dstack-0.5.5` |
+| `OS_IMAGE` | No | dstack OS image name. Default: `dstack-0.5.16` |
 | `ACME_STAGING` | No | `yes` to use Let's Encrypt staging. Default: `no` |
 | `GATEWAY_IMAGE` | No | Docker image for the gateway container |
 | `RPC_DOMAIN` | No | RPC hostname for this node. Default: `gateway.<SRV_DOMAIN>` |

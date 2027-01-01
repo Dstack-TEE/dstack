@@ -79,7 +79,7 @@ SUBNET_INDEX=0
 # BOOTNODE_URL=https://gateway.test2.dstack.phala.network:9202
 
 # dstack OS image name
-OS_IMAGE=dstack-0.5.5
+OS_IMAGE=dstack-0.5.16
 
 # Set defaults for variables that might not be in .env
 GATEWAY_IMAGE=dstacktee/dstack-gateway@sha256:a7b7e3144371b053ba21d6ac18141afd49e3cd767ca2715599aa0e2703b3a11a

@@ -44,6 +44,9 @@ pub struct RaClientConfig {
     /// Besides the `tls_ca_cert` chain, require at the handshake a server
     /// certificate carrying one of these app ids.
     tls_server_app_ids: Option<Vec<Vec<u8>>>,
+    /// Verify the attestation in the server certificate, if it carries one,
+    /// before `cert_validator` sees it. Without a `cert_validator` this does
+    /// nothing: the server's attestation is neither verified nor required.
     #[builder(default = true)]
     verify_server_attestation: bool,
     #[builder(default = false)]
@@ -67,6 +70,14 @@ pub struct PinnedIssuer {
 }
 
 impl RaClientConfig {
+    fn client_identity(&self) -> Result<Option<(&str, &str)>> {
+        match (&self.tls_client_cert, &self.tls_client_key) {
+            (Some(cert), Some(key)) => Ok(Some((cert, key))),
+            (None, None) => Ok(None),
+            _ => bail!("RA-TLS client identity requires both certificate and key"),
+        }
+    }
+
     /// The rustls configuration of a client that checks the server's app id or
     /// pinned issuer, or skips the CA. `None` for any other, whose TLS is left
     /// to reqwest.
@@ -74,8 +85,7 @@ impl RaClientConfig {
     /// `cert_validator` and the server's attestation are checked on the
     /// response, so they are not part of it.
     pub fn tls_config(&self) -> Result<Option<rustls::ClientConfig>> {
-        let cert = self.tls_client_cert.as_deref();
-        let key = self.tls_client_key.as_deref();
+        let identity = self.client_identity()?;
         if let Some(app_ids) = &self.tls_server_app_ids {
             if self.tls_skip_ca_verification
                 || self.tls_no_check_hostname
@@ -87,11 +97,11 @@ impl RaClientConfig {
                 .tls_ca_cert
                 .as_deref()
                 .context("server app ids require a CA certificate")?;
-            return tls::config_with_app_ids(ca_cert, cert, key, app_ids.clone()).map(Some);
+            return tls::config_with_app_ids(ca_cert, identity, app_ids.clone()).map(Some);
         }
         if self.tls_skip_ca_verification || self.tls_pinned_issuer.is_some() {
             let pinned = self.tls_pinned_issuer.clone();
-            return tls::config_without_ca_verification(cert, key, pinned).map(Some);
+            return tls::config_without_ca_verification(identity, pinned).map(Some);
         }
         Ok(None)
     }
@@ -109,18 +119,24 @@ impl RaClientConfig {
                 .tls_info(true)
                 .redirect(reqwest::redirect::Policy::none());
         }
-        if self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some() {
-            // Without TLS, or past a redirect, the request skips the pin.
+        let pins_server = self.tls_pinned_issuer.is_some() || self.tls_server_app_ids.is_some();
+        if pins_server {
+            // Past a redirect, the request skips the pin.
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if pins_server || self.cert_validator.is_some() || self.tls_client_cert.is_some() {
+            // Without TLS neither side presents its certificate, yet the
+            // request would be sent, secrets included.
             let url = reqwest::Url::parse(&self.remote_uri).context("invalid remote URL")?;
             if url.scheme() != "https" {
-                bail!("a pinned server certificate requires an https URL");
+                bail!("checking or presenting a certificate requires an https URL");
             }
-            builder = builder.redirect(reqwest::redirect::Policy::none());
+            // Nor may a redirect lead to `http`.
+            builder = builder.https_only(true);
         }
         if let Some(tls_config) = self.tls_config()? {
             builder = builder.use_preconfigured_tls(tls_config);
-        } else if let (Some(cert_pem), Some(key_pem)) = (self.tls_client_cert, self.tls_client_key)
-        {
+        } else if let Some((cert_pem, key_pem)) = self.client_identity()? {
             let identity_pem = format!("{cert_pem}\n{key_pem}");
             let identity =
                 Identity::from_pem(identity_pem.as_bytes()).context("Failed to parse identity")?;

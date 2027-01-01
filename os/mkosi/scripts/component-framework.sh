@@ -112,7 +112,8 @@ component_run() {
         key=$({
             key_value component-schema-v1 "$COMPONENT_NAME" "$FLAVOR" \
               "${SOURCE_DATE_EPOCH:?}" "$(uname -m)"
-            key_file "$definition" "$SELF/scripts/component-framework.sh" \
+            key_file "$definition" "$SELF/flavors/$FLAVOR.env" \
+              "$SELF/scripts/component-framework.sh" \
               "$SELF/scripts/dev-cache.sh" "$SELF/scripts/install-toolchains.sh" \
               "$SELF/mkosi.build" "$SELF/mkosi.conf" "$SELF/mkosi.tools.conf"
             component_cache_key

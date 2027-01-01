@@ -90,9 +90,10 @@ else
 
 # Delegate app authorization to this service instead of the on-chain app
 # contract (empty: app policy stays on chain). Requires a KMS that calls
-# /authorizeApp (v0.6.4+). The default KMS_IMAGE uses /bootAuth/app, which
-# does not delegate app key release. Before setting APP_AUTH_URL, replace
-# KMS_IMAGE with a compatible image pinned by digest.
+# /authorizeApp and reads the settings in compose-dev.yaml (v0.6.5+). The
+# default KMS_IMAGE uses /bootAuth/app, which does not delegate app key
+# release. Before setting APP_AUTH_URL, replace KMS_IMAGE with a compatible
+# image pinned by digest.
 # APP_AUTH_URL='https://auth.example'
 
 # The Git repository to deploy
@@ -102,7 +103,7 @@ GIT_REPOSITORY=https://github.com/Dstack-TEE/dstack.git
 GIT_REV=HEAD
 
 # The dstack OS image name to use for the KMS app
-OS_IMAGE=dstack-0.5.5
+OS_IMAGE=dstack-0.5.16
 
 # The dstack KMS image name to use for the KMS app
 KMS_IMAGE=dstacktee/dstack-kms@$LEGACY_KMS_IMAGE_DIGEST
@@ -117,7 +118,7 @@ fi
 
 # The generated default image uses /bootAuth/app, which is never delegated.
 if [[ ${APP_AUTH_URL:-} =~ [^[:space:]] && ${KMS_IMAGE:-} == *"@$LEGACY_KMS_IMAGE_DIGEST" ]]; then
-  echo 'error: APP_AUTH_URL requires a KMS that calls /authorizeApp (v0.6.4+); set KMS_IMAGE to a compatible image pinned by digest' >&2
+  echo 'error: APP_AUTH_URL requires a KMS that calls /authorizeApp and reads compose-dev.yaml (v0.6.5+); set KMS_IMAGE to a compatible image pinned by digest' >&2
   exit 1
 fi
 

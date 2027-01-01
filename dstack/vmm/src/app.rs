@@ -16,8 +16,7 @@ use bon::Builder;
 use dstack_kms_rpc::kms_client::KmsClient;
 use dstack_types::mr_config::MrConfigV3;
 use dstack_types::shared_filenames::{
-    APP_COMPOSE, ENCRYPTED_ENV, INSTANCE_INFO, SEALED_ENV, SYS_CONFIG, TEE_SIMULATOR_CONFIG,
-    USER_CONFIG,
+    APP_COMPOSE, ENCRYPTED_ENV, SEALED_ENV, SYS_CONFIG, TEE_SIMULATOR_CONFIG, USER_CONFIG,
 };
 use dstack_types::version::Version;
 use dstack_types::AppCompose;
@@ -448,7 +447,6 @@ impl App {
                 manifest,
                 image,
                 cid,
-                workdir: vm_work_dir.path().to_path_buf(),
                 gateway_enabled: app_compose.gateway_enabled(),
             };
             match states.get_mut(&vm_id) {
@@ -485,7 +483,18 @@ impl App {
     }
 
     pub async fn start_vm(&self, id: &str) -> Result<()> {
-        self.start_vm_with_restart_policy(id, true).await
+        let result = self.start_vm_with_restart_policy(id, true).await;
+        if let Err(err) = &result {
+            self.set_boot_error(id, err);
+        }
+        result
+    }
+
+    fn set_boot_error(&self, id: &str, err: &anyhow::Error) {
+        if let Some(vm) = self.lock().get_mut(id) {
+            vm.state.boot_error = ra_rpc::log_text(&format!("{err:#}"));
+            vm.state.boot_progress = "failed".into();
+        }
     }
 
     /// Runs the start in its own task. A dropped request -- a client that gave
@@ -789,8 +798,8 @@ impl App {
             let queues = network.queue_pairs();
             let filtered = filters_bridge_traffic(network, &self.config.cvm);
             let netd = netd::client(&self.config.netd.socket);
-            let result = match network.nic.mode {
-                NetworkingMode::Bridge => {
+            let (result, method) = match network.nic.mode {
+                NetworkingMode::Bridge => (
                     netd.prepare_bridge(PrepareBridgeRequest {
                         identity: Some(identity.clone()),
                         bridge: network.nic.bridge.clone(),
@@ -804,9 +813,10 @@ impl App {
                         queues,
                         workdir: workdir.clone(),
                     })
-                    .await
-                }
-                NetworkingMode::Macvtap => {
+                    .await,
+                    "PrepareBridge",
+                ),
+                NetworkingMode::Macvtap => (
                     netd.prepare_macvtap(PrepareMacvtapRequest {
                         identity: Some(identity.clone()),
                         parent: network.nic.parent.clone(),
@@ -816,8 +826,9 @@ impl App {
                         queues,
                         workdir: workdir.clone(),
                     })
-                    .await
-                }
+                    .await,
+                    "PrepareMacvtap",
+                ),
                 NetworkingMode::User | NetworkingMode::Custom | NetworkingMode::Passt => continue,
             };
             let response = match result {
@@ -846,17 +857,21 @@ impl App {
                     // neither the NIC that asked nor what a node has to install
                     // to satisfy it appears anywhere in the failure.
                     let mode = network.nic.mode.as_str();
-                    let error = Err(error).context("failed to prepare netd-managed networking");
+                    let socket = self.config.netd.socket.display();
+                    let secs = netd::REQUEST_TIMEOUT.as_secs();
+                    let context = if error.chain().any(|e| e.is::<tokio::time::error::Elapsed>()) {
+                        format!("netd {method} on {socket} did not answer within {secs}s")
+                    } else {
+                        format!("netd {method} on {socket} failed")
+                    };
+                    let error = Err(error.context(context))
+                        .context("failed to prepare netd-managed networking");
                     return if unreachable {
                         error.with_context(|| {
                             format!(
                                 "interface {nic_index} is {mode}, whose host interface only netd \
                                  can build; run dstack-vmm netd on this host"
                             )
-                        })
-                    } else if queues > 1 {
-                        error.with_context(|| {
-                            format!("interface {nic_index} asked for {queues} queue pairs")
                         })
                     } else {
                         error.with_context(|| format!("interface {nic_index} is {mode}"))
@@ -1451,7 +1466,6 @@ impl App {
                 manifest,
                 image,
                 cid,
-                workdir: vm_work_dir.path().to_path_buf(),
                 gateway_enabled: app_compose.gateway_enabled(),
             };
 
@@ -1584,7 +1598,6 @@ impl App {
             error!("Event body too large, skipping");
             return Ok(());
         }
-        // Persist outside the global state lock so disk I/O does not stall other VMs.
         let mut state = self.lock();
         let Some(vm) = state.vms.values_mut().find(|vm| vm.config.cid == cid) else {
             bail!("VM not found");
@@ -1628,10 +1641,14 @@ impl App {
                     tokio::spawn(async move { app.record_guest_power_off(&id).await });
                 }
             }
+            // Only the VMM writes `.instance_info`. Refuse sealing parameters
+            // so a sealing guest stops before it formats a disk it cannot
+            // unlock after a restart.
             "instance.info" => {
-                let workdir = VmWorkDir::new(vm.config.workdir.clone());
-                drop(state);
-                safe_write::safe_write(workdir.instance_info_path(), &body)?;
+                let report: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                if !report["snp_sealing"].is_null() || !report["tdx_sealing"].is_null() {
+                    bail!("persisting sealing parameters is not supported");
+                }
             }
             _ => error!("Guest reported unknown event: {event}"),
         }
@@ -1741,12 +1758,7 @@ impl App {
         Ok(self.config.run_path.join(id).join("shared"))
     }
 
-    pub(crate) fn prepare_work_dir(
-        &self,
-        id: &str,
-        req: &VmConfiguration,
-        app_id: &str,
-    ) -> Result<VmWorkDir> {
+    pub(crate) fn prepare_work_dir(&self, id: &str, req: &VmConfiguration) -> Result<VmWorkDir> {
         VmWorkDir::validate_env_update(&req.encrypted_env, &req.sealed_env)?;
         let work_dir = self.work_dir(id)?;
         let shared_dir = work_dir.join("shared");
@@ -1757,16 +1769,6 @@ impl App {
         if !req.user_config.is_empty() {
             fs::write(shared_dir.join(USER_CONFIG), &req.user_config)
                 .context("Failed to write user config")?;
-        }
-        if !app_id.is_empty() {
-            let instance_info = json!({
-                "app_id": app_id,
-            });
-            fs::write(
-                shared_dir.join(INSTANCE_INFO),
-                serde_json::to_string(&instance_info)?,
-            )
-            .context("Failed to write vm config")?;
         }
         Ok(work_dir)
     }
@@ -1792,8 +1794,11 @@ impl App {
         let app_compose = work_dir
             .app_compose()
             .context("Failed to get app compose")?;
+        let image_dir = cfg.image.image_dir(&manifest.image)?;
+        let image = Image::load(&image_dir)
+            .with_context(|| format!("failed to load image {:?}", manifest.image))?;
         let mr_config = work_dir
-            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, app_epoch)
+            .prepare_mr_config(&manifest, &cfg.cvm, &app_compose, &image.info, app_epoch)
             .context("Failed to prepare mr_config")?;
         let sys_config_str = make_sys_config(
             cfg,
@@ -2042,6 +2047,7 @@ impl App {
                 continue;
             }
             if let Err(error) = self.start_vm_with_restart_policy(&id, false).await {
+                self.set_boot_error(&id, &error);
                 warn!(id, %error, "automatic restart attempt failed");
             }
         }
@@ -2767,7 +2773,6 @@ mod tests {
         }];
         let networks = app.runtime_networks(&manifest);
         let vm = VmConfig {
-            workdir: app.work_dir(id).unwrap().path().to_path_buf(),
             manifest,
             image: test_tdx_image(true),
             cid: 3,
@@ -2788,11 +2793,11 @@ mod tests {
             sealed_env: b"sealed".to_vec(),
             ..Default::default()
         };
-        let workdir = app.prepare_work_dir("vm-1", &request, "").unwrap();
+        let workdir = app.prepare_work_dir("vm-1", &request).unwrap();
         assert_eq!(fs::read(workdir.sealed_env_path()).unwrap(), b"sealed");
         assert!(!workdir.encrypted_env_path().exists());
         request.encrypted_env = b"legacy".to_vec();
-        assert!(app.prepare_work_dir("vm-2", &request, "").is_err());
+        assert!(app.prepare_work_dir("vm-2", &request).is_err());
         assert!(!app.work_dir("vm-2").unwrap().path().exists());
     }
 
@@ -2948,6 +2953,27 @@ mod tests {
         assert!(!marker.exists());
         shutdown.notify();
         server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn guest_instance_info_report_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(
+            test_config(&dir.path().join("absent-netd.sock"), dir.path()),
+            SupervisorClient::new("http://127.0.0.1:0"),
+        );
+        let (vm, _) = bridge_vm(&app, "vm-1");
+        let cid = vm.cid;
+        app.lock().vms.insert("vm-1".into(), VmState::new(vm));
+        let workdir = app.work_dir("vm-1").unwrap();
+        fs::create_dir_all(workdir.shared_dir()).unwrap();
+        let report = json!({"app_id": "44".repeat(20)}).to_string();
+        app.vm_event_report(cid, "instance.info", report).unwrap();
+        for field in ["snp_sealing", "tdx_sealing"] {
+            let sealing = json!({ field: {"version": 1} }).to_string();
+            assert!(app.vm_event_report(cid, "instance.info", sealing).is_err());
+        }
+        assert!(!workdir.instance_info_path().exists());
     }
 
     #[tokio::test]
@@ -3124,6 +3150,80 @@ mod tests {
             .unwrap_err();
         assert!(workdir.network_cleanup_pending());
         assert_eq!(netd.methods(), vec!["PrepareBridge", "RemoveInterface"]);
+    }
+
+    /// Regression: an immediately rejected network preparation must surface
+    /// the complete StartVm error chain in the existing boot diagnostics.
+    #[tokio::test]
+    async fn failed_start_reports_the_netd_error_chain_in_boot_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let netd = netd::testing::FakeNetd::spawn(&["RemoveInterface"]);
+        let (supervisor, server) = stopped_supervisor().await;
+        let mut config = test_config(netd.socket(), dir.path());
+        config.image.path = dir.path().join("images");
+        config.cvm.qemu_version = Some("10.1.0".into());
+        let image = config.image.path.join("dstack-test");
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.join("kernel"), b"kernel").unwrap();
+        fs::write(image.join("initrd"), b"initrd").unwrap();
+        fs::write(
+            image.join("metadata.json"),
+            serde_json::to_vec(&json!({
+                "kernel": "kernel", "initrd": "initrd", "hda": null,
+                "rootfs": null, "bios": null, "cmdline": null,
+                "version": "0.5.7", "shared_ro": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app = App::new(config, supervisor);
+        let (mut vm, _) = bridge_vm(&app, "vm-1");
+        vm.manifest.no_tee = true;
+        vm.manifest.networks[0].queues = Some(2);
+        let workdir = app.work_dir("vm-1").unwrap();
+        fs::create_dir_all(workdir.shared_dir()).unwrap();
+        workdir.put_manifest(&vm.manifest).unwrap();
+        fs::write(workdir.app_compose_path(), r#"{"manifest_version":2,"name":"test","runner":"docker-compose","docker_compose_file":"services: {}","gateway_enabled":false,"storage_fs":"zfs"}"#).unwrap();
+        app.lock().add(VmState::new(vm));
+
+        let error = app.start_vm("vm-1").await.unwrap_err();
+        let chain = format!("{error:#}");
+        assert!(
+            chain.contains("failed to prepare netd-managed networking"),
+            "{chain}"
+        );
+        assert!(chain.contains("fake netd refuses PrepareBridge"), "{chain}");
+        let info = app.vm_info("vm-1").await.unwrap().unwrap();
+        assert!(
+            info.boot_error
+                .contains("failed to prepare netd-managed networking"),
+            "boot_error lost preparation context: {:?}",
+            info.boot_error
+        );
+        assert!(
+            info.boot_error.contains("fake netd refuses PrepareBridge"),
+            "boot_error lost netd reason: {:?}",
+            info.boot_error
+        );
+        assert!(
+            info.boot_error.contains("netd PrepareBridge on"),
+            "{}",
+            info.boot_error
+        );
+        assert!(
+            info.boot_error
+                .contains(&netd.socket().display().to_string()),
+            "{}",
+            info.boot_error
+        );
+        assert!(
+            !info.boot_error.contains("queue pairs"),
+            "{}",
+            info.boot_error
+        );
+        assert_eq!(info.boot_progress, "failed");
+        assert_eq!(netd.methods(), ["PrepareBridge", "RemoveInterface"]);
+        server.abort();
     }
 
     /// A netd outage must not become a fleet that cannot be stopped.
@@ -3375,8 +3475,29 @@ mod tests {
             compose_file: r#"{"manifest_version":2,"name":"test","runner":"none"}"#.into(),
             ..Default::default()
         };
-        app.prepare_work_dir("vm-1", &request, "").unwrap();
+        app.prepare_work_dir("vm-1", &request).unwrap();
         (dir, app, vm)
+    }
+
+    /// `create_vm` accepts an image whose metadata has no version by the one in
+    /// its folder name, so the launch must not refuse it.
+    #[test]
+    fn a_launch_takes_a_missing_image_version_from_the_folder_name() {
+        let (dir, app, mut vm) = loadable_vm(SupervisorClient::new("http://127.0.0.1:0"));
+        let images = dir.path().join("images");
+        fs::rename(images.join("dstack-test"), images.join("dstack-0.5.11")).unwrap();
+        fs::write(
+            images.join("dstack-0.5.11/metadata.json"),
+            r#"{"cmdline":"","kernel":"kernel","initrd":"initrd","rootfs":"rootfs","bios":"ovmf.fd"}"#,
+        )
+        .unwrap();
+        let image = Image::load(images.join("dstack-0.5.11")).unwrap();
+        image.info.ensure_accepts_new_seed().unwrap();
+        vm.manifest.image = "dstack-0.5.11".into();
+        let workdir = app.work_dir("vm-1").unwrap();
+        workdir.put_manifest(&vm.manifest).unwrap();
+        app.sync_dynamic_config("vm-1", None).unwrap();
+        assert_eq!(workdir.instance_info().unwrap().instance_id_seed.len(), 20);
     }
 
     /// Loading reads `started` off disk and only then queues a start behind
@@ -3622,7 +3743,7 @@ mod tests {
             compose_file: r#"{"manifest_version":2,"name":"test","runner":"none"}"#.into(),
             ..Default::default()
         };
-        app.prepare_work_dir("vm-1", &request, "").unwrap();
+        app.prepare_work_dir("vm-1", &request).unwrap();
         app.load_vm(workdir.path(), &Default::default(), false)
             .await
             .unwrap();

@@ -139,8 +139,8 @@ push by hand — do not push those tags.
 
 KMS first, then gateway, then the app. Each needs the previous one's identity.
 
-1. **VMM.** Copy `dstack/vmm/vmm.toml` and edit: `address` **and** `port` (the
-   `check-config` subcommand requires both at top level), `run_path`, `temp_dir`,
+1. **VMM.** Copy `dstack/vmm/vmm.toml` and edit: `address` (the port can be part
+   of it, as in `"tcp:127.0.0.1:9080"`), `run_path`, `temp_dir`,
    `[image] path` (it is commented out by default), `platform = "tdx"` or
    `"amd-sev-snp"`, a `cid_start` that avoids running VMs, `[supervisor]` paths,
    and `[cvm.port_mapping]` — **enabled, with a range covering every port you
@@ -156,7 +156,8 @@ KMS first, then gateway, then the app. Each needs the previous one's identity.
    and needs an Ethereum RPC endpoint. The KMS refuses to start without a
    key handover path, dev auth included: give it `[listeners.admin]` with TLS
    (`key`, `certs`) and an `auth_token_hash`, or set
-   `core.onboard.public_key_handover = true`.
+   `core.onboard.public_key_handover = true` and turn that listener off with
+   `enabled = false`, since it is on by default.
 
 3. **Gateway as a CVM** with `--kms`. Internal ports are RPC 8000, admin 8001,
    WireGuard 51820/udp, proxy 443.
@@ -286,11 +287,14 @@ but if everything passes, arrange a failure deliberately.
 
 The last row is the cheapest way to arrange one. `dstack-verifier --verify
 req.json`, with `req.json` holding `{"attestation": "<hex>"}` captured from
-`/v1/Attest`, gives a full result offline. Flip one byte and re-run: a flip
-inside the report signature or the launch measurement must come back
-`VEK does not sign the attestation report`. Choose the byte deliberately —
-flipping into the outer MessagePack framing instead fails at decode, which proves only
-that the parser works.
+`/v1/Attest`, gives a full result without the CVM. It needs the network: AMD's
+certificates and revocation list come from the KDS, the TDX collateral from the
+PCCS. Flip one byte and re-run: a flip inside the launch measurement, which
+follows your report data in the SNP report, must come back `VEK does not sign
+the attestation report`. On AMD leave ~25s between the two runs, or the second
+one ends in the 429 of section 9.4 instead. Choose the byte deliberately —
+flipping into the outer MessagePack framing, or a `cc`, which marks a byte from
+`80` up, instead fails at decode, which proves only that the parser works.
 
 ### One `curl` does not cover the proxy
 
@@ -366,7 +370,7 @@ start changing things.
 | `sev_snp_key_release` | `kms.toml`, `[core]` | `false` | **`true`**, or no AMD guest ever gets a key |
 | `aws_nitro_tpm_key_release` | `kms.toml`, `[core]` | `false` | leave off; listed because it is another gate of this shape |
 | `nitro_enclave_key_release` | `kms.toml`, `[core]` | `false` | leave off; listed because it is another gate of this shape |
-| `[core.attestation.urls] amd_kds` | `kms.toml`, `dstack-verifier.toml` | `https://kdsintf.amd.com/vcek/v1` | override only to point at a cache or mirror |
+| `[core.attestation.urls] amd_kds` | `kms.toml`; in `dstack-verifier.toml` without `core.` | `https://kdsintf.amd.com/vcek/v1` | override only to point at a cache or mirror |
 | `[core.attestation.root_ca] sev_snp_milan` / `_genoa` / `_turin` | same | unset — vendor ARK compiled in | leave unset unless you are testing against a non-production root |
 | `insecure_allow_external_trust_anchors` | same, `[core.attestation]` | `false` | must be `true` if *any* `root_ca` path above is set |
 
@@ -385,9 +389,9 @@ external attestation trust anchors are configured but
 insecure_allow_external_trust_anchors is false
 ```
 
-The whole `[core.attestation]` block has the same shape in `kms.toml` and
-`dstack-verifier.toml`, so a KDS mirror or a test root configured for one can be
-copied verbatim into the other.
+`[core.attestation]` in `kms.toml` and `[attestation]` in `dstack-verifier.toml`
+have the same shape, so a KDS mirror or a test root can be copied between them by
+renaming the tables.
 
 ### 9.2 What the release gate looks like when it is off
 
@@ -434,8 +438,8 @@ differs in both.
 
 ### 9.4 KDS is on the critical path
 
-Verification needs the ASK and VCEK certificates. They come from
-`https://kdsintf.amd.com`, a **single global endpoint with no mirror**, rate
+Verification needs the ASK and VCEK certificates and AMD's revocation list. They
+come from `https://kdsintf.amd.com`, a **single global endpoint with no mirror**, rate
 limited to roughly one identical request per 10s, and unreachable for an entire
 test round — TCP timeouts and 100% ICMP loss from five vantage points across four
 autonomous systems and two continents, while every other external service
@@ -447,11 +451,12 @@ reads exactly like a verification failure until you notice the status code. Spac
 them ~25s apart.
 
 Caching is in-process only. `AmdKdsClient` keeps a `moka` cache of 16 CA chains
-and 1024 VCEKs, capacity-bounded, no TTL, no persistence — warm for the life of
-one KMS or verifier process and cold in every one-shot `dstack-verifier --verify`.
+and 1024 VCEKs, capacity-bounded, no persistence. A chain expires after an hour; a
+VCEK stays for as long as AMD serves the same ASK. The cache is warm in a running
+KMS or verifier and cold in every one-shot `dstack-verifier --verify`.
 There is no KDS cache service in this repo — compare `nvidia-attest-proxy`, the
 persistent on-disk cache the NVIDIA collateral got and AMD did not — but
-`[core.attestation.urls] amd_kds` accepts any KDS-compatible base URL, and putting
+`amd_kds` accepts any KDS-compatible base URL, and putting
 a caching proxy there works. Four consecutive cold-process `dstack-verifier
 --verify` runs of one attestation pass through a mirror; the same sequence run
 directly against KDS fails on the second. A KMS configured the same way released
@@ -483,10 +488,12 @@ export default {
                                   headers: { "cache-control": "no-store" } });
     }
 
-    // 3. Every KDS response says `Cache-Control: no-cache`; override it.
+    // 3. Every KDS response says `Cache-Control: no-cache`; override it, but
+    //    refresh the revocation list every hour.
+    const maxAge = url.pathname.endsWith("/crl") ? 3600 : 2592000;
     const res = new Response(body, { headers: {
       "content-type": "application/octet-stream",
-      "cache-control": "public, max-age=2592000",
+      "cache-control": `public, max-age=${maxAge}`,
     }});
     ctx.waitUntil(cache.put(key, res.clone()));
     return res;
@@ -499,8 +506,9 @@ the ARK is compiled in, so a mirror can withhold or replay genuine certificates
 but cannot forge one. Two fetches of one VCEK URL return different bytes — AMD
 re-issues rather than serving a fixed object — but any valid copy is as good as
 another, and a VCEK is valid for seven years. Bound the TTL anyway: dstack checks
-no CRL and no certificate validity dates, and an unbounded cache would make that
-permanent rather than merely current.
+no certificate validity dates, and an unbounded cache would make that permanent
+rather than merely current. The revocation list expires after some weeks, and
+while a mirror serves an expired one, every SNP verification fails.
 
 Do not plan on serving the certificates from the host instead. The verifier side
 supports it — `normalize_kernel_cert_table` reads ASK and VCEK from the SNP
@@ -514,7 +522,7 @@ A note for whoever touches this code: the ARK is already compiled in, and the AR
 fetched from KDS is discarded (`let (_fetched_ark, ask) = ...`). The network
 request exists only to obtain the ASK, which is equally static per product family.
 Bundling it would remove the `cert_chain` request entirely, leaving only the
-per-chip VCEK.
+per-chip VCEK and the revocation list.
 
 ### 9.5 Reaching the API that holds the keys
 

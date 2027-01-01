@@ -8,6 +8,7 @@ source "$MKOSI_DIR/versions.env"
 BUILD_DIR=${1:?build directory required}
 STAGING=${2:?staging tree required}
 DEVEL_STAGING=${3:?kernel-devel staging tree required}
+: "${DSTACK_KERNEL_DEBUG:?}"
 BUILD_DIR=$(realpath -m "$BUILD_DIR")
 STAGING=$(realpath -m "$STAGING")
 DEVEL_STAGING=$(realpath -m "$DEVEL_STAGING")
@@ -74,12 +75,14 @@ for patch in \
     patch -d "$src" -p1 --fuzz=0 < "$patch"
 done
 
+fragments=("$MKOSI_DIR/components/kernel/kernel.config")
+[[ $DSTACK_KERNEL_DEBUG != true ]] || fragments+=("$MKOSI_DIR/components/kernel/kernel-debug.config")
 make -C "$src" O="$BUILD_DIR/kernel-build" PAHOLE="$pahole_wrapper" x86_64_defconfig
 "$src/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR/kernel-build" \
-    "$BUILD_DIR/kernel-build/.config" "$MKOSI_DIR/components/kernel/kernel.config"
+    "$BUILD_DIR/kernel-build/.config" "${fragments[@]}"
 make -C "$src" O="$BUILD_DIR/kernel-build" PAHOLE="$pahole_wrapper" olddefconfig
 "$ROOT/os/common/scripts/check-kernel-config.sh" "$BUILD_DIR/kernel-build/.config" \
-    "$MKOSI_DIR/components/kernel/kernel.config"
+    "${fragments[@]}"
 "$ROOT/os/common/scripts/check-lxc-kernel-config.sh" "$BUILD_DIR/kernel-build/.config"
 make -C "$src" O="$BUILD_DIR/kernel-build" PAHOLE="$pahole_wrapper" -j"$JOBS" bzImage modules
 make -C "$src" O="$BUILD_DIR/kernel-build" \

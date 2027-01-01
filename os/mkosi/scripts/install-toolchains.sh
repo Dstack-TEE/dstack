@@ -33,8 +33,8 @@ fetch() {
 }
 
 install_rust_component() {
-    local component=$1 sha=$2 archive base dir
-    archive="$DOWNLOADS/$component-$RUST_TOOLCHAIN_VERSION-x86_64-unknown-linux-gnu.tar.xz"
+    local component=$1 sha=$2 target=${3:-x86_64-unknown-linux-gnu} archive base dir
+    archive="$DOWNLOADS/$component-$RUST_TOOLCHAIN_VERSION-$target.tar.xz"
     fetch "https://static.rust-lang.org/dist/${archive##*/}" "$sha" "$archive"
     base=${archive##*/}
     dir=$(mktemp -d "/var/tmp/$component.XXXXXX")
@@ -47,6 +47,7 @@ install_rust_component() {
 install_rust_component rustc "$RUSTC_TOOLCHAIN_SHA256"
 install_rust_component cargo "$CARGO_TOOLCHAIN_SHA256"
 install_rust_component rust-std "$RUST_STD_TOOLCHAIN_SHA256"
+install_rust_component rust-std "$RUST_STD_MUSL_TOOLCHAIN_SHA256" x86_64-unknown-linux-musl
 
 go_archive="$DOWNLOADS/go$GO_TOOLCHAIN_VERSION.linux-amd64.tar.gz"
 fetch "https://go.dev/dl/${go_archive##*/}" "$GO_TOOLCHAIN_SHA256" "$go_archive"

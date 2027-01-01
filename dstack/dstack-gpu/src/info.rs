@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! One-shot NVML sampler behind `dstack-util gpu-info`.
+//! One-shot NVML sampler behind `dstack-gpu info`.
 //!
 //! NVML calls cannot be cancelled: a driver that wedges during a GPU reset or a
 //! CC handshake blocks the calling thread until it decides to return. Running
@@ -18,7 +18,6 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
 use guest_api::{GpuDevice, GpuInfoResponse};
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::error::NvmlError;
@@ -37,20 +36,12 @@ struct Sampler {
     warned: HashSet<(u32, &'static str)>,
 }
 
-/// Samples every NVIDIA GPU visible to NVML and prints the result as one JSON
-/// object on stdout.
+/// Samples every NVIDIA GPU visible to NVML.
 ///
-/// Exits zero even when NVML is unavailable: "no driver" is a result the caller
-/// needs to record, not a failure of this command. A non-zero exit is reserved
-/// for not being able to produce a result at all.
-pub fn cmd_gpu_info() -> Result<()> {
-    let response = collect();
-    serde_json::to_writer(std::io::stdout(), &response)?;
-    println!();
-    Ok(())
-}
-
-fn collect() -> GpuInfoResponse {
+/// An unavailable NVML is reported in the response rather than as an error:
+/// "no driver" is a result the caller needs to record, not a failure of this
+/// command.
+pub(crate) fn collect() -> GpuInfoResponse {
     let nvml = match Nvml::init() {
         Ok(nvml) => nvml,
         Err(err) => {
