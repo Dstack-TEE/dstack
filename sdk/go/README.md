@@ -542,13 +542,13 @@ Derives an application key from `(domain, algorithm)`.
 
 - `domain`: any byte string, including one containing `:`, `/` or NUL. Derivation
   is **flat**: `a/b` is not a child of `a`, and two domains yield unrelated keys.
-- `algorithm`: `secp256k1` or `ed25519`. **Required** — there is no default and
+- `algorithm`: `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`. **Required** — there is no default and
   no `k256` alias, so a typo is an error rather than a key of the wrong type
   under a name you thought meant something else. An empty value is rejected
   client-side.
 
 **Returns:** `Key` (32 bytes), `PublicKey` (33 bytes SEC1-compressed for
-secp256k1, 32 raw bytes for ed25519), and a two-element `SignatureChain`.
+secp256k1, 32 raw bytes for ed25519, FIPS 204 encoded for ML-DSA), and a two-element `SignatureChain`.
 
 ```go
 key, err := client.GetKey(ctx, "backup-signing", "secp256k1")

@@ -19,6 +19,9 @@
 
 use crate::kdf::derive_key_with_salt;
 use anyhow::{anyhow, bail, Context, Result};
+use aws_lc_rs::signature::{
+    KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING,
+};
 use k256::ecdsa::SigningKey;
 use sha3::{Digest, Keccak256};
 
@@ -54,16 +57,29 @@ pub enum KeyAlgorithm {
     Secp256k1,
     /// Ed25519, RFC 8032 raw public keys.
     Ed25519,
+    /// ML-DSA-65 (FIPS 204), raw 1952-byte public keys.
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204), raw 2592-byte public keys. The CNSA 2.0 parameter
+    /// set.
+    MlDsa87,
 }
 
+/// The accepted names, as error messages list them.
+const ACCEPTED_NAMES: &str = "`secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`";
+
 impl KeyAlgorithm {
+    /// Every algorithm, in wire-name order.
+    pub const ALL: [Self; 4] = [Self::Secp256k1, Self::Ed25519, Self::MlDsa65, Self::MlDsa87];
+
     /// Parse a wire algorithm name. There is no default and no alias.
     pub fn parse(name: &str) -> Result<Self> {
         match name {
             "secp256k1" => Ok(Self::Secp256k1),
             "ed25519" => Ok(Self::Ed25519),
-            "" => bail!("algorithm is required, use `secp256k1` or `ed25519`"),
-            other => bail!("unsupported algorithm `{other}`, use `secp256k1` or `ed25519`"),
+            "ml-dsa-65" => Ok(Self::MlDsa65),
+            "ml-dsa-87" => Ok(Self::MlDsa87),
+            "" => bail!("algorithm is required, use {ACCEPTED_NAMES}"),
+            other => bail!("unsupported algorithm `{other}`, use {ACCEPTED_NAMES}"),
         }
     }
 
@@ -73,6 +89,17 @@ impl KeyAlgorithm {
         match self {
             Self::Secp256k1 => "secp256k1",
             Self::Ed25519 => "ed25519",
+            Self::MlDsa65 => "ml-dsa-65",
+            Self::MlDsa87 => "ml-dsa-87",
+        }
+    }
+
+    /// The aws-lc-rs signing parameters for an ML-DSA algorithm.
+    fn ml_dsa(self) -> Option<&'static PqdsaSigningAlgorithm> {
+        match self {
+            Self::Secp256k1 | Self::Ed25519 => None,
+            Self::MlDsa65 => Some(&ML_DSA_65_SIGNING),
+            Self::MlDsa87 => Some(&ML_DSA_87_SIGNING),
         }
     }
 }
@@ -121,6 +148,45 @@ pub fn derive_app_key(
         .map_err(|_| anyhow!("derived key has the wrong length"))
 }
 
+/// The public key of a derived v1 application key, in its wire encoding.
+///
+/// `secret` is what [`derive_app_key`] returned, used directly:
+///
+/// - secp256k1: the big-endian scalar; SEC1 compressed public key, 33 bytes.
+///   Rejects a scalar that is zero or at least the group order. That is a
+///   ~2^-128 event for one domain and the caller can just pick another one, so
+///   failing is better than folding the scalar into range and quietly landing
+///   two domains on one key.
+/// - ed25519: the RFC 8032 seed; raw public key, 32 bytes.
+/// - ML-DSA: the FIPS 204 key-generation seed `xi`; raw public key, 1952 bytes
+///   for ML-DSA-65 and 2592 for ML-DSA-87.
+pub fn app_public_key(algorithm: KeyAlgorithm, secret: &[u8; 32]) -> Result<Vec<u8>> {
+    match algorithm {
+        KeyAlgorithm::Secp256k1 => Ok(SigningKey::from_slice(secret)
+            .context("derived secp256k1 key is not a valid scalar")?
+            .verifying_key()
+            .to_sec1_bytes()
+            .to_vec()),
+        KeyAlgorithm::Ed25519 => Ok(ed25519_dalek::SigningKey::from_bytes(secret)
+            .verifying_key()
+            .to_bytes()
+            .to_vec()),
+        KeyAlgorithm::MlDsa65 | KeyAlgorithm::MlDsa87 => Ok(ml_dsa_key_pair(algorithm, secret)?
+            .public_key()
+            .as_ref()
+            .to_vec()),
+    }
+}
+
+/// Expand an ML-DSA seed into its key pair (FIPS 204 `ML-DSA.KeyGen_internal`).
+pub fn ml_dsa_key_pair(algorithm: KeyAlgorithm, seed: &[u8; 32]) -> Result<PqdsaKeyPair> {
+    let params = algorithm
+        .ml_dsa()
+        .with_context(|| format!("`{}` is not an ML-DSA algorithm", algorithm.name()))?;
+    PqdsaKeyPair::from_seed(params, seed)
+        .map_err(|err| anyhow!("failed to expand the {} seed: {err}", algorithm.name()))
+}
+
 /// The claim the app root key signs to vouch for a derived public key.
 ///
 /// `LP(tag) || LP(algorithm) || LP(domain) || LP(public_key)`, with the public
@@ -135,6 +201,11 @@ pub fn derive_app_key(
 /// ed25519 and sit inside the region a v0 preimage requires to be hex-only.
 /// `0x00` is not a hex character, so no `purpose` reproduces this byte string
 /// -- the exclusion is structural, not probabilistic.
+///
+/// ML-DSA public keys are longer than that hex-only region, so for them the
+/// region holds raw public-key bytes and the exclusion is computational: it
+/// needs an ML-DSA key pair whose public key ends in the exact 64 or 66 ASCII
+/// hex characters of a v0 public key.
 pub fn key_claim(algorithm: KeyAlgorithm, domain: &str, public_key: &[u8]) -> Result<Vec<u8>> {
     let mut claim = Vec::new();
     push_length_prefixed(&mut claim, CLAIM_CONTEXT_TAG)?;
@@ -178,14 +249,30 @@ mod tests {
     fn rejects_an_empty_or_unknown_algorithm() {
         assert_eq!(
             KeyAlgorithm::parse("").unwrap_err().to_string(),
-            "algorithm is required, use `secp256k1` or `ed25519`"
+            "algorithm is required, use `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`"
         );
         assert_eq!(
             KeyAlgorithm::parse("k256").unwrap_err().to_string(),
-            "unsupported algorithm `k256`, use `secp256k1` or `ed25519`"
+            "unsupported algorithm `k256`, use `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`"
         );
-        assert!(KeyAlgorithm::parse("secp256k1_prehashed").is_err());
-        assert!(KeyAlgorithm::parse("rsa").is_err());
+        for name in [
+            "secp256k1_prehashed",
+            "rsa",
+            "ml-dsa",
+            "ml-dsa-44",
+            "ML-DSA-65",
+            "mldsa65",
+            "ml_dsa_87",
+        ] {
+            assert!(KeyAlgorithm::parse(name).is_err(), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn every_canonical_name_parses_back_to_its_algorithm() {
+        for algorithm in KeyAlgorithm::ALL {
+            assert_eq!(KeyAlgorithm::parse(algorithm.name()).unwrap(), algorithm);
+        }
     }
 
     #[test]
@@ -257,6 +344,32 @@ mod tests {
                 KeyAlgorithm::Ed25519,
                 "42da8bf0b479ed125c370e3b91f982735bf08ff592abbd586985affa43ee96a1",
             ),
+            // ML-DSA: the FIPS 204 key-generation seed.
+            (
+                "",
+                KeyAlgorithm::MlDsa65,
+                "b22d534f6d415bf76beafbef9143261758ff5f35ab92ab36b69b1bc30b1c2025",
+            ),
+            (
+                "",
+                KeyAlgorithm::MlDsa87,
+                "4c46766a8bfc5325aa01ecf46dc3a4dd19f4e4683068bd1ece84b87b82ba1434",
+            ),
+            (
+                "storage-encryption",
+                KeyAlgorithm::MlDsa65,
+                "f120c9cfcee0c383be028f89d86f18eba078a4b0c07c822a4f007f616584f186",
+            ),
+            (
+                "storage-encryption",
+                KeyAlgorithm::MlDsa87,
+                "a66227aac4eef8942e0ea15439a4ab7e75f324434780682e2da427b33016346e",
+            ),
+            (
+                "k\u{0}:ey",
+                KeyAlgorithm::MlDsa87,
+                "a746b41890358b069523aac0d2ee4c8d2da930f9753cbd0822fb13901b85f5a1",
+            ),
         ];
         for (domain, algorithm, expected) in vectors {
             let key = derive_app_key(&TEST_APP_ROOT_KEY, domain, algorithm).unwrap();
@@ -270,13 +383,19 @@ mod tests {
     }
 
     #[test]
-    fn the_two_algorithms_never_share_key_material() {
+    fn no_two_algorithms_share_key_material() {
         for domain in ["", "storage-encryption", "a/b/c", "\u{0}"] {
-            assert_ne!(
-                derive_app_key(&TEST_APP_ROOT_KEY, domain, KeyAlgorithm::Secp256k1).unwrap(),
-                derive_app_key(&TEST_APP_ROOT_KEY, domain, KeyAlgorithm::Ed25519).unwrap(),
-                "cross-algorithm key reuse at {domain:?}"
-            );
+            for (i, a) in KeyAlgorithm::ALL.into_iter().enumerate() {
+                for b in KeyAlgorithm::ALL.into_iter().skip(i + 1) {
+                    assert_ne!(
+                        derive_app_key(&TEST_APP_ROOT_KEY, domain, a).unwrap(),
+                        derive_app_key(&TEST_APP_ROOT_KEY, domain, b).unwrap(),
+                        "{} and {} share key material at {domain:?}",
+                        a.name(),
+                        b.name()
+                    );
+                }
+            }
         }
     }
 
@@ -287,7 +406,7 @@ mod tests {
     fn v1_keys_differ_from_v0_keys_for_the_same_name() {
         for name in ["", "storage-encryption", "vms"] {
             let v0 = crate::kdf::derive_key(&TEST_APP_ROOT_KEY, &[name.as_bytes()], 32).unwrap();
-            for algorithm in [KeyAlgorithm::Secp256k1, KeyAlgorithm::Ed25519] {
+            for algorithm in KeyAlgorithm::ALL {
                 assert_ne!(
                     derive_app_key(&TEST_APP_ROOT_KEY, name, algorithm)
                         .unwrap()
@@ -310,6 +429,8 @@ mod tests {
             ("", KeyAlgorithm::Secp256k1),
             ("storage-encryption", KeyAlgorithm::Secp256k1),
             ("storage-encryption", KeyAlgorithm::Ed25519),
+            ("storage-encryption", KeyAlgorithm::MlDsa65),
+            ("storage-encryption", KeyAlgorithm::MlDsa87),
         ] {
             let info = key_derivation_info(domain, algorithm).unwrap();
             // The best a v0 caller can do: hand the whole v1 info to `path`.
@@ -433,5 +554,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&recovered, key.verifying_key());
+    }
+
+    /// What v0 appends after the caller's `purpose` is `":" || hex(pk)` for a
+    /// v0 public key, so the last 65 (ed25519) or 67 (secp256k1) bytes of any
+    /// v0 preimage are `:` then lowercase hex. A v1 claim must never end that
+    /// way.
+    ///
+    /// For the classical algorithms the `LP(public_key)` length bytes sit in
+    /// that window, so this holds for every key. An ML-DSA public key is longer
+    /// than the window, which then covers raw public-key bytes only: this
+    /// checks the committed vectors, and the general case rests on an ML-DSA
+    /// key whose public key ends in 64 chosen ASCII bytes being infeasible to
+    /// generate.
+    #[test]
+    fn no_claim_ends_like_a_v0_preimage() {
+        for algorithm in KeyAlgorithm::ALL {
+            for domain in ["", "storage-encryption", "k\u{0}:ey"] {
+                let secret = derive_app_key(&TEST_APP_ROOT_KEY, domain, algorithm).unwrap();
+                let public_key = app_public_key(algorithm, &secret).unwrap();
+                let claim = key_claim(algorithm, domain, &public_key).unwrap();
+                for v0_hex_len in [64, 66] {
+                    let tail = &claim[claim.len() - v0_hex_len - 1..];
+                    assert!(
+                        tail[0] != b':'
+                            || tail[1..]
+                                .iter()
+                                .any(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                        "the ({domain:?}, {}) claim ends like a v0 preimage",
+                        algorithm.name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_public_key_lengths_are_the_specified_ones() {
+        for (algorithm, len) in [
+            (KeyAlgorithm::Secp256k1, 33),
+            (KeyAlgorithm::Ed25519, 32),
+            (KeyAlgorithm::MlDsa65, 1952),
+            (KeyAlgorithm::MlDsa87, 2592),
+        ] {
+            let secret = derive_app_key(&TEST_APP_ROOT_KEY, "", algorithm).unwrap();
+            assert_eq!(app_public_key(algorithm, &secret).unwrap().len(), len);
+        }
+    }
+
+    /// A pure ML-DSA signature (empty context) made with the key expanded from
+    /// the seed verifies under the public key [`app_public_key`] reports.
+    #[test]
+    fn an_ml_dsa_signature_verifies_under_the_reported_public_key() {
+        use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65, ML_DSA_87};
+
+        for (algorithm, verification, sig_len) in [
+            (KeyAlgorithm::MlDsa65, &ML_DSA_65, 3309),
+            (KeyAlgorithm::MlDsa87, &ML_DSA_87, 4627),
+        ] {
+            let seed = derive_app_key(&TEST_APP_ROOT_KEY, "storage-encryption", algorithm).unwrap();
+            let public_key = app_public_key(algorithm, &seed).unwrap();
+            let key_pair = ml_dsa_key_pair(algorithm, &seed).unwrap();
+            let mut signature = vec![0u8; sig_len];
+            assert_eq!(key_pair.sign(b"message", &mut signature).unwrap(), sig_len);
+
+            let verifier = UnparsedPublicKey::new(verification, &public_key);
+            verifier.verify(b"message", &signature).unwrap();
+            assert!(verifier.verify(b"other message", &signature).is_err());
+        }
+    }
+
+    #[test]
+    fn ml_dsa_key_pair_rejects_a_classical_algorithm() {
+        assert!(ml_dsa_key_pair(KeyAlgorithm::Ed25519, &[0u8; 32]).is_err());
+        assert!(ml_dsa_key_pair(KeyAlgorithm::Secp256k1, &[0u8; 32]).is_err());
     }
 }

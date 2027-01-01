@@ -2153,6 +2153,7 @@ name = "dstack-guest-agent"
 version = "0.6.8"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bollard",
  "cached-cell",
@@ -6323,6 +6324,7 @@ name = "ra-tls"
 version = "0.6.8"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "bon",
  "cc-eventlog",
  "dcap-qvl",

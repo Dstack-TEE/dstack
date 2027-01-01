@@ -91,7 +91,7 @@ different keys for the same domain.
 ```python
 key = client.get_key('storage-encryption', 'secp256k1')
 print(key.key)             # 32 raw bytes
-print(key.public_key)      # SEC1 compressed (33 B), or 32 B for ed25519
+print(key.public_key)      # SEC1 compressed (33 B), 32 B for ed25519, 1952/2592 B for ml-dsa-65/87
 print(key.signature_chain) # two links: app root, then KMS root
 ```
 
@@ -102,7 +102,7 @@ characters and produce a chain that silently never verifies.
 
 **Parameters:**
 - `domain`: Any string. This replaces v0's `path` plus `purpose`; in v0 only `path` reached the KDF and `purpose` was merely echoed into the chain claim. Derivation is flat — two domains give unrelated keys, and `a/b` is not a child of `a`.
-- `algorithm`: Exactly `'secp256k1'` or `'ed25519'`. **Required.** There is no default and no `k256` alias, because in v0 a typo silently produced a key of the wrong type under a name the caller thought meant something else. An empty value is rejected client-side.
+- `algorithm`: Exactly `'secp256k1'`, `'ed25519'`, `'ml-dsa-65'` or `'ml-dsa-87'`. **Required.** There is no default and no `k256` alias, because in v0 a typo silently produced a key of the wrong type under a name the caller thought meant something else. An empty value is rejected client-side.
 
 **Returns:** `GetKeyResponseV1` with `key: bytes`, `public_key: bytes` and
 `signature_chain: list[bytes]`.

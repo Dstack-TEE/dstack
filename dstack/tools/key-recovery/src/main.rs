@@ -35,7 +35,9 @@ use dstack_types::shared_filenames::{host_shared_dir, APP_KEYS, SYS_CONFIG};
 use dstack_types::{AppKeys, KeyProvider, SysConfig, VmConfig};
 use fs_err as fs;
 use k256::ecdsa::SigningKey;
-use ra_tls::api_v1::{derive_app_key, key_claim, sign_recoverable_keccak256, KeyAlgorithm};
+use ra_tls::api_v1::{
+    app_public_key, derive_app_key, key_claim, sign_recoverable_keccak256, KeyAlgorithm,
+};
 use ra_tls::cert::generate_self_signed_ra_cert;
 use ra_tls::kdf::derive_key;
 use serde::Deserialize;
@@ -98,7 +100,7 @@ struct KeyArgs {
     #[arg(long, default_value = "")]
     purpose: String,
 
-    /// secp256k1 or ed25519
+    /// secp256k1 or ed25519; v1 also takes ml-dsa-65 or ml-dsa-87
     #[arg(long, default_value = "secp256k1")]
     algorithm: String,
 
@@ -438,7 +440,7 @@ fn derive_v1(
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let algorithm = KeyAlgorithm::parse(algorithm)?;
     let secret = derive_app_key(app_root, domain, algorithm)?;
-    let public_key = public_key_bytes(&secret, algorithm.name())?;
+    let public_key = app_public_key(algorithm, &secret)?;
     let claim = key_claim(algorithm, domain, &public_key)?;
     let app_signing_key =
         SigningKey::from_slice(app_root).context("app root k256 key is not a valid scalar")?;
