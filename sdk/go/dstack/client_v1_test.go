@@ -13,8 +13,11 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -256,6 +259,223 @@ func TestV1GetKeyRejectsMissingOrUnknownAlgorithms(t *testing.T) {
 		if _, err := client.GetKey(ctx, "storage-encryption", algorithm); err == nil {
 			t.Errorf("expected algorithm %q to be rejected", algorithm)
 		}
+	}
+}
+
+// The simulator's keys come from no KMS, so it has no app key seed and must
+// refuse a secret. The status and the agent's reason both have to reach the
+// caller: 501 means stop, where a 4xx would mean "fix the request".
+func TestV1GetSecretIsRefusedWithoutAnAppKeySeed(t *testing.T) {
+	client := dstack.NewDstackClientV1()
+	_, err := client.GetSecret(context.Background(), "storage-encryption", 32)
+	if err == nil {
+		t.Fatal("expected the simulator to refuse a secret")
+	}
+	for _, want := range []string{"501", "key format v2"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected %q in the error, got: %v", want, err)
+		}
+	}
+}
+
+// The second simulator has an app key seed, the root the vectors in
+// `docs/guest-api-v1.md` were generated from, so a real agent has to answer
+// with exactly those bytes, in the encoding this client decodes.
+func TestV1GetSecretDerivesTheCommittedVectors(t *testing.T) {
+	endpoint := os.Getenv("DSTACK_SIMULATOR_V2_ENDPOINT")
+	if endpoint == "" {
+		t.Fatal("DSTACK_SIMULATOR_V2_ENDPOINT must point at the simulator with an app key seed")
+	}
+	client := dstack.NewDstackClientV1(dstack.WithEndpoint(endpoint))
+	for _, tc := range []struct {
+		length   uint32
+		expected string
+	}{
+		{32, "2ac0df1b075d893f10ce39795cfb67230716d7721e9b1f4302a14b3b981254af"},
+		{16, "cd51e1aee9e86ce39634fc39757ba320"},
+	} {
+		resp, err := client.GetSecret(context.Background(), "storage-encryption", tc.length)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hex.EncodeToString(resp.Secret); got != tc.expected {
+			t.Errorf("length %d: expected %s, got %s", tc.length, tc.expected, got)
+		}
+		if resp.RootEpoch != 0 || resp.AppEpoch != 0 {
+			t.Errorf("unexpected epochs: root %d app %d", resp.RootEpoch, resp.AppEpoch)
+		}
+	}
+}
+
+func TestV1GetSecretRejectsABadLengthBeforeTheRoundTrip(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("the agent must not be asked, got %s", r.URL.Path)
+	}))
+	defer server.Close()
+	client := dstack.NewDstackClientV1(dstack.WithEndpoint(server.URL))
+	for _, length := range []uint32{0, 15, 65} {
+		_, err := client.GetSecret(context.Background(), "d", length)
+		if err == nil || !strings.Contains(err.Error(), "between 16 and 64 bytes") {
+			t.Errorf("length %d: unexpected error: %v", length, err)
+		}
+	}
+}
+
+// A stub agent answers every request with a 32-byte secret under root epoch 1
+// and app epoch 2, and records what it was sent.
+func TestV1GetSecretChecksTheEpochsAndTheLength(t *testing.T) {
+	var payload map[string]json.RawMessage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/GetSecret" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		payload = nil
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write([]byte(`{"secret":"` + strings.Repeat("aa", 32) + `","root_epoch":1,"app_epoch":2}`))
+	}))
+	defer server.Close()
+	client := dstack.NewDstackClientV1(dstack.WithEndpoint(server.URL))
+	ctx := context.Background()
+	epoch := func(v uint32) *uint32 { return &v }
+
+	resp, err := client.GetSecretAtEpochs(ctx, "d", 32, epoch(1), epoch(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(resp.Secret, bytes.Repeat([]byte{0xaa}, 32)) {
+		t.Errorf("expected the hex-decoded secret, got %x", resp.Secret)
+	}
+	if resp.RootEpoch != 1 || resp.AppEpoch != 2 {
+		t.Errorf("unexpected epochs: root %d app %d", resp.RootEpoch, resp.AppEpoch)
+	}
+	if string(payload["length"]) != "32" || string(payload["root_epoch"]) != "1" || string(payload["app_epoch"]) != "2" {
+		t.Errorf("unexpected request: %v", payload)
+	}
+
+	// Unset selectors are left out, so the agent uses its current epochs.
+	if _, err := client.GetSecret(ctx, "d", 32); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"root_epoch", "app_epoch"} {
+		if _, present := payload[field]; present {
+			t.Errorf("unexpected %s in request", field)
+		}
+	}
+
+	for _, tc := range []struct{ root, app *uint32 }{{epoch(0), nil}, {nil, epoch(1)}} {
+		_, err := client.GetSecretAtEpochs(ctx, "d", 32, tc.root, tc.app)
+		if err == nil || !strings.Contains(err.Error(), "different epochs than requested") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if _, err := client.GetSecret(ctx, "d", 16); err == nil || !strings.Contains(err.Error(), "wrong length") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// secretAgent answers every GetSecret request with body.
+func secretAgent(t *testing.T, body string) *dstack.DstackClientV1 {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+	return dstack.NewDstackClientV1(dstack.WithEndpoint(server.URL))
+}
+
+// Both epochs are part of every GetSecret answer, zero included. A response
+// without one is refused even when the caller named no epoch, and the error
+// does not repeat the secret.
+func TestV1GetSecretNeedsBothEpochsInTheAnswer(t *testing.T) {
+	secret := strings.Repeat("ab", 32)
+	zero := uint32(0)
+	for _, tc := range []struct{ epochs, missing string }{
+		{``, "root_epoch"},
+		{`,"app_epoch":0`, "root_epoch"},
+		{`,"root_epoch":0`, "app_epoch"},
+		{`,"root_epoch":null,"app_epoch":0`, "root_epoch"},
+	} {
+		client := secretAgent(t, `{"secret":"`+secret+`"`+tc.epochs+`}`)
+		for _, requested := range []*uint32{nil, &zero} {
+			_, err := client.GetSecretAtEpochs(context.Background(), "d", 32, requested, requested)
+			if err == nil || !strings.Contains(err.Error(), "no "+tc.missing+" in response") {
+				t.Errorf("%q: unexpected error: %v", tc.epochs, err)
+				continue
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("the error repeats the secret: %v", err)
+			}
+		}
+	}
+}
+
+// Epoch zero is a value: an answer that names it is accepted, with and without
+// a request for it.
+func TestV1GetSecretAcceptsAnExplicitEpochZero(t *testing.T) {
+	client := secretAgent(t, `{"secret":"`+strings.Repeat("ab", 32)+`","root_epoch":0,"app_epoch":0}`)
+	ctx := context.Background()
+	zero, one := uint32(0), uint32(1)
+	for _, tc := range []struct{ root, app *uint32 }{{nil, nil}, {&zero, &zero}, {&zero, nil}} {
+		resp, err := client.GetSecretAtEpochs(ctx, "d", 32, tc.root, tc.app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.RootEpoch != 0 || resp.AppEpoch != 0 {
+			t.Errorf("unexpected epochs: root %d app %d", resp.RootEpoch, resp.AppEpoch)
+		}
+	}
+	_, err := client.GetSecretAtEpochs(ctx, "d", 32, &one, nil)
+	if err == nil || !strings.Contains(err.Error(), "different epochs than requested") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// A malformed epoch is named, and the answer is not repeated in the error.
+func TestV1GetSecretRejectsAMalformedEpoch(t *testing.T) {
+	secret := strings.Repeat("ab", 32)
+	for _, epoch := range []string{`"1"`, `-1`, `4294967296`, `1.5`} {
+		client := secretAgent(t, `{"secret":"`+secret+`","root_epoch":`+epoch+`,"app_epoch":0}`)
+		_, err := client.GetSecret(context.Background(), "d", 32)
+		if err == nil || !strings.Contains(err.Error(), "malformed root_epoch") {
+			t.Errorf("%s: unexpected error: %v", epoch, err)
+		}
+	}
+}
+
+// Default formatting and log/slog show the length of a secret and never its
+// bytes: 0xab is 171, and base64 of it starts with "q6ur".
+func TestV1GetSecretResponseDoesNotFormatTheSecret(t *testing.T) {
+	resp := &dstack.GetSecretV1Response{Secret: bytes.Repeat([]byte{0xab}, 32), RootEpoch: 3, AppEpoch: 1}
+	var logged bytes.Buffer
+	// No timestamp, whose digits could look like a leak.
+	options := &slog.HandlerOptions{ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+		if attr.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return attr
+	}}
+	slog.New(slog.NewJSONHandler(&logged, options)).Info("derived", "response", resp, "value", *resp)
+	slog.New(slog.NewTextHandler(&logged, options)).Info("derived", "response", resp, "value", *resp)
+
+	outputs := []string{logged.String()}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d"} {
+		outputs = append(outputs, fmt.Sprintf(verb, resp), fmt.Sprintf(verb, *resp))
+	}
+	outputs = append(outputs, fmt.Sprint(resp), fmt.Sprintln(*resp))
+	for _, output := range outputs {
+		for _, leak := range []string{"171", "abab", "ABAB", "q6ur"} {
+			if strings.Contains(output, leak) {
+				t.Errorf("the secret is in the output: %s", output)
+			}
+		}
+		if !strings.Contains(output, "32 bytes redacted") {
+			t.Errorf("expected the redaction marker, got: %s", output)
+		}
+	}
+	if !strings.Contains(outputs[1], "RootEpoch:3 AppEpoch:1") {
+		t.Errorf("expected the epochs to stay readable, got: %s", outputs[1])
 	}
 }
 
@@ -578,6 +798,7 @@ func TestV1MethodsPostUnderTheV1Prefix(t *testing.T) {
 	bodies := map[string]string{
 		"/v1/IssueCert": `{"key":"-----BEGIN----","certificate_chain":[]}`,
 		"/v1/GetKey":    `{"key":"aa","public_key":"bb","signature_chain":[]}`,
+		"/v1/GetSecret": `{"secret":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","root_epoch":0,"app_epoch":0}`,
 		"/v1/Attest":    `{"attestation":"cc"}`,
 		"/v1/AttestGpu": `{"bundles":[]}`,
 		"/v1/Info": `{"app_id":"11","compose_hash":"22","instance_id":"33",` +
@@ -604,6 +825,7 @@ func TestV1MethodsPostUnderTheV1Prefix(t *testing.T) {
 	}{
 		{"/v1/IssueCert", func() error { _, err := client.IssueCert(ctx); return err }},
 		{"/v1/GetKey", func() error { _, err := client.GetKey(ctx, "d", "ed25519"); return err }},
+		{"/v1/GetSecret", func() error { _, err := client.GetSecret(ctx, "d", 16); return err }},
 		{"/v1/Attest", func() error { _, err := client.Attest(ctx, []byte("x"), false); return err }},
 		{"/v1/AttestGpu", func() error {
 			_, err := client.AttestGpu(ctx, bytes.Repeat([]byte{0}, 32))

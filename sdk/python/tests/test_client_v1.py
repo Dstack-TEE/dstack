@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from typing import List
 
 from pydantic import ValidationError
@@ -16,6 +17,7 @@ from dstack_sdk import DstackClient
 from dstack_sdk import DstackClientV0
 from dstack_sdk import DstackClientV1
 from dstack_sdk import GetKeyResponseV1
+from dstack_sdk import GetSecretResponseV1
 from dstack_sdk import GpuEvidenceBundleV1
 from dstack_sdk import InfoResponseV1
 from dstack_sdk import IssueCertResponseV1
@@ -51,7 +53,7 @@ def test_v0_call_shapes_fail_loudly_on_the_default_client():
         assert not hasattr(client, name)
 
 
-def test_v1_surface_is_exactly_six_methods():
+def test_v1_surface_is_exactly_seven_methods():
     """v1 serves only what needs the TEE: no sign, verify, emit_event, quote or GPU info."""
     for name in [
         "sign",
@@ -66,6 +68,7 @@ def test_v1_surface_is_exactly_six_methods():
     for name in [
         "issue_cert",
         "get_key",
+        "get_secret",
         "attest",
         "attest_gpu",
         "info",
@@ -185,6 +188,190 @@ async def test_async_v1_get_key_rejects_epochs_other_than_requested(monkeypatch)
         with pytest.raises(ValueError, match="different epochs than requested"):
             await client.get_key("d", "secp256k1", root_epoch, app_epoch)
     key = await client.get_key("d", "secp256k1")
+    assert (key.root_epoch, key.app_epoch) == (0, 0)
+
+
+def test_sync_v1_get_secret_is_refused_without_an_app_key_seed():
+    """The simulator's keys come from no KMS, so it has no app key seed.
+
+    A 501 tells the caller to stop; a 4xx would mean "fix the request".
+    """
+    client = DstackClientV1()
+    with pytest.raises(Exception) as excinfo:
+        client.get_secret("storage-encryption", 32)
+    message = str(excinfo.value)
+    assert "501" in message, message
+    assert "key format v2" in message, message
+
+
+def test_sync_v1_get_secret_derives_the_committed_vectors():
+    """A real agent with an app key seed answers with the documented bytes.
+
+    The second simulator's seed is the root the vectors in
+    ``docs/guest-api-v1.md`` were generated from.
+    """
+    client = DstackClientV1(os.environ["DSTACK_SIMULATOR_V2_ENDPOINT"])
+    for length, expected in [
+        (32, "2ac0df1b075d893f10ce39795cfb67230716d7721e9b1f4302a14b3b981254af"),
+        (16, "cd51e1aee9e86ce39634fc39757ba320"),
+    ]:
+        result = client.get_secret("storage-encryption", length)
+        assert result.secret.hex() == expected
+        assert (result.root_epoch, result.app_epoch) == (0, 0)
+
+
+@pytest.mark.parametrize("length", [0, 15, 65, 32.0, "32", True])
+def test_v1_get_secret_rejects_a_bad_length_before_the_round_trip(monkeypatch, length):
+    async def fail_send(self, method, payload):
+        raise AssertionError("the agent must not be asked")
+
+    monkeypatch.setenv("DSTACK_SIMULATOR_ENDPOINT", "http://localhost:0")
+    monkeypatch.setattr(AsyncDstackClientV1, "_send_rpc_request", fail_send)
+    with pytest.raises(ValueError, match="between 16 and 64 bytes"):
+        DstackClientV1().get_secret("storage-encryption", length)
+
+
+@pytest.mark.asyncio
+async def test_async_v1_get_secret_checks_the_epochs_and_the_length(monkeypatch):
+    """A secret from other epochs, or of another length, must not pass."""
+    answer: dict = {"secret": "aa" * 32, "root_epoch": 1, "app_epoch": 2}
+    sent: list = []
+
+    async def fake_send(self, method, payload):
+        sent.append((method, payload))
+        return dict(answer)
+
+    monkeypatch.setenv("DSTACK_SIMULATOR_ENDPOINT", "http://localhost:0")
+    monkeypatch.setattr(AsyncDstackClientV1, "_send_rpc_request", fake_send)
+    client = AsyncDstackClientV1()
+
+    secret = await client.get_secret("d", 32, 1, 2)
+    assert isinstance(secret, GetSecretResponseV1)
+    assert secret.secret == b"\xaa" * 32
+    assert (secret.root_epoch, secret.app_epoch) == (1, 2)
+    # repr() shows the epochs and never the secret.
+    assert "secret" not in repr(secret) and "aa" not in repr(secret)
+    assert "root_epoch=1" in repr(secret)
+    assert sent[-1] == (
+        "GetSecret",
+        {"domain": "d", "length": 32, "root_epoch": 1, "app_epoch": 2},
+    )
+    # Unset selectors are left out, so the agent uses its current epochs.
+    await client.get_secret("d", 32)
+    assert sent[-1] == ("GetSecret", {"domain": "d", "length": 32})
+
+    for root_epoch, app_epoch in [(0, None), (None, 1), (1, 3)]:
+        with pytest.raises(ValueError, match="different epochs than requested"):
+            await client.get_secret("d", 32, root_epoch, app_epoch)
+    with pytest.raises(ValueError, match="wrong length"):
+        await client.get_secret("d", 16)
+
+
+@pytest.mark.parametrize(
+    "epochs,missing",
+    [
+        ({}, "root_epoch"),
+        ({"app_epoch": 0}, "root_epoch"),
+        ({"root_epoch": 0}, "app_epoch"),
+        ({"root_epoch": None, "app_epoch": 0}, "root_epoch"),
+    ],
+)
+@pytest.mark.parametrize("requested", [(None, None), (0, 0)])
+@pytest.mark.asyncio
+async def test_async_v1_get_secret_needs_both_epochs_in_the_answer(
+    monkeypatch, epochs, missing, requested
+):
+    """Both epochs are always on the wire, so an answer without one is refused.
+
+    That holds even when the caller named no epoch: without them there is
+    nothing to store next to the data the secret protects.
+    """
+    secret = "ab" * 32
+
+    async def fake_send(self, method, payload):
+        return {"secret": secret, **epochs}
+
+    monkeypatch.setenv("DSTACK_SIMULATOR_ENDPOINT", "http://localhost:0")
+    monkeypatch.setattr(AsyncDstackClientV1, "_send_rpc_request", fake_send)
+    with pytest.raises(ValueError, match=f"names no {missing}") as caught:
+        await AsyncDstackClientV1().get_secret("d", 32, *requested)
+    assert secret not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_async_v1_get_secret_accepts_an_explicit_epoch_zero(monkeypatch):
+    """Epoch zero is a value, not an omission."""
+
+    async def fake_send(self, method, payload):
+        return {"secret": "ab" * 32, "root_epoch": 0, "app_epoch": 0}
+
+    monkeypatch.setenv("DSTACK_SIMULATOR_ENDPOINT", "http://localhost:0")
+    monkeypatch.setattr(AsyncDstackClientV1, "_send_rpc_request", fake_send)
+    client = AsyncDstackClientV1()
+    for requested in [(None, None), (0, 0), (0, None)]:
+        secret = await client.get_secret("d", 32, *requested)
+        assert (secret.root_epoch, secret.app_epoch) == (0, 0)
+    with pytest.raises(ValueError, match="different epochs than requested"):
+        await client.get_secret("d", 32, 1)
+
+
+@pytest.mark.parametrize(
+    "answer,field",
+    [
+        # One digit too many: nearly all of a real secret.
+        ({"secret": "ab" * 32 + "c", "root_epoch": 0, "app_epoch": 0}, "secret"),
+        ({"secret": "ab" * 32, "root_epoch": "x", "app_epoch": 0}, "root_epoch"),
+        ({"secret": "ab" * 32, "root_epoch": 0, "app_epoch": 2**32}, "app_epoch"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_async_v1_get_secret_errors_do_not_repeat_the_answer(
+    monkeypatch, answer, field
+):
+    """A malformed answer is named by field; its content stays out of the error.
+
+    pydantic's own message quotes the input it rejected, which here is the
+    secret or the object holding it.
+    """
+
+    async def fake_send(self, method, payload):
+        return dict(answer)
+
+    monkeypatch.setenv("DSTACK_SIMULATOR_ENDPOINT", "http://localhost:0")
+    monkeypatch.setattr(AsyncDstackClientV1, "_send_rpc_request", fake_send)
+    with pytest.raises(ValueError, match="malformed GetSecret response") as caught:
+        await AsyncDstackClientV1().get_secret("d", 32)
+    message = str(caught.value)
+    assert field in message
+    assert "abab" not in message
+    # Nothing of pydantic's error, which carries the input, rides along.
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # One digit too many: nearly all of a real secret.
+        {"secret": "ab" * 32 + "c", "root_epoch": 0, "app_epoch": 0},
+        {"secret": "ab" * 32, "root_epoch": 0},
+        {"secret": "ab" * 32, "root_epoch": 0, "app_epoch": "x"},
+    ],
+)
+def test_v1_get_secret_response_errors_do_not_repeat_the_input(answer):
+    """The model is safe to build directly: its errors leave the input out."""
+    with pytest.raises(ValueError) as caught:
+        GetSecretResponseV1(**answer)
+    assert "abab" not in str(caught.value)
+    assert "abab" not in repr(caught.value)
+
+
+def test_v1_get_secret_response_needs_both_epochs():
+    """The model itself is strict, for a caller that builds one from JSON."""
+    assert GetSecretResponseV1(secret="aabb", root_epoch=0, app_epoch=0).root_epoch == 0
+    with pytest.raises(ValueError, match="app_epoch"):
+        GetSecretResponseV1(secret="aabb", root_epoch=0)
+    # GetKey still reads an agent older than the epoch fields.
+    key = GetKeyResponseV1(key="01", public_key="02", signature_chain=[])
     assert (key.root_epoch, key.app_epoch) == (0, 0)
 
 

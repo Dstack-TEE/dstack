@@ -4,7 +4,7 @@
 
 //! Client for the `dstack.guest.v1` guest-agent surface.
 //!
-//! A transport mirror of the six methods the agent serves at `/v1`, and nothing
+//! A transport mirror of the seven methods the agent serves at `/v1`, and nothing
 //! more. There is no `sign` and no `verify` here because v1 has neither: any
 //! caller that can reach this socket can ask [`DstackClientV1::get_key`] for the
 //! private key and do both itself, so an RPC for it would add a round trip and
@@ -106,7 +106,9 @@ impl DstackClientV1 {
     /// this CVM's current key epochs. See [`GetKeyConfig`].
     pub async fn get_key(&self, config: GetKeyConfig) -> Result<GetKeyResponse> {
         if config.algorithm.is_empty() {
-            anyhow::bail!("algorithm is required, use `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`")
+            anyhow::bail!(
+                "algorithm is required, use `secp256k1`, `ed25519`, `ml-dsa-65` or `ml-dsa-87`"
+            )
         }
         let (root_epoch, app_epoch) = (config.root_epoch, config.app_epoch);
         let response: serde_json::Value = self.send_rpc_request("GetKey", &config).await?;
@@ -121,6 +123,46 @@ impl DstackClientV1 {
             || app_epoch.is_some_and(|epoch| epoch != response.app_epoch)
         {
             anyhow::bail!("GetKey returned different epochs than requested");
+        }
+        Ok(response)
+    }
+
+    /// Derive a symmetric secret from `(domain, length)`, by default under this
+    /// CVM's current key epochs. See [`GetSecretConfig`].
+    ///
+    /// Use this, not [`Self::get_key`], for material that must stay secret: it
+    /// has no public key and no signature chain to publish by accident.
+    ///
+    /// The agent serves secrets only under a KMS root epoch of key format v2.
+    /// Under any other root the call fails with `HTTP 501`, and retrying does
+    /// not help. An agent that predates the method answers `HTTP 404`,
+    /// `Service not found: GetSecret`.
+    pub async fn get_secret(&self, config: GetSecretConfig) -> Result<GetSecretResponse> {
+        if !(16..=64).contains(&config.length) {
+            anyhow::bail!(
+                "length must be between 16 and 64 bytes, got {}",
+                config.length
+            )
+        }
+        let (length, root_epoch, app_epoch) = (config.length, config.root_epoch, config.app_epoch);
+        let response: serde_json::Value = self.send_rpc_request("GetSecret", &config).await?;
+        // Unlike GetKey, there is no agent that serves GetSecret and omits the
+        // epochs: both are always on the wire, zero included. Without them a
+        // caller cannot store which epochs the secret belongs to.
+        for field in ["root_epoch", "app_epoch"] {
+            if matches!(response.get(field), None | Some(serde_json::Value::Null)) {
+                anyhow::bail!("GetSecret response names no {field}");
+            }
+        }
+        let response = serde_json::from_value::<GetSecretResponse>(response)
+            .context("malformed GetSecret response")?;
+        if root_epoch.is_some_and(|epoch| epoch != response.root_epoch)
+            || app_epoch.is_some_and(|epoch| epoch != response.app_epoch)
+        {
+            anyhow::bail!("GetSecret returned different epochs than requested");
+        }
+        if response.secret.len() != length as usize {
+            anyhow::bail!("GetSecret returned a secret of the wrong length");
         }
         Ok(response)
     }

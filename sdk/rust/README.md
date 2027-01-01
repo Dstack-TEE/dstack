@@ -114,6 +114,34 @@ rotation, for example to migrate off it:
 `signature_chain` has two links: the app root key's signature over the v1 key
 claim, then the KMS root key's signature over the app root public key.
 
+#### `get_secret(config: GetSecretConfig) -> GetSecretResponse`
+
+```rust
+use dstack_sdk::dstack_client_v1::GetSecretConfig;
+
+let config = GetSecretConfig::builder()
+    .domain("storage-encryption")
+    .length(32)
+    .build();
+let wrap = client.get_secret(config).await?;
+let secret: Vec<u8> = wrap.secret;                    // 32 bytes
+let epochs = (wrap.root_epoch, wrap.app_epoch);       // store these with the data
+```
+
+Use it, not `get_key`, for anything that must stay secret: an encryption key, a
+MAC key, a seed. A secret has no public key and no signature chain, so there is
+nothing to publish by accident. `length` is 16 to 64 bytes, and a shorter secret
+is not the beginning of a longer one. The secret for a domain is unrelated to
+every key of that domain.
+
+The agent serves secrets only under a KMS root epoch of key format v2. Under any
+other root the call fails with `HTTP 501`, and retrying does not help. An agent
+that predates the method answers `HTTP 404`, `Service not found: GetSecret`.
+
+A response always names both epochs, zero included, and the client rejects one
+that does not. `Debug` of the response prints the length of the secret, never
+its bytes.
+
 #### `attest(report_data: Vec<u8>, include_boottime_gpu_evidence: bool) -> AttestResponse`
 
 v1's only CVM attestation entry point. The attestation already carries the TDX

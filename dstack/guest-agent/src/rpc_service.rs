@@ -104,11 +104,45 @@ pub(crate) struct AppRoot {
     pub epoch: u32,
     pub app_epoch: u32,
     pub key_seed: Vec<u8>,
+    /// Whether `key_seed` is an `app_key_seed`, which only KMS root epochs of
+    /// key format v2 provide, and not the k256 key standing in for one.
+    pub has_app_key_seed: bool,
     pub signing_key: SigningKey,
     pub kms_signature: Vec<u8>,
 }
 
+/// Length of the `app_key_seed` a KMS root epoch of key format v2 sends.
+const APP_KEY_SEED_LEN: usize = 32;
+
 impl AppRoot {
+    /// The seed a secret may be derived from.
+    ///
+    /// A secret has no public half, so it is only as private as its seed. The
+    /// k256 key is not: its public key is in every signature chain. So a root
+    /// without an `app_key_seed` serves keys and no secrets. 501 and not the
+    /// default 400, because the request is well-formed and retrying it cannot
+    /// help: a caller has to tell this apart from a bad length or domain.
+    ///
+    /// The seed must also be the 32 bytes the KMS sends. Anything else is not
+    /// a seed this agent can vouch for, and a secret derived from a truncated
+    /// one would be guessable, so it is refused the same way.
+    pub(crate) fn secret_seed(&self) -> Result<&[u8]> {
+        if !self.has_app_key_seed {
+            ra_rpc::bail!(
+                501,
+                "secrets need an app key seed, which only a KMS root epoch of key format v2 provides"
+            );
+        }
+        if self.key_seed.len() != APP_KEY_SEED_LEN {
+            ra_rpc::bail!(
+                501,
+                "the app key seed is {} bytes, not {APP_KEY_SEED_LEN}; no secret is derived from it",
+                self.key_seed.len()
+            );
+        }
+        Ok(&self.key_seed)
+    }
+
     /// `app_key_seed` is empty for KMS root epochs of key format v1, where
     /// the k256 key is the seed.
     fn new(
@@ -120,15 +154,17 @@ impl AppRoot {
     ) -> Result<Self> {
         let signing_key = SigningKey::from_slice(&k256_key)
             .context("the app root k256 key is not a valid secp256k1 scalar")?;
-        let key_seed = if app_key_seed.is_empty() {
-            k256_key
-        } else {
+        let has_app_key_seed = !app_key_seed.is_empty();
+        let key_seed = if has_app_key_seed {
             app_key_seed
+        } else {
+            k256_key
         };
         Ok(Self {
             epoch,
             app_epoch,
             key_seed,
+            has_app_key_seed,
             signing_key,
             kms_signature,
         })
@@ -507,6 +543,7 @@ impl AppState {
                 epoch,
                 app_epoch,
                 key_seed: self.inner.keys.key_seed().to_vec(),
+                has_app_key_seed: !self.inner.keys.app_key_seed.is_empty(),
                 signing_key: self.app_root_signing_key()?.clone(),
                 kms_signature: self.kms_k256_signature().to_vec(),
             });
@@ -546,6 +583,17 @@ impl AppState {
             .entry((epoch, app_epoch))
             .or_insert_with(|| root.clone())
             .clone())
+    }
+
+    /// Give the current root an app key seed, as a KMS root epoch of key
+    /// format v2 does.
+    #[cfg(test)]
+    pub(crate) fn with_app_key_seed(mut self, app_key_seed: Vec<u8>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the state is not shared yet")
+            .keys
+            .app_key_seed = app_key_seed;
+        self
     }
 
     #[cfg(test)]
@@ -1286,6 +1334,63 @@ pub(crate) mod tests {
         let root = state.app_root(None, None).await.unwrap();
         assert_eq!(root.key_seed, seed);
         assert_eq!(root.signing_key.to_bytes().as_slice(), DUMMY_K256_KEY);
+    }
+
+    /// After a key rotation the secret of an older epoch stays reachable by
+    /// naming the epoch, it differs from the current one, and an epoch of key
+    /// format v1 still has no secrets.
+    #[tokio::test]
+    async fn get_secret_reaches_an_older_epoch_and_refuses_one_without_a_seed() {
+        use dstack_guest_agent_rpc::v1::{
+            dstack_guest_server::DstackGuestRpc as _, GetSecretRequest,
+        };
+        use ra_tls::api_v1::derive_app_secret;
+
+        let (mut state, _guard) = setup_test_state().await;
+        {
+            let inner = Arc::get_mut(&mut state.inner).unwrap();
+            // Current: root epoch 2, key format v2.
+            inner.keys.key_provider = KeyProvider::Kms {
+                url: "https://unused.invalid".into(),
+                pubkey: vec![],
+                root_epoch: 2,
+                app_epoch: 0,
+            };
+            inner.keys.app_key_seed = vec![0x22; 32];
+        }
+        // Root epoch 1 is v2 with another seed; root epoch 0 is v1.
+        for (root, seed) in [(1, vec![0x11; 32]), (0, vec![])] {
+            state.inner.historical_roots.lock().await.insert(
+                (root, 0),
+                AppRoot::new(root, 0, vec![0x01; 32], seed, vec![]).unwrap(),
+            );
+        }
+        let handler = || crate::rpc_service_v1::V1RpcHandler::new(state.clone());
+        let request = |root_epoch| GetSecretRequest {
+            domain: "storage-encryption".to_string(),
+            length: 32,
+            root_epoch,
+            app_epoch: None,
+        };
+
+        let current = handler().get_secret(request(None)).await.unwrap();
+        assert_eq!((current.root_epoch, current.app_epoch), (2, 0));
+        assert_eq!(
+            current.secret,
+            derive_app_secret(&[0x22; 32], "storage-encryption", 32).unwrap()
+        );
+
+        let old = handler().get_secret(request(Some(1))).await.unwrap();
+        assert_eq!((old.root_epoch, old.app_epoch), (1, 0));
+        assert_eq!(
+            old.secret,
+            derive_app_secret(&[0x11; 32], "storage-encryption", 32).unwrap()
+        );
+        assert_ne!(old.secret, current.secret);
+
+        let err = handler().get_secret(request(Some(0))).await.unwrap_err();
+        assert_eq!(ra_rpc::code_of(&err), Some(501), "{err:#}");
+        assert!(handler().get_secret(request(Some(3))).await.is_err());
     }
 
     #[tokio::test]

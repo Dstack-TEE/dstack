@@ -5,6 +5,7 @@
 import { expect, describe, it } from 'vitest'
 import http from 'http'
 import type { AddressInfo } from 'net'
+import { format, inspect } from 'util'
 import { DstackClient, DstackClientV0, DstackClientV1 } from '../index'
 import type { GpuEvidenceBundleV1 } from '../index'
 
@@ -219,6 +220,139 @@ describe('DstackClientV1', () => {
     it('should reject secp256k1_prehashed, which named a signing mode', async () => {
       const client = new DstackClientV1()
       await expect(() => client.getKey('storage-encryption', 'secp256k1_prehashed')).rejects.toThrow()
+    })
+  })
+
+  describe('getSecret', () => {
+    it('should be refused by an agent without an app key seed', async () => {
+      const client = new DstackClientV1()
+      // The simulator's keys come from no KMS, so it has no app key seed. 501
+      // tells a caller to stop, where a 4xx would mean "fix the request".
+      await expect(() => client.getSecret('storage-encryption', 32)).rejects.toThrow(
+        /^HTTP 501: .*key format v2/
+      )
+    })
+
+    it('should derive the committed vectors from an agent with an app key seed', async () => {
+      // The second simulator's seed is the root the vectors in
+      // `docs/guest-api-v1.md` were generated from.
+      const endpoint = process.env.DSTACK_SIMULATOR_V2_ENDPOINT
+      expect(endpoint, 'DSTACK_SIMULATOR_V2_ENDPOINT must point at the simulator with an app key seed').toBeTruthy()
+      const client = new DstackClientV1(endpoint)
+      for (const [length, expected] of [
+        [32, '2ac0df1b075d893f10ce39795cfb67230716d7721e9b1f4302a14b3b981254af'],
+        [16, 'cd51e1aee9e86ce39634fc39757ba320'],
+      ] as const) {
+        const response = await client.getSecret('storage-encryption', length)
+        expect(Buffer.from(response.secret).toString('hex')).toBe(expected)
+        expect([response.root_epoch, response.app_epoch]).toEqual([0, 0])
+      }
+    })
+
+    it('should reject a bad length without a round trip', async () => {
+      const client = new DstackClientV1('http://127.0.0.1:1')
+      for (const length of [0, 15, 65, 32.5, NaN]) {
+        await expect(() => client.getSecret('d', length)).rejects.toThrow('between 16 and 64 bytes')
+      }
+    })
+
+    it('should decode the secret and check its epochs and length', async () => {
+      const answer = { secret: 'aa'.repeat(32), root_epoch: 1, app_epoch: 2 }
+      await withAgentAnswering(answer, async client => {
+        const response = await client.getSecret('d', 32, 1, 2)
+        expect(response.secret).toEqual(new Uint8Array(32).fill(0xaa))
+        expect([response.root_epoch, response.app_epoch]).toEqual([1, 2])
+        for (const [rootEpoch, appEpoch] of [[0, undefined], [undefined, 1], [1, 3]]) {
+          await expect(client.getSecret('d', 32, rootEpoch, appEpoch))
+            .rejects.toThrow(/different epochs than requested/)
+        }
+        await expect(client.getSecret('d', 16)).rejects.toThrow(/wrong length/)
+      })
+    })
+
+    it('should refuse an answer without both epochs, whatever was requested', async () => {
+      const secret = 'ab'.repeat(32)
+      const answers: [Record<string, unknown>, string][] = [
+        [{ secret }, 'root_epoch'],
+        [{ secret, app_epoch: 0 }, 'root_epoch'],
+        [{ secret, root_epoch: 0 }, 'app_epoch'],
+        [{ secret, root_epoch: null, app_epoch: 0 }, 'root_epoch'],
+      ]
+      for (const [answer, missing] of answers) {
+        await withAgentAnswering(answer, async client => {
+          // Both are always on the wire, so naming no epoch does not excuse it.
+          for (const [rootEpoch, appEpoch] of [[undefined, undefined], [0, 0]]) {
+            const error: Error = await client.getSecret('d', 32, rootEpoch, appEpoch).then(
+              () => { throw new Error('the answer was accepted') },
+              error => error,
+            )
+            expect(error.message).toBe(`the agent returned no ${missing}`)
+            expect(error.message).not.toContain(secret)
+          }
+        })
+      }
+    })
+
+    it('should not repeat a response body that fails to parse', async () => {
+      // All of a real answer but its closing brace: the transport quotes the
+      // body of an unparseable response, and here the body is the secret.
+      const secret = 'ab'.repeat(32)
+      const server = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(`{"secret":"${secret}","root_epoch":0,"app_epoch":0`)
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+      try {
+        const client = new DstackClientV1(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)
+        const error: Error = await client.getSecret('d', 32).then(
+          () => { throw new Error('the answer was accepted') },
+          error => error,
+        )
+        expect(error.message).toMatch(/^failed to parse response: \d+ bytes, not shown/)
+        expect(error.message).not.toContain('abab')
+        expect(inspect(error)).not.toContain('abab')
+        // Other methods keep the body in the message: it is how a caller
+        // tells a proxy's error page from an agent's answer.
+        await expect(client.version()).rejects.toThrow(/failed to parse response: \{"secret"/)
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()))
+      }
+    })
+
+    it('should accept an explicit epoch zero', async () => {
+      const answer = { secret: 'ab'.repeat(32), root_epoch: 0, app_epoch: 0 }
+      await withAgentAnswering(answer, async client => {
+        for (const [rootEpoch, appEpoch] of [[undefined, undefined], [0, 0], [0, undefined]]) {
+          const response = await client.getSecret('d', 32, rootEpoch, appEpoch)
+          expect([response.root_epoch, response.app_epoch]).toEqual([0, 0])
+        }
+        await expect(client.getSecret('d', 32, 1)).rejects.toThrow(/different epochs than requested/)
+      })
+    })
+
+    it('should not print the secret when the response is logged', async () => {
+      const answer = { secret: 'ab'.repeat(32), root_epoch: 3, app_epoch: 1 }
+      await withAgentAnswering(answer, async client => {
+        const response = await client.getSecret('d', 32)
+        // 0xab is 171, which is how Node prints a byte of a Uint8Array.
+        const printed = [
+          inspect(response),
+          inspect({ nested: response }, { depth: 5, showHidden: true }),
+          format('%s %o %j', response, response, response),
+          JSON.stringify(response),
+          JSON.stringify({ nested: [response] }),
+        ]
+        for (const output of printed) {
+          expect(output).toContain('<32 bytes redacted>')
+          expect(output).not.toMatch(/171|abab/)
+        }
+        expect(JSON.parse(JSON.stringify(response))).toEqual({
+          secret: '<32 bytes redacted>', root_epoch: 3, app_epoch: 1, __name__: 'GetSecretResponseV1',
+        })
+        // The hooks are not fields, and the secret itself is untouched.
+        expect(Object.keys(response)).toEqual(['secret', 'root_epoch', 'app_epoch', '__name__'])
+        expect(response.secret).toEqual(new Uint8Array(32).fill(0xab))
+      })
     })
   })
 
@@ -512,7 +646,7 @@ describe('DstackClientV1', () => {
     })
   })
 
-  it('should serve only the six v1 methods', () => {
+  it('should not serve the methods v1 dropped', () => {
     const client = new DstackClientV1() as any
     for (const absent of ['sign', 'verify', 'emitEvent', 'getQuote', 'gpuInfo', 'getTlsKey']) {
       expect(client[absent]).toBeUndefined()

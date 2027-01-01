@@ -31,12 +31,13 @@ specified byte-for-byte in
 [`docs/guest-api-v1.md`](../../docs/guest-api-v1.md), which is the normative
 reference -- this page is a curl-oriented tour, not the contract.
 
-`/v1` serves exactly six methods:
+`/v1` serves exactly seven methods:
 
 | Endpoint | Purpose |
 |---|---|
 | `/v1/IssueCert` | Issue a certificate, with a freshly generated key |
 | `/v1/GetKey` | Derive an application key with its signature chain |
+| `/v1/GetSecret` | Derive a symmetric secret, with no public key and no chain |
 | `/v1/Attest` | Versioned attestation, optionally with boot-time GPU evidence |
 | `/v1/AttestGpu` | Collect GPU evidence now, against a nonce you choose |
 | `/v1/Info` | Application identity and configuration |
@@ -430,6 +431,49 @@ The comparison above is meaningful only after quote verification and RTMR3
 event-log replay have succeeded. See the
 [security model](../../docs/security/security-model.md#gpu-security-for-ai-workloads)
 for the event ordering and AWS/AMD SEV-SNP verification paths.
+
+### 9. Get Secret *(v1)*
+
+Derives a symmetric secret for a domain: an encryption key, a MAC key, or a seed.
+
+**Endpoint:** `/v1/GetSecret`
+
+> **v1 only.** This method is not on the frozen surface. An agent that predates
+> it answers `404` with `{"error": "Service not found: GetSecret"}`.
+
+**Request Parameters:**
+
+| Field | Type | Description | Example |
+|-------|------|-------------|----------|
+| `domain` | string | Caller-chosen domain-separation string. | `"storage-encryption"` |
+| `length` | number | Length of the secret in bytes, from 16 to 64. | `32` |
+| `root_epoch` | number | Optional. KMS root key epoch; unset is the current one. | `3` |
+| `app_epoch` | number | Optional. Application key epoch; unset is the current one. | `0` |
+
+**Example:**
+```bash
+curl --unix-socket /var/run/dstack.sock -X POST \
+  http://dstack/v1/GetSecret \
+  -H 'Content-Type: application/json' \
+  -d '{"domain": "storage-encryption", "length": 32}'
+```
+
+**Response:**
+
+```json
+{
+  "secret": "<hex-encoded secret>",
+  "root_epoch": 3,
+  "app_epoch": 0
+}
+```
+
+Store the two epochs next to whatever the secret protects, and send them back to
+reach the same secret after a key rotation.
+
+> The agent serves secrets only under a KMS root epoch of key format v2. Under
+> any other root it answers `501 Not Implemented`, not `400`, and derives
+> nothing. Retrying will not help. A `length` outside 16 to 64 is still a `400`.
 
 ## Error Responses
 

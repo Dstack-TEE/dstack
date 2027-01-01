@@ -23,6 +23,7 @@ from .dstack_client_v1 import AttestResponseV1
 from .dstack_client_v1 import DstackClient
 from .dstack_client_v1 import DstackClientV1
 from .dstack_client_v1 import GetKeyResponseV1
+from .dstack_client_v1 import GetSecretResponseV1
 from .dstack_client_v1 import GpuEvidenceBundleV1
 from .dstack_client_v1 import InfoResponseV1
 from .dstack_client_v1 import IssueCertResponseV1
@@ -71,6 +72,7 @@ __all__ = [
     # v1 response types
     "IssueCertResponseV1",
     "GetKeyResponseV1",
+    "GetSecretResponseV1",
     "AttestResponseV1",
     "AttestGpuResponseV1",
     "GpuEvidenceBundleV1",

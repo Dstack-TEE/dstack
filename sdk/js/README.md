@@ -50,7 +50,7 @@ dstack 0.6.0 splits the guest agent API into two surfaces on the same socket, se
 
 | Client | Paths | Status |
 | --- | --- | --- |
-| `DstackClient`, `DstackClientV1` | `/v1/<Method>` | **Current, and the default.** Six methods. Needs guest agent ≥ 0.6.0. |
+| `DstackClient`, `DstackClientV1` | `/v1/<Method>` | **Current, and the default.** Seven methods. Needs guest agent ≥ 0.6.0; `getSecret` needs an agent that serves `GetSecret`. |
 | `DstackClientV0` | `/<Method>`, and equivalently `/v0/<Method>` | Deprecated. Frozen at the 0.5.11 shape; will not change again. |
 
 The unsuffixed `DstackClient` names v1. `DstackClientV1` is the same class under an explicit name — use whichever reads better; new code should not need `DstackClientV0` at all.
@@ -108,6 +108,26 @@ Derived keys are a function of the KMS root, so they are not suitable for
 holding assets; see [Blockchain helpers](#blockchain-helpers).
 
 `signature_chain` has two links: the app root key over the v1 key claim, then the KMS root key over the app root public key. `docs/guest-api-v1.md` is the normative spec for verifying it — it gives the claim encoding, the recovery steps, and, critically, why the KMS root key has to come from a source you trust independently of the agent you are checking.
+
+### `getSecret(domain, length, rootEpoch?, appEpoch?)`
+
+Derive a deterministic symmetric secret: an encryption key, a MAC key, or a seed.
+
+```typescript
+const wrap = await client.getSecret('storage-encryption', 32)
+
+wrap.secret     // Uint8Array, `length` bytes
+wrap.root_epoch // KMS root epoch actually used
+wrap.app_epoch  // application key epoch actually used
+```
+
+Use it, not `getKey`, for anything that must stay secret. A secret has no public key and no signature chain, so there is nothing to publish by accident. `length` is 16 to 64 bytes, and a shorter secret is not the beginning of a longer one. The secret for a domain is unrelated to every key of that domain.
+
+The agent serves secrets only under a KMS root epoch of key format v2. Under any other root the call rejects with `HTTP 501`, and retrying does not help. An agent that predates the method rejects with `HTTP 404` and `Service not found: GetSecret`.
+
+Store the two epochs next to whatever the secret protects, and pass them back to reach it again after a key rotation. A response always names both, zero included, and the client rejects one that does not.
+
+`console.log`, `util.inspect` and `JSON.stringify` of the response show the length of the secret, never its bytes. A copy made with spread has no such protection.
 
 ### `attest(reportData, includeBoottimeGpuEvidence?)`
 

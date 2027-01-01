@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 )
 
 // Response from a v1 certificate issuance request.
@@ -47,6 +48,36 @@ type GetKeyV1Response struct {
 	// KMS root key epoch the key was derived from.
 	RootEpoch uint32
 	AppEpoch  uint32
+}
+
+// Response from a v1 secret derivation request. A secret has no public key
+// and no signature chain.
+//
+// Formatting the response with any fmt verb, or passing it to log/slog, prints
+// the length of the secret and never its bytes, so a stray %v or %+v in a log
+// line does not disclose it. Read the Secret field to use the secret.
+type GetSecretV1Response struct {
+	// The derived secret, as many bytes as were asked for.
+	Secret []byte
+	// KMS root and application key epochs the secret was derived from. Store
+	// them next to whatever the secret protects.
+	RootEpoch uint32
+	AppEpoch  uint32
+}
+
+// Format implements fmt.Formatter, for every verb, with the secret redacted.
+func (r GetSecretV1Response) Format(f fmt.State, _ rune) {
+	fmt.Fprintf(f, "GetSecretV1Response{Secret:<%d bytes redacted> RootEpoch:%d AppEpoch:%d}",
+		len(r.Secret), r.RootEpoch, r.AppEpoch)
+}
+
+// LogValue implements slog.LogValuer, with the secret redacted.
+func (r GetSecretV1Response) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("secret", fmt.Sprintf("<%d bytes redacted>", len(r.Secret))),
+		slog.Uint64("root_epoch", uint64(r.RootEpoch)),
+		slog.Uint64("app_epoch", uint64(r.AppEpoch)),
+	)
 }
 
 // Response from a v1 attestation request.
@@ -131,7 +162,7 @@ type VersionV1Response struct {
 
 // Handles communication with `dstack.guest.v1` on the guest agent socket.
 //
-// The method set is exactly the six the service defines. There is no Sign, no
+// The method set is exactly the seven the service defines. There is no Sign, no
 // Verify, no GetQuote and no EmitEvent: see `docs/guest-api-v1.md` for why each
 // is absent and what replaces it.
 type DstackClientV1 struct {
@@ -237,6 +268,23 @@ func defaultUint32Field(name string, raw json.RawMessage) (uint32, error) {
 	var value uint32
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return 0, fmt.Errorf("malformed %s in response: %w", name, err)
+	}
+	return value, nil
+}
+
+// requireUint32Field reads a numeric field that is always on the wire, zero
+// included.
+//
+// GetSecret's epochs are the case: no agent that serves the method omits them,
+// so a response without one did not come from a working agent, and a caller
+// given a silent zero would store the wrong epoch next to its data.
+func requireUint32Field(name string, raw json.RawMessage) (uint32, error) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 0, fmt.Errorf("no %s in response: absent or null", name)
+	}
+	var value uint32
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return 0, fmt.Errorf("malformed %s in response: expected a uint32", name)
 	}
 	return value, nil
 }
@@ -549,6 +597,87 @@ func (c *DstackClientV1) getKey(ctx context.Context, domain string, algorithm st
 		SignatureChain: chain,
 		RootEpoch:      responseRootEpoch,
 		AppEpoch:       responseAppEpoch,
+	}, nil
+}
+
+// GetSecret derives a symmetric secret of length bytes, from 16 to 64, for
+// domain.
+//
+// Use it, not GetKey, for material that must stay secret: it has no public key
+// and no signature chain to publish by accident. A shorter secret is not the
+// beginning of a longer one, and the secret for a domain is unrelated to every
+// key of that domain.
+//
+// The agent serves secrets only under a KMS root epoch of key format v2. Under
+// any other root the call fails with HTTP 501, and retrying does not help. An
+// agent that predates the method answers HTTP 404, "Service not found".
+func (c *DstackClientV1) GetSecret(ctx context.Context, domain string, length uint32) (*GetSecretV1Response, error) {
+	return c.getSecret(ctx, domain, length, nil, nil)
+}
+
+// GetSecretAtEpochs is GetSecret under the given KMS root key epoch and
+// application key epoch; nil selects the current one. Pass the epochs an
+// earlier response reported to reach that secret again after a key rotation.
+func (c *DstackClientV1) GetSecretAtEpochs(ctx context.Context, domain string, length uint32, rootEpoch, appEpoch *uint32) (*GetSecretV1Response, error) {
+	return c.getSecret(ctx, domain, length, rootEpoch, appEpoch)
+}
+
+func (c *DstackClientV1) getSecret(ctx context.Context, domain string, length uint32, rootEpoch *uint32, appEpoch *uint32) (*GetSecretV1Response, error) {
+	if length < 16 || length > 64 {
+		return nil, fmt.Errorf("length must be between 16 and 64 bytes, got %d", length)
+	}
+
+	payload := map[string]interface{}{
+		"domain": domain,
+		"length": length,
+	}
+	if rootEpoch != nil {
+		payload["root_epoch"] = *rootEpoch
+	}
+	if appEpoch != nil {
+		payload["app_epoch"] = *appEpoch
+	}
+	data, err := c.sendRPCRequest(ctx, "/v1/GetSecret", payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := rpcError(data); err != nil {
+		return nil, err
+	}
+
+	var response struct {
+		Secret    *string         `json:"secret"`
+		RootEpoch json.RawMessage `json:"root_epoch"`
+		AppEpoch  json.RawMessage `json:"app_epoch"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return nil, err
+	}
+	// Unlike GetKey, no agent that serves GetSecret omits the epochs: both are
+	// always on the wire, zero included.
+	responseRootEpoch, err := requireUint32Field("root_epoch", response.RootEpoch)
+	if err != nil {
+		return nil, err
+	}
+	responseAppEpoch, err := requireUint32Field("app_epoch", response.AppEpoch)
+	if err != nil {
+		return nil, err
+	}
+	secret, err := requireHexField("secret", response.Secret)
+	if err != nil {
+		return nil, err
+	}
+	if (rootEpoch != nil && responseRootEpoch != *rootEpoch) ||
+		(appEpoch != nil && responseAppEpoch != *appEpoch) {
+		return nil, fmt.Errorf("GetSecret returned different epochs than requested")
+	}
+	if uint32(len(secret)) != length {
+		return nil, fmt.Errorf("GetSecret returned a secret of the wrong length")
+	}
+	return &GetSecretV1Response{
+		Secret:    secret,
+		RootEpoch: responseRootEpoch,
+		AppEpoch:  responseAppEpoch,
 	}, nil
 }
 
