@@ -13,14 +13,16 @@ license.workspace = true
 anyhow.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+hyper-rustls = { workspace = true, optional = true }
 hyper-util.workspace = true
 hyperlocal.workspace = true
 log.workspace = true
 pin-project-lite = "0.2.15"
 prpc = { workspace = true, optional = true }
 reqwest.workspace = true
+rustls = { workspace = true, optional = true }
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 tokio-vsock.workspace = true
 tower-service = "0.3.3"
 
@@ -30,4 +32,5 @@ tokio = { workspace = true, features = ["full"] }
 
 [features]
 default = ["prpc"]
+https = ["dep:hyper-rustls", "dep:rustls"]
 prpc = ["dep:prpc"]

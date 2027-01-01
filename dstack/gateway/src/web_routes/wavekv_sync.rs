@@ -847,6 +847,7 @@ mod tests {
                 port_policy_hash: String::new(),
                 health_check: None,
                 agent_token: None,
+                wg_preshared_key: None,
             },
         )
         .expect("register the CVM");

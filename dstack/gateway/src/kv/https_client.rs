@@ -5,43 +5,20 @@
 //! HTTPS client with mTLS and custom certificate verification during TLS handshake.
 
 use std::fmt::Debug;
-use std::future::Future;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use flate2::{write::GzEncoder, Compression};
-use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
-    rt::TokioExecutor,
-};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{de::DeserializeOwned, Serialize};
 
-/// Read a peer's response body, refusing one larger than the routes accept on a request.
-///
-/// `Body::collect` reads to completion, so without this a peer could stream an unbounded
-/// response and the decompression limit downstream would never be reached — the memory
-/// is already gone by then.
-async fn read_body_bounded(body: hyper::body::Incoming) -> Result<Bytes> {
-    Limited::new(body, super::MAX_COMPRESSED_SYNC_BYTES)
-        .collect()
-        .await
-        .map(|collected| collected.to_bytes())
-        .map_err(|err| {
-            anyhow::anyhow!(
-                "failed to read response body (limit {} bytes): {err}",
-                super::MAX_COMPRESSED_SYNC_BYTES
-            )
-        })
-}
+pub use http_client::https::HttpStatusError;
 
 /// Custom certificate validator trait for TLS handshake verification.
 ///
@@ -68,8 +45,8 @@ pub struct HttpsClientConfig {
     /// cluster from any other holder of a certificate the shared CA signed, and CA-path
     /// validation alone does not make that distinction.
     pub cert_validator: Arc<dyn CertValidator>,
-    /// Bound on one whole exchange (connect, request, response body); hyper's
-    /// client has none, and the bootnode fetch does not go through `SyncManager`.
+    /// Bound on one whole exchange (connect, request, response body); the bootnode
+    /// fetch does not go through `SyncManager`.
     pub timeout: Duration,
 }
 
@@ -158,56 +135,28 @@ impl ServerCertVerifier for CustomCertVerifier {
     }
 }
 
-type HyperClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
-
 /// HTTPS client with mTLS and peer identity validation.
 ///
 /// The `cert_validator` runs during the TLS handshake, before any application data is
 /// sent, on top of the chain verification against the configured CA.
 #[derive(Clone)]
-pub struct HttpsClient {
-    client: HyperClient,
-    timeout: Duration,
-}
-
-/// A non-success HTTP status, kept as a typed error in the chain so a caller
-/// can react to a specific code. The sync path needs to tell an HTTP 403
-/// rejection apart from a peer that is down or broken without string-matching
-/// a formatted error message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HttpStatusError(pub u16);
-
-impl std::fmt::Display for HttpStatusError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "request failed with HTTP status {}", self.0)
-    }
-}
-
-impl std::error::Error for HttpStatusError {}
+pub struct HttpsClient(http_client::https::HttpsClient);
 
 impl HttpsClient {
-    async fn post_gzipped(
-        &self,
-        url: &str,
-        body: Vec<u8>,
-    ) -> Result<hyper::Response<hyper::body::Incoming>> {
+    async fn post_gzipped(&self, url: &str, body: Vec<u8>) -> Result<Bytes> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         encoder
             .write_all(&body)
             .context("failed to compress request")?;
         let compressed = encoder.finish().context("failed to finish compression")?;
-
-        let request = hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(url)
-            .header("content-type", "application/x-msgpack-gz")
-            .body(Full::new(Bytes::from(compressed)))
-            .context("failed to build request")?;
-
-        self.client
-            .request(request)
+        self.0
+            .post(
+                url,
+                "application/x-msgpack-gz",
+                compressed,
+                super::MAX_COMPRESSED_SYNC_BYTES,
+            )
             .await
-            .with_context(|| format!("failed to send request to {url}"))
     }
 
     /// Create a new HTTPS client with mTLS configuration
@@ -251,29 +200,10 @@ impl HttpsClient {
         .with_client_auth_cert(certs, key)
         .context("failed to set client auth cert")?;
 
-        let https = HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config)
-            .https_only()
-            .enable_http1()
-            .build();
-
-        let client = Client::builder(TokioExecutor::new()).build(https);
-        Ok(Self {
-            client,
-            timeout: tls.timeout,
-        })
-    }
-
-    /// Bound one whole exchange, response body included.
-    async fn within_timeout<T>(
-        &self,
-        url: &str,
-        work: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
-        match tokio::time::timeout(self.timeout, work).await {
-            Ok(result) => result,
-            Err(_) => anyhow::bail!("request to {url} timed out after {:?}", self.timeout),
-        }
+        Ok(Self(http_client::https::HttpsClient::new(
+            tls_config,
+            tls.timeout,
+        )))
     }
 
     /// Send a POST request with JSON body and receive JSON response
@@ -282,71 +212,30 @@ impl HttpsClient {
         url: &str,
         body: &T,
     ) -> Result<R> {
-        self.within_timeout(url, self.post_json_inner(url, body))
-            .await
-    }
-
-    async fn post_json_inner<T: Serialize, R: DeserializeOwned>(
-        &self,
-        url: &str,
-        body: &T,
-    ) -> Result<R> {
         let body = serde_json::to_vec(body).context("failed to serialize request body")?;
-
-        let request = hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(url)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .context("failed to build request")?;
-
-        let response = self
-            .client
-            .request(request)
-            .await
-            .with_context(|| format!("failed to send request to {url}"))?;
-
-        if !response.status().is_success() {
-            return Err(HttpStatusError(response.status().as_u16()).into());
-        }
-
         // Bounded like every other response: this is the bootnode GetPeers path, and
         // the threat model does not assume a bootnode is honest.
-        let body = read_body_bounded(response.into_body()).await?;
-
-        serde_json::from_slice(&body).context("failed to parse response")
+        let response = self
+            .0
+            .post(
+                url,
+                "application/json",
+                body,
+                super::MAX_COMPRESSED_SYNC_BYTES,
+            )
+            .await?;
+        serde_json::from_slice(&response).context("failed to parse response")
     }
 
     /// Send an already-encoded body and return the decompressed response bytes.
     pub async fn post_bytes_response(&self, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
-        self.within_timeout(url, self.post_bytes_response_inner(url, body))
-            .await
-    }
-
-    async fn post_bytes_response_inner(&self, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
-        let response = self.post_gzipped(url, body).await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(HttpStatusError(status.as_u16()).into());
-        }
-
-        let body = read_body_bounded(response.into_body()).await?;
+        let body = self.post_gzipped(url, body).await?;
         crate::kv::gunzip_bounded(&body, crate::kv::MAX_DECOMPRESSED_SYNC_BYTES)
     }
 
     /// Send an already-encoded body to an endpoint whose successful response has no body.
     pub async fn post_bytes_no_response(&self, url: &str, body: Vec<u8>) -> Result<()> {
-        self.within_timeout(url, self.post_bytes_no_response_inner(url, body))
-            .await
-    }
-
-    async fn post_bytes_no_response_inner(&self, url: &str, body: Vec<u8>) -> Result<()> {
-        let response = self.post_gzipped(url, body).await?;
-        if !response.status().is_success() {
-            return Err(HttpStatusError(response.status().as_u16()).into());
-        }
-        Ok(())
+        self.post_gzipped(url, body).await.map(drop)
     }
 }
 
@@ -473,6 +362,7 @@ mod tests {
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+    use http_body_util::Full;
     use hyper::service::service_fn;
     use hyper::{Response, StatusCode};
     use hyper_util::rt::TokioIo;

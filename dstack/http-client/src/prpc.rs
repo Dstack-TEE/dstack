@@ -138,6 +138,24 @@ fn normalize_json_response_body(body: &[u8]) -> &[u8] {
     }
 }
 
+fn decode_response<R: DeserializeOwned>(
+    path: String,
+    status: u16,
+    body: &[u8],
+) -> Result<R, Error> {
+    if status != 200 {
+        return Err(StatusError {
+            path,
+            status,
+            message: server_error_message(body),
+        }
+        .into());
+    }
+    let response = serde_json::from_slice(normalize_json_response_body(body))
+        .context("Failed to deserialize response")?;
+    Ok(response)
+}
+
 impl RequestClient for PrpcClient {
     async fn request<T, R>(&self, path: &str, body: T) -> Result<R, Error>
     where
@@ -169,17 +187,22 @@ impl RequestClient for PrpcClient {
                 .context("pRPC request timed out")??,
             None => request.await?,
         };
-        if status != 200 {
-            return Err(StatusError {
-                path,
-                status,
-                message: server_error_message(&body),
-            }
-            .into());
-        }
-        let response = serde_json::from_slice(normalize_json_response_body(&body))
-            .context("Failed to deserialize response")?;
-        Ok(response)
+        decode_response(path, status, &body)
+    }
+}
+
+/// Calls over one connection, so that what is known of it holds for all of them.
+#[cfg(feature = "https")]
+impl RequestClient for super::https::HttpsConnection {
+    async fn request<T, R>(&self, path: &str, body: T) -> Result<R, Error>
+    where
+        T: Message + Serialize,
+        R: Message + DeserializeOwned,
+    {
+        let body = serde_json::to_vec(&body).context("Failed to serialize body")?;
+        let path = format!("{path}?json");
+        let (status, body) = self.post(&path, body, super::MAX_RESPONSE_BYTES).await?;
+        decode_response(path, status, &body)
     }
 }
 

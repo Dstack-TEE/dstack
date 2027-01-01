@@ -43,15 +43,13 @@ cmd_lib.workspace = true
 load_config.workspace = true
 ra-tls.workspace = true
 dstack-guest-agent-rpc.workspace = true
-http-client = { workspace = true, features = ["prpc"] }
+http-client = { workspace = true, features = ["https", "prpc"] }
 sha2.workspace = true
 dstack-types.workspace = true
 serde-duration.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-hyper-rustls.workspace = true
-http-body-util.workspace = true
 x509-parser.workspace = true
 jemallocator.workspace = true
 proxy-protocol.workspace = true
@@ -75,6 +73,7 @@ libc.workspace = true
 socket2.workspace = true
 
 [dev-dependencies]
+http-body-util.workspace = true
 insta.workspace = true
 # The test-only CA/leaf helpers. A dev-dependency on the same crate the normal
 # dependency points at, so the feature is enabled for tests and not for the binary.

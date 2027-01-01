@@ -8,3 +8,4 @@ pub use generated::*;
 
 mod generated;
 pub mod wg_key_proof;
+pub mod wg_preshared_key;

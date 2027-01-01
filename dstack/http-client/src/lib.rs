@@ -15,6 +15,9 @@ use std::sync::OnceLock;
 
 mod hyper_vsock;
 
+#[cfg(feature = "https")]
+pub mod https;
+
 #[cfg(feature = "prpc")]
 pub mod prpc;
 

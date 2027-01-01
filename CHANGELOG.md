@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its next start and cannot unlock its disk.
 - **A CVM does not start if its stored app ID differs from its manifest.**
 
+### Added
+
+- **WireGuard pre-shared keys between CVMs and gateways.** A CVM now sends a
+  random pre-shared key with `RegisterCvm`, only over post-quantum TLS. Once an
+  operator turns on `SetWgPresharedKeyConfig`, every gateway node and the CVM
+  mix it into their WireGuard handshakes, so recorded tunnel traffic stays
+  confidential even if Curve25519 is later broken. It is off until set, and the gateway refuses to
+  turn it on until every gateway node runs this release. Turn it off before
+  rolling a node back. Old CVMs keep working without a key. The admin `Status`
+  and `GetInfo` RPCs and the guest API's `NetworkInfo` report which tunnels use
+  one.
+
 ### Security
 
 - **`sev-snp` and `tdx-seal` always seal to the current TCB.** The guest
