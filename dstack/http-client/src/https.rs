@@ -5,15 +5,31 @@
 //! HTTPS client over a caller-supplied rustls configuration.
 
 use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{self, Poll};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use hickory_resolver::{
+    config::LookupIpStrategy,
+    lookup_ip::LookupIp,
+    net::NetError,
+    proto::{
+        op::Query,
+        rr::{self, RecordType},
+    },
+    Hosts, TokioResolver,
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper::{Request, Response, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder, MaybeHttpsStream};
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::client::legacy::{
+    connect::{dns::Name, HttpConnector},
+    Client,
+};
 use hyper_util::rt::TokioExecutor;
 use rustls::NamedGroup;
 use tokio::sync::Mutex;
@@ -59,12 +75,57 @@ async fn within<T>(
     }
 }
 
+/// Resolves names without blocking a thread, unlike hyper's default, which runs
+/// `getaddrinfo` on one that a timeout cannot stop.
+///
+/// Like `getaddrinfo`, it reads the system configuration on every lookup and caches
+/// nothing, so that a client kept for long follows its peers to new addresses.
+#[derive(Clone)]
+struct DnsResolver;
+
+async fn resolve(hosts: Hosts, name: &str) -> Result<Vec<SocketAddr>, NetError> {
+    // `lookup_ip` would parse a `&str` with `from_utf8`, which refuses underscores.
+    let name = rr::Name::from_ascii(name)?;
+    // The resolver would look for each address family in hosts by itself, and ask DNS
+    // for one that the entry leaves out.
+    let mut ips: Vec<_> = [RecordType::AAAA, RecordType::A]
+        .into_iter()
+        .filter_map(|family| hosts.lookup_static_host(&Query::query(name.clone(), family)))
+        .flat_map(LookupIp::from)
+        .collect();
+    if ips.is_empty() {
+        let mut builder = TokioResolver::builder_tokio()?;
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
+        ips = builder.build()?.lookup_ip(name).await?.iter().collect();
+    }
+    Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect())
+}
+
+impl Service<Name> for DnsResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = NetError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, NetError>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut task::Context<'_>) -> Poll<Result<(), NetError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        Box::pin(async move {
+            let hosts = Hosts::from_system()
+                .inspect_err(|err| log::warn!("ignoring the unreadable hosts file: {err}"))
+                .unwrap_or_default();
+            Ok(resolve(hosts, name.as_str()).await?.into_iter())
+        })
+    }
+}
+
 /// HTTPS client whose peer checks are those of the rustls configuration, so they run
 /// during the TLS handshake, before any application data is sent.
 #[derive(Clone)]
 pub struct HttpsClient {
-    connector: HttpsConnector<HttpConnector>,
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    connector: HttpsConnector<HttpConnector<DnsResolver>>,
+    client: Client<HttpsConnector<HttpConnector<DnsResolver>>, Full<Bytes>>,
     timeout: Duration,
 }
 
@@ -72,11 +133,13 @@ impl HttpsClient {
     /// `timeout` bounds one whole exchange (connect, request, response body); hyper's
     /// client has none.
     pub fn new(tls_config: rustls::ClientConfig, timeout: Duration) -> Self {
+        let mut http = HttpConnector::new_with_resolver(DnsResolver);
+        http.enforce_http(false);
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
             .https_only()
             .enable_http1()
-            .build();
+            .wrap_connector(http);
         Self {
             client: Client::builder(TokioExecutor::new()).build(connector.clone()),
             connector,
@@ -203,6 +266,18 @@ impl HttpsConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hosts entry is the whole answer: a peer pinned to an IPv4 address must not be
+    /// reached at the IPv6 address DNS has for the name.
+    #[tokio::test]
+    async fn a_hosts_entry_overrides_dns_for_both_address_families() {
+        let mut hosts = Hosts::default();
+        hosts
+            .read_hosts_conf(&b"10.0.0.1 example.com\n"[..])
+            .unwrap();
+        let found = resolve(hosts, "example.com").await.unwrap();
+        assert_eq!(found, ["10.0.0.1:0".parse().unwrap()]);
+    }
 
     #[test]
     fn only_groups_with_ml_kem_count_as_post_quantum() {
