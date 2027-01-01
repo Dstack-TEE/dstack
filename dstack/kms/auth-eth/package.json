@@ -15,17 +15,17 @@
     "check": "bun run lint && bun run test:run"
   },
   "dependencies": {
-    "@hono/zod-validator": "0.9.1",
-    "hono": "5.0.3",
-    "viem": "2.58.14",
+    "@hono/zod-validator": "0.9.2",
+    "hono": "5.0.5",
+    "viem": "2.58.15",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "@types/node": "26.6.12",
-    "oxlint": "1.98.0",
+    "oxlint": "1.99.0",
     "typescript": "7.1.2",
-    "vite": "8.4.4",
+    "vite": "8.4.6",
     "vitest": "5.1.2"
   },
   "type": "module",
