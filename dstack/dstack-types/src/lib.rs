@@ -1747,10 +1747,26 @@ pub fn verify_measurement_material(
 /// the UKI as a PE/COFF Authenticode SHA-256 digest. The unified image identity
 /// remains `sha256(sha256sum.txt)`; this material is bound to that identity by
 /// the `measurement.gcp.cbor` entry in `sha256sum.txt`.
+///
+/// Version 2 adds the RTMR[1] and RTMR[2] values the image produces when GCE's
+/// TDVF boots it. Their presence makes the verifier check the TDX boot chain
+/// (MRTD and RTMR[0..2]) in addition to the vTPM, so a v2 image cannot be
+/// verified with the vTPM checks alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcpOsImageMeasurement {
     #[serde(with = "hex_bytes")]
     pub uki_authenticode_sha256: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tdx: Option<GcpTdxImageMeasurement>,
+}
+
+/// Expected TDX RTMRs of a GCP image: both depend only on the boot disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcpTdxImageMeasurement {
+    #[serde(with = "hex_bytes")]
+    pub rtmr1: Vec<u8>,
+    #[serde(with = "hex_bytes")]
+    pub rtmr2: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1758,28 +1774,29 @@ struct CborGcpOsImageMeasurement {
     version: u32,
     #[serde(rename = "uki_auth", with = "hex_bytes")]
     uki_authenticode_sha256: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tdx: Option<GcpTdxImageMeasurement>,
 }
 
 impl From<&GcpOsImageMeasurement> for CborGcpOsImageMeasurement {
     fn from(measurement: &GcpOsImageMeasurement) -> Self {
         Self {
-            version: GcpOsImageMeasurement::VERSION,
+            version: if measurement.tdx.is_some() {
+                GcpOsImageMeasurement::VERSION_TDX
+            } else {
+                GcpOsImageMeasurement::VERSION
+            },
             uki_authenticode_sha256: measurement.uki_authenticode_sha256.clone(),
-        }
-    }
-}
-
-impl From<CborGcpOsImageMeasurement> for GcpOsImageMeasurement {
-    fn from(measurement: CborGcpOsImageMeasurement) -> Self {
-        Self {
-            uki_authenticode_sha256: measurement.uki_authenticode_sha256,
+            tdx: measurement.tdx.clone(),
         }
     }
 }
 
 impl GcpOsImageMeasurement {
     pub const VERSION: u32 = 1;
+    pub const VERSION_TDX: u32 = 2;
     pub const UKI_AUTHENTICODE_SHA256_LEN: usize = 32;
+    pub const RTMR_LEN: usize = 48;
 
     pub fn new(uki_authenticode_sha256: Vec<u8>) -> Result<Self, String> {
         if uki_authenticode_sha256.len() != Self::UKI_AUTHENTICODE_SHA256_LEN {
@@ -1791,7 +1808,19 @@ impl GcpOsImageMeasurement {
         }
         Ok(Self {
             uki_authenticode_sha256,
+            tdx: None,
         })
+    }
+
+    pub fn with_tdx(mut self, tdx: GcpTdxImageMeasurement) -> Result<Self, String> {
+        if tdx.rtmr1.len() != Self::RTMR_LEN || tdx.rtmr2.len() != Self::RTMR_LEN {
+            return Err(format!(
+                "GcpOsImageMeasurement: RTMRs must be {} bytes",
+                Self::RTMR_LEN
+            ));
+        }
+        self.tdx = Some(tdx);
+        Ok(self)
     }
 
     pub fn to_cbor_vec(&self) -> Vec<u8> {
@@ -1804,14 +1833,20 @@ impl GcpOsImageMeasurement {
     pub fn from_cbor_slice(bytes: &[u8]) -> Result<Self, String> {
         let measurement: CborGcpOsImageMeasurement =
             cbor_from_slice(bytes, "GcpOsImageMeasurement")?;
-        if measurement.version != Self::VERSION {
-            return Err(format!(
-                "GcpOsImageMeasurement unsupported version {}, expected {}",
-                measurement.version,
-                Self::VERSION
-            ));
+        let decoded = Self::new(measurement.uki_authenticode_sha256)?;
+        match (measurement.version, measurement.tdx) {
+            (Self::VERSION, None) => Ok(decoded),
+            (Self::VERSION_TDX, Some(tdx)) => decoded.with_tdx(tdx),
+            (Self::VERSION | Self::VERSION_TDX, _) => Err(format!(
+                "GcpOsImageMeasurement version {} does not match its TDX fields",
+                measurement.version
+            )),
+            (version, _) => Err(format!(
+                "GcpOsImageMeasurement unsupported version {version}, expected {} or {}",
+                Self::VERSION,
+                Self::VERSION_TDX
+            )),
         }
-        Self::new(measurement.uki_authenticode_sha256)
     }
 
     pub fn cbor_json_value_from_slice(bytes: &[u8]) -> Result<serde_json::Value, String> {

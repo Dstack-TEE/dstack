@@ -43,6 +43,20 @@ Verification runs in `Attestation::verify_with_time` and splits into TDX + TPM.
    the UKI Authenticode hash inside that CBOR file with the GCP TPM PCR2 UKI
    event.
 
+### TDX boot-chain verification
+Images built with `measurement.gcp.cbor` version 2 also record the RTMR1 and
+RTMR2 values that GCE's TDVF produces when it boots the image. For these
+images the verifier checks the TDX boot chain in addition to the TPM
+(`dstack_mr::gcp::verify_gcp_tdx_boot`):
+1. **MRTD** must be one of the GCE TDVF builds listed in `dstack-mr/src/gcp.rs`.
+2. **RTMR0** is replayed from the attested event log, which keeps every RTMR0
+   event's digest. The TD HOB, configuration firmware volume and ACPI table
+   events must match values recomputed by the verifier from the machine shape
+   in the VM config (`cpu_count`, `memory_size`, `num_gpus`, `numa_nodes`), which
+   `dstack-cloud` fills in from the GCE machine type. `gcp-acpi` regenerates
+   the ACPI tables for that shape.
+3. **RTMR1 and RTMR2** must equal the values in `measurement.gcp.cbor`.
+
 ### Optional RA TLS binding
 If the verifier provides a RA TLS pubkey, it enforces:
 `report_data == QuoteContentType::RaTlsCert.to_report_data(pubkey)`.
