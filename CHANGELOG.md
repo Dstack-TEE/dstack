@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disk. Disks with `requirements.ephemeral_data_disk` are still formatted on
   every boot.
 
+### Added
+
+- **Guest agent serves symmetric secrets.** The v1 guest API has a new
+  `GetSecret` method, which derives 16 to 64 bytes for a `domain` and returns
+  no public key and no signature chain. It is served only under a KMS root
+  epoch of key format v2 and fails with HTTP 501 under any other root, so a
+  secret never derives from a key whose public key is published. See
+  [docs/guest-api-v1.md](docs/guest-api-v1.md#secret-derivation).
+
 ### Security
 
 - **`sev-snp` and `tdx-seal` always seal to the current TCB.** The guest

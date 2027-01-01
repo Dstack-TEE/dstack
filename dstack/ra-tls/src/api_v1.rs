@@ -45,6 +45,19 @@ pub const KEY_CONTEXT_TAG: &[u8] = b"dstack-guest-v1-key";
 /// built the same way and would share a prefix.
 pub const CLAIM_CONTEXT_TAG: &[u8] = b"dstack-guest-v1-key-claim";
 
+/// Context tag bound into every v1 secret derivation.
+///
+/// A secret is symmetric material with no public half, so it gets a tree of
+/// its own: no `(domain, algorithm)` key derivation can produce the bytes of a
+/// secret, and no secret the bytes of a key.
+pub const SECRET_CONTEXT_TAG: &[u8] = b"dstack-guest-v1-secret";
+
+/// The shortest secret the v1 API serves, in bytes.
+pub const SECRET_MIN_LEN: u32 = 16;
+
+/// The longest secret the v1 API serves, in bytes.
+pub const SECRET_MAX_LEN: u32 = 64;
+
 /// The key types the v1 API serves.
 ///
 /// A closed set, matched exhaustively: an algorithm name that is not one of
@@ -146,6 +159,40 @@ pub fn derive_app_key(
         .as_slice()
         .try_into()
         .map_err(|_| anyhow!("derived key has the wrong length"))
+}
+
+/// The HKDF `info` for a v1 secret.
+///
+/// `LP(tag) || LP(domain) || LP(length)`, with `length` as a 4-byte big-endian
+/// integer.
+///
+/// The length is bound because HKDF output is a stream: without it a shorter
+/// secret would be the first bytes of a longer one for the same domain.
+pub fn secret_derivation_info(domain: &str, length: u32) -> Result<Vec<u8>> {
+    let mut info = Vec::new();
+    push_length_prefixed(&mut info, SECRET_CONTEXT_TAG)?;
+    push_length_prefixed(&mut info, domain.as_bytes())?;
+    push_length_prefixed(&mut info, &length.to_be_bytes())?;
+    Ok(info)
+}
+
+/// Derive a v1 secret of `length` bytes.
+///
+/// HKDF-SHA256 over the app key seed, under [`KDF_SALT`], with the `info` from
+/// [`secret_derivation_info`]. `length` must be within [`SECRET_MIN_LEN`] and
+/// [`SECRET_MAX_LEN`].
+///
+/// The caller decides whether the seed may serve secrets at all. A secret has
+/// no public half to give it away, so it is only as private as the seed, and a
+/// seed that is the app root secp256k1 key is not: its public key is in every
+/// signature chain.
+pub fn derive_app_secret(app_key_seed: &[u8], domain: &str, length: u32) -> Result<Vec<u8>> {
+    if !(SECRET_MIN_LEN..=SECRET_MAX_LEN).contains(&length) {
+        bail!("length must be between {SECRET_MIN_LEN} and {SECRET_MAX_LEN} bytes, got {length}");
+    }
+    let info = secret_derivation_info(domain, length)?;
+    derive_key_with_salt(KDF_SALT, app_key_seed, &[&info], length as usize)
+        .map_err(|_| anyhow!("failed to derive the secret"))
 }
 
 /// The public key of a derived v1 application key, in its wire encoding.
@@ -519,6 +566,119 @@ mod tests {
         let claim = key_claim(KeyAlgorithm::Ed25519, "p", &[0u8; 32]).unwrap();
         assert!(!claim.starts_with(&derivation));
         assert!(!derivation.starts_with(&claim));
+    }
+
+    #[test]
+    fn encodes_secret_info_with_length_prefixes() {
+        let info = secret_derivation_info("storage-encryption", 32).unwrap();
+        let expected = [
+            &22u32.to_be_bytes()[..],
+            b"dstack-guest-v1-secret",
+            &18u32.to_be_bytes()[..],
+            b"storage-encryption",
+            &4u32.to_be_bytes()[..],
+            &32u32.to_be_bytes()[..],
+        ]
+        .concat();
+        assert_eq!(info, expected);
+    }
+
+    /// Committed vectors, also published in `docs/guest-api-v1.md`.
+    ///
+    /// These bytes are the v1 secrets of every deployment whose app key seed
+    /// is `TEST_APP_ROOT_KEY`. A diff here is a change to deployed secrets, not
+    /// a fixture update: fix the derivation, do not update the vector.
+    #[test]
+    fn derives_the_committed_secret_vectors() {
+        let vectors = [
+            (
+                "",
+                32,
+                "a4b8c89fffddf0aca5b77d6d76963949a18d084f0f594f4fc5acb4104c1e03d4",
+            ),
+            ("storage-encryption", 16, "cd51e1aee9e86ce39634fc39757ba320"),
+            (
+                "storage-encryption",
+                32,
+                "2ac0df1b075d893f10ce39795cfb67230716d7721e9b1f4302a14b3b981254af",
+            ),
+            (
+                "storage-encryption",
+                64,
+                "4e20f5ac13fd94a38e85fc37cfba837be4eebb4e7e890751ad10df1f86f6a387\
+                 c4d8690a095d3e03dae4cec4159e4253a508f468ff81855879f7d3efd8611911",
+            ),
+            (
+                "a/b/c",
+                32,
+                "6f46a957751c047fc7a2cfa647a30258dfe4a3be8f5e7162a409d02e12ec4aae",
+            ),
+            (
+                "k\u{0}:ey",
+                32,
+                "02b7764dc9b8ddaf899bb09d826554f14b197fd152cfef36605af101301da64c",
+            ),
+        ];
+        for (domain, length, expected) in vectors {
+            assert_eq!(
+                hex::encode(derive_app_secret(&TEST_APP_ROOT_KEY, domain, length).unwrap()),
+                expected,
+                "v1 secret vector changed for ({domain:?}, {length})"
+            );
+        }
+    }
+
+    /// HKDF output is a stream, so an unbound length would make the 16-byte
+    /// secret the first half of the 32-byte one.
+    #[test]
+    fn a_shorter_secret_is_not_a_prefix_of_a_longer_one() {
+        let short = derive_app_secret(&TEST_APP_ROOT_KEY, "storage-encryption", 16).unwrap();
+        let long = derive_app_secret(&TEST_APP_ROOT_KEY, "storage-encryption", 32).unwrap();
+        assert_eq!(short.len(), 16);
+        assert_eq!(long.len(), 32);
+        assert!(!long.starts_with(&short));
+    }
+
+    #[test]
+    fn rejects_a_secret_length_out_of_range() {
+        for length in [0, 1, SECRET_MIN_LEN - 1, SECRET_MAX_LEN + 1, u32::MAX] {
+            let err = derive_app_secret(&TEST_APP_ROOT_KEY, "d", length).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("length must be between 16 and 64 bytes, got {length}")
+            );
+        }
+        for length in [SECRET_MIN_LEN, SECRET_MAX_LEN] {
+            let secret = derive_app_secret(&TEST_APP_ROOT_KEY, "d", length).unwrap();
+            assert_eq!(secret.len(), length as usize);
+        }
+    }
+
+    /// A secret and a key of the same domain come from different `info`, so
+    /// `GetSecret` can never hand out the private half of a `GetKey` key.
+    #[test]
+    fn a_secret_never_equals_a_key_of_the_same_domain() {
+        for domain in ["", "storage-encryption", "a/b/c"] {
+            let secret = derive_app_secret(&TEST_APP_ROOT_KEY, domain, 32).unwrap();
+            for algorithm in KeyAlgorithm::ALL {
+                let key = derive_app_key(&TEST_APP_ROOT_KEY, domain, algorithm).unwrap();
+                assert_ne!(secret, key, "secret equals the {} key", algorithm.name());
+            }
+        }
+    }
+
+    /// The three tags share the prefix `dstack-guest-v1-` and have different
+    /// lengths. Once length-prefixed their encodings differ in the first four
+    /// bytes, so a secret `info` cannot be read as a key `info` or as a claim.
+    #[test]
+    fn the_secret_info_is_not_a_key_info_or_a_claim() {
+        let secret = secret_derivation_info("p", 32).unwrap();
+        let derivation = key_derivation_info("p", KeyAlgorithm::Ed25519).unwrap();
+        let claim = key_claim(KeyAlgorithm::Ed25519, "p", &[0u8; 32]).unwrap();
+        for other in [&derivation, &claim] {
+            assert!(!secret.starts_with(other));
+            assert!(!other.starts_with(&secret));
+        }
     }
 
     /// The claim signature is deterministic: RFC 6979 fixes `k` from the key

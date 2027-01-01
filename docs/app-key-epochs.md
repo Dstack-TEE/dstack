@@ -276,6 +276,10 @@ The guest agent also logs at startup whether app keys derive from `app_key_seed`
 (v2) or the app k256 key (v1, or a key provider other than the KMS). An app or its
 operator can read that log, but it proves nothing to a relying party.
 
+An app that must not run on a v1 root can rely on
+[`GetSecret`](guest-api-v1.md#secret-derivation): the agent serves it only from
+an `app_key_seed` and fails otherwise.
+
 Moving to v2 protects new keys only. Keys issued under a v1 epoch, LUKS volume
 keys (rewrapping changes only the keyslot) and secrets in environment
 ciphertext recorded before the move stay exposed to a v1 root key compromise

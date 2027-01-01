@@ -13,7 +13,15 @@
 #
 # Source this file, do not execute it: `simulator_start` exports
 # DSTACK_SIMULATOR_ENDPOINT and TAPPD_SIMULATOR_ENDPOINT into the caller's
-# environment, which is how every SDK test suite finds the agent. Traps stay
+# environment, which is how every SDK test suite finds the agent.
+#
+# It also starts a second simulator from `dstack-v2.toml`, whose keys file has
+# an app key seed as a KMS root epoch of key format v2 provides one, and
+# exports its socket as DSTACK_SIMULATOR_V2_ENDPOINT. `GetSecret` is refused
+# without a seed, so the default simulator can only show the refusal; the
+# suites reach a real secret through this one. Every key it serves differs
+# from the default simulator's, which is why it is a second process and not a
+# change to `appkeys.json`. Traps stay
 # with the caller so that cleanup order is visible in the script that owns it;
 # the caller is expected to install `simulator_stop` on EXIT and
 # `simulator_print_logs` on ERR.
@@ -25,6 +33,15 @@ TAPPD_SOCKET="$SIMULATOR_DIR/tappd.sock"
 GUEST_SOCKET="$SIMULATOR_DIR/guest.sock"
 EXTERNAL_SOCKET="$SIMULATOR_DIR/external.sock"
 SIMULATOR_PID=""
+SIMULATOR_V2_LOG="$SIMULATOR_DIR/dstack-simulator-v2.log"
+DSTACK_V2_SOCKET="$SIMULATOR_DIR/dstack-v2.sock"
+SIMULATOR_V2_SOCKETS=(
+    "$DSTACK_V2_SOCKET"
+    "$SIMULATOR_DIR/tappd-v2.sock"
+    "$SIMULATOR_DIR/guest-v2.sock"
+    "$SIMULATOR_DIR/external-v2.sock"
+)
+SIMULATOR_V2_PID=""
 
 simulator_stop() {
     if [[ -n "${SIMULATOR_PID:-}" ]]; then
@@ -32,7 +49,13 @@ simulator_stop() {
         wait "$SIMULATOR_PID" 2>/dev/null || true
         SIMULATOR_PID=""
     fi
-    rm -f "$DSTACK_SOCKET" "$TAPPD_SOCKET" "$GUEST_SOCKET" "$EXTERNAL_SOCKET"
+    if [[ -n "${SIMULATOR_V2_PID:-}" ]]; then
+        kill "$SIMULATOR_V2_PID" 2>/dev/null || true
+        wait "$SIMULATOR_V2_PID" 2>/dev/null || true
+        SIMULATOR_V2_PID=""
+    fi
+    rm -f "$DSTACK_SOCKET" "$TAPPD_SOCKET" "$GUEST_SOCKET" "$EXTERNAL_SOCKET" \
+        "${SIMULATOR_V2_SOCKETS[@]}"
 }
 
 # Printed at most once per run. The callers set `-E`, so an ERR trap propagates
@@ -53,17 +76,24 @@ simulator_print_logs() {
         echo "Last simulator logs:"
         tail -100 "$SIMULATOR_LOG" || true
     fi
+    if [[ -f "$SIMULATOR_V2_LOG" ]]; then
+        echo "Last logs of the simulator with an app key seed:"
+        tail -100 "$SIMULATOR_V2_LOG" || true
+    fi
 }
 
 simulator_wait_for_socket() {
     local socket_path="$1"
     local name="$2"
+    # The process that should create the socket; the default simulator unless
+    # the caller names another.
+    local pid="${3:-${SIMULATOR_PID:-}}"
 
     for _ in {1..100}; do
         if [[ -S "$socket_path" ]]; then
             return 0
         fi
-        if [[ -n "${SIMULATOR_PID:-}" ]] && ! kill -0 "$SIMULATOR_PID" 2>/dev/null; then
+        if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
             echo "Simulator exited before $name socket became ready."
             simulator_print_logs
             return 1
@@ -95,11 +125,14 @@ simulator_start() {
         "$TAPPD_SOCKET" \
         "$GUEST_SOCKET" \
         "$EXTERNAL_SOCKET" \
+        "${SIMULATOR_V2_SOCKETS[@]}" \
         "$SIMULATOR_LOGS_PRINTED_MARKER" \
-        "$SIMULATOR_LOG"
+        "$SIMULATOR_LOG" \
+        "$SIMULATOR_V2_LOG"
 
     export DSTACK_SIMULATOR_ENDPOINT="$DSTACK_SOCKET"
     export TAPPD_SIMULATOR_ENDPOINT="$TAPPD_SOCKET"
+    export DSTACK_SIMULATOR_V2_ENDPOINT="$DSTACK_V2_SOCKET"
 
     simulator_build
 
@@ -128,6 +161,15 @@ simulator_start() {
     ) &
     SIMULATOR_PID=$!
 
+    # Same binary, the keys file with an app key seed. `exec` for the reason
+    # above.
+    (
+        cd "$SIMULATOR_DIR" || exit 1
+        exec ./dstack-simulator -c dstack-v2.toml >"$SIMULATOR_V2_LOG" 2>&1
+    ) &
+    SIMULATOR_V2_PID=$!
+
     simulator_wait_for_socket "$DSTACK_SOCKET" "dstack"
     simulator_wait_for_socket "$TAPPD_SOCKET" "tappd"
+    simulator_wait_for_socket "$DSTACK_V2_SOCKET" "dstack (app key seed)" "$SIMULATOR_V2_PID"
 }

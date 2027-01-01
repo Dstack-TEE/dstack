@@ -356,6 +356,32 @@ mod tests {
         (status, response.into_string().await.unwrap_or_default())
     }
 
+    /// `GetSecret` answers with both epochs on the wire even when they are
+    /// zero, and with the secret as hex. Callers are told they may require
+    /// the epochs, so an encoder that dropped zero values would break them;
+    /// the handler's own tests cannot see that, because they never reach JSON.
+    #[tokio::test]
+    async fn get_secret_always_names_both_epochs_on_the_wire() {
+        let (state, _guard) = setup_test_state().await;
+        let state = state.with_app_key_seed(vec![0x5e; 32]);
+        let client = Client::tracked(mount_internal(rocket::build()).manage(state))
+            .await
+            .expect("rocket failed to ignite");
+        let response = client
+            .post("/v1/GetSecret")
+            .header(rocket::http::ContentType::JSON)
+            .body(r#"{"domain":"storage-encryption","length":32}"#)
+            .dispatch()
+            .await;
+        assert_eq!(response.status().code, 200);
+        let body: serde_json::Value =
+            serde_json::from_str(&response.into_string().await.unwrap()).unwrap();
+        assert_eq!(body["root_epoch"], 0, "{body}");
+        assert_eq!(body["app_epoch"], 0, "{body}");
+        let secret = body["secret"].as_str().expect("the secret is a string");
+        assert_eq!(hex::decode(secret).expect("the secret is hex").len(), 32);
+    }
+
     /// The frozen surface answers identically on `/v0` and on the unversioned
     /// path it has always had.
     ///

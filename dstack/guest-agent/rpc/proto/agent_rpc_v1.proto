@@ -84,6 +84,18 @@ service DstackGuest {
   // key with its signature chain.
   rpc GetKey(GetKeyRequest) returns (GetKeyResponse) {}
 
+  // Derive a symmetric secret from `(domain, length)`.
+  //
+  // Use this, not `GetKey`, for material that must stay secret: an encryption
+  // key, a KEM seed, a MAC key. A secret has no public key and no signature
+  // chain, so nothing about it is ever signed or published.
+  //
+  // Served only under a KMS root epoch of key format v2, where the app key
+  // seed descends from no key that has a public half. Under any other root
+  // the call fails rather than return a secret derived from the app root
+  // secp256k1 key, whose public key is in every signature chain.
+  rpc GetSecret(GetSecretRequest) returns (GetSecretResponse) {}
+
   // Produce a versioned attestation over the given report data.
   //
   // The sole CVM attestation entry point in v1. The dstack-defined attestation
@@ -221,6 +233,37 @@ message GetKeyResponse {
   // epoch's KMS root key.
   uint32 root_epoch = 4;
   uint32 app_epoch = 5;
+}
+
+message GetSecretRequest {
+  // Caller-chosen domain-separation string identifying the secret. The same
+  // rules as `GetKeyRequest.domain`: any string, length-prefixed in the KDF,
+  // and flat -- `a/b` is not a child of `a`.
+  //
+  // Secrets and keys are separate trees. The secret for a domain is unrelated
+  // to every key `GetKey` derives for that domain.
+  string domain = 1;
+  // Length of the secret in bytes, from 16 to 64. There is no default.
+  //
+  // Bound into the derivation, so a shorter secret is not the beginning of a
+  // longer one for the same domain.
+  uint32 length = 2;
+  // KMS root and application key epochs to derive from, as in `GetKeyRequest`.
+  // Unset means the current ones. Store the epochs the response reports next
+  // to whatever the secret protects, and name them to reach it again after a
+  // key rotation.
+  optional uint32 root_epoch = 3;
+  optional uint32 app_epoch = 4;
+}
+
+message GetSecretResponse {
+  // The derived secret, `length` raw bytes.
+  bytes secret = 1;
+  // KMS root and application key epochs the secret was derived from. Always
+  // present in the JSON encoding, including when they are zero, so a caller
+  // can require them.
+  uint32 root_epoch = 2;
+  uint32 app_epoch = 3;
 }
 
 // ---------------------------------------------------------------------------

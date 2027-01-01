@@ -31,12 +31,14 @@ use dstack_guest_agent_rpc::v1::{
     dstack_guest_server::{DstackGuestRpc, DstackGuestServer},
     worker_server::{WorkerRpc, WorkerServer},
     AttestGpuRequest, AttestGpuResponse, AttestRequest, AttestResponse, GetKeyRequest,
-    GetKeyResponse, GpuEvidenceBundle, HealthRequest, HealthResponse, InfoRequest, InfoResponse,
-    IssueCertRequest, IssueCertResponse, VersionRequest, VersionResponse,
+    GetKeyResponse, GetSecretRequest, GetSecretResponse, GpuEvidenceBundle, HealthRequest,
+    HealthResponse, InfoRequest, InfoResponse, IssueCertRequest, IssueCertResponse, VersionRequest,
+    VersionResponse,
 };
 use dstack_types::GPU_ATTESTATION_OUTPUT;
 use fs_err as fs;
 use ra_rpc::{CallContext, RpcCall};
+use ra_tls::api_v1::derive_app_secret;
 use tracing::warn;
 
 use crate::rpc_service::{issue_cert_for_request, pad64, AppState, AttestationWire};
@@ -217,6 +219,22 @@ impl DstackGuestRpc for V1RpcHandler {
         })
     }
 
+    /// A symmetric secret: no public key, no claim, no chain.
+    ///
+    /// Refused unless the root has an app key seed; see `AppRoot::secret_seed`.
+    async fn get_secret(self, request: GetSecretRequest) -> Result<GetSecretResponse> {
+        let root = self
+            .state
+            .app_root(request.root_epoch, request.app_epoch)
+            .await?;
+        let secret = derive_app_secret(root.secret_seed()?, &request.domain, request.length)?;
+        Ok(GetSecretResponse {
+            secret,
+            root_epoch: root.epoch,
+            app_epoch: root.app_epoch,
+        })
+    }
+
     async fn attest(self, request: AttestRequest) -> Result<AttestResponse> {
         let report_data = pad64(&request.report_data).context("report data is too long")?;
         let attestation = self
@@ -384,6 +402,136 @@ mod tests {
             current.key
         );
         assert!(handler().get_key(request(Some(1))).await.is_err());
+    }
+
+    fn get_secret_request(domain: &str, length: u32) -> GetSecretRequest {
+        GetSecretRequest {
+            domain: domain.to_string(),
+            length,
+            root_epoch: None,
+            app_epoch: None,
+        }
+    }
+
+    /// The fixture's keys come from a local key provider, so there is no app
+    /// key seed: the root serves keys and must serve no secret. 501, so a
+    /// caller can tell "this deployment cannot" from "this request is wrong".
+    #[tokio::test]
+    async fn get_secret_is_refused_without_an_app_key_seed() {
+        let (state, _guard) = state().await;
+        let handler = || V1RpcHandler::new(state.clone());
+        assert!(handler()
+            .get_key(get_key_request("storage-encryption", "secp256k1"))
+            .await
+            .is_ok());
+        let err = handler()
+            .get_secret(get_secret_request("storage-encryption", 32))
+            .await
+            .unwrap_err();
+        assert_eq!(ra_rpc::code_of(&err), Some(501), "{err:#}");
+        assert!(format!("{err:#}").contains("key format v2"), "{err:#}");
+    }
+
+    /// A seed that is not the 32 bytes the KMS sends is not trusted with
+    /// secrets: a truncated one would make them guessable. Keys are still
+    /// served, as they are from any seed.
+    #[tokio::test]
+    async fn get_secret_is_refused_for_a_seed_of_the_wrong_length() {
+        for seed in [vec![0x5e; 1], vec![0x5e; 31], vec![0x5e; 33]] {
+            let (state, _guard) = state().await;
+            let state = state.with_app_key_seed(seed.clone());
+            let handler = || V1RpcHandler::new(state.clone());
+            assert!(handler()
+                .get_key(get_key_request("storage-encryption", "secp256k1"))
+                .await
+                .is_ok());
+            let err = handler()
+                .get_secret(get_secret_request("storage-encryption", 32))
+                .await
+                .unwrap_err();
+            assert_eq!(ra_rpc::code_of(&err), Some(501), "{err:#}");
+            assert!(
+                format!("{err:#}").contains(&format!("is {} bytes, not 32", seed.len())),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// The seed is the committed vectors' root, so this pins the handler to
+    /// the vectors in `ra_tls::api_v1` and `docs/guest-api-v1.md`.
+    #[tokio::test]
+    async fn get_secret_derives_from_the_app_key_seed() {
+        let (state, _guard) = state().await;
+        let seed = hex::decode("1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b")
+            .unwrap();
+        let state = state.with_app_key_seed(seed);
+        let handler = || V1RpcHandler::new(state.clone());
+
+        let response = handler()
+            .get_secret(get_secret_request("storage-encryption", 32))
+            .await
+            .unwrap();
+        assert_eq!(
+            hex::encode(&response.secret),
+            "2ac0df1b075d893f10ce39795cfb67230716d7721e9b1f4302a14b3b981254af"
+        );
+        assert_eq!((response.root_epoch, response.app_epoch), (0, 0));
+
+        let short = handler()
+            .get_secret(get_secret_request("storage-encryption", 16))
+            .await
+            .unwrap();
+        assert_eq!(
+            hex::encode(&short.secret),
+            "cd51e1aee9e86ce39634fc39757ba320"
+        );
+
+        // A secret is never the private half of a key of the same domain.
+        for algorithm in ["secp256k1", "ed25519", "ml-dsa-65", "ml-dsa-87"] {
+            let key = handler()
+                .get_key(get_key_request("storage-encryption", algorithm))
+                .await
+                .unwrap();
+            assert_ne!(key.key, response.secret, "{algorithm}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_secret_rejects_a_length_out_of_range() {
+        let (state, _guard) = state().await;
+        let state = state.with_app_key_seed(vec![0x5e; 32]);
+        for length in [0, 15, 65] {
+            let err = V1RpcHandler::new(state.clone())
+                .get_secret(get_secret_request("storage-encryption", length))
+                .await
+                .unwrap_err();
+            assert_eq!(ra_rpc::code_of(&err), None, "a bad length is a 400");
+            assert!(format!("{err:#}").contains("between 16 and 64"), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_secret_selects_the_epochs() {
+        let (state, _guard) = state().await;
+        let state = state.with_app_key_seed(vec![0x5e; 32]);
+        let handler = || V1RpcHandler::new(state.clone());
+        let request = |root_epoch, app_epoch| GetSecretRequest {
+            root_epoch,
+            app_epoch,
+            ..get_secret_request("storage-encryption", 32)
+        };
+
+        let current = handler().get_secret(request(None, None)).await.unwrap();
+        assert_eq!(
+            handler()
+                .get_secret(request(Some(0), Some(0)))
+                .await
+                .unwrap()
+                .secret,
+            current.secret
+        );
+        assert!(handler().get_secret(request(Some(1), None)).await.is_err());
+        assert!(handler().get_secret(request(None, Some(1))).await.is_err());
     }
 
     /// Older epochs come from the KMS once and are then served from memory;
@@ -944,6 +1092,7 @@ mod tests {
             &[
                 "IssueCert",
                 "GetKey",
+                "GetSecret",
                 "Attest",
                 "AttestGpu",
                 "Info",

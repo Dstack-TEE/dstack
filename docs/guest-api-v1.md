@@ -104,10 +104,11 @@ returns JSON.
 | 404 | `{"error": "Service not found: <Method>"}` | The surface is mounted; it has no such method |
 | 400 | `{"error": "<message>"}` | The method ran and failed |
 | 501 | `{"error": "<message>"}` | `AttestGpu` on an image that ships no GPU attestation |
+| 501 | `{"error": "<message>"}` | `GetSecret` under a root with no app key seed |
 | other | `{"error": "<message>"}` | A handler chose the status; the message says why |
 
 A handler failure is a 400 with the error text in the body unless the handler
-chose otherwise, and `AttestGpu` is the only v1 method that does. v1 does not
+chose otherwise, and `AttestGpu` and `GetSecret` are the only v1 methods that do. v1 does not
 default, coerce, or truncate a malformed request into a well-formed one.
 
 ### Detecting an agent without v1
@@ -124,12 +125,13 @@ answer 404, so the status alone does not separate them. The body does.
 
 ## The internal surface
 
-The v1 `DstackGuest` has six methods.
+The v1 `DstackGuest` has seven methods.
 
 | Method | Purpose |
 |---|---|
 | `IssueCert` | Issue a certificate, with a freshly generated key |
 | `GetKey` | Derive an application key and return it with its signature chain |
+| `GetSecret` | Derive a symmetric secret, with no public key and no chain |
 | `Attest` | Produce a versioned attestation over caller-supplied report data |
 | `AttestGpu` | Collect GPU evidence now, against a caller-chosen nonce |
 | `Info` | Return application identity and configuration |
@@ -333,6 +335,90 @@ private-key column next to the primitives that produce it;
 through the type the handler actually serves. They describe deployed key
 material, so a diff against them is a bug in the derivation, not a stale fixture.
 
+## Secret derivation
+
+`GetSecret` returns symmetric material: an encryption key, a MAC key, or a seed
+for a KEM or another KDF. Use it, not `GetKey`, for anything that must stay
+secret. A key from `GetKey` comes with a public key and a signature chain, and
+publishing either puts the private key within reach of a quantum computer. A
+secret has neither, so there is nothing to publish by accident.
+
+### Inputs
+
+`domain` follows the rules it follows for keys: any string, flat, and
+length-prefixed in the KDF.
+
+`length` is the size of the secret in bytes, from 16 to 64. There is no default.
+
+`root_epoch` and `app_epoch` select the epochs as they do for `GetKey`, and the
+response reports the ones used. Both are always in the response, including when
+they are zero, so a caller can treat a response without them as malformed. Store
+them next to whatever the secret protects.
+Unset selectors mean the epochs the CVM booted with, and those change when a
+key rotation is followed by a restart. `dstack-key-recovery` re-derives keys
+only, so the selectors are the way back to an older epoch's secret.
+
+### The KDF
+
+```text
+salt = "dstack-guest-v1"
+IKM  = app_key_seed                     (32 bytes)
+info = LP("dstack-guest-v1-secret") || LP(domain) || LP(uint32_be(length))
+L    = length
+
+secret = HKDF-SHA256(salt, IKM, info, L)
+```
+
+`length` is part of `info` because HKDF output is a stream: without it, a
+16-byte secret would be the first half of the 32-byte one for the same domain.
+
+Secrets and keys share the salt and nothing else. Their `info` strings start
+with different length-prefixed tags, so the secret for a domain is unrelated to
+every key of that domain.
+
+### Key format v2 only
+
+The IKM is always `app_key_seed`. Where there is none, which is a KMS root epoch
+of [key format v1](app-key-epochs.md#key-formats) or a key provider other than
+the KMS, `GetSecret` fails with HTTP 501 and derives nothing. `GetKey` falls
+back to the app root secp256k1 key there. A secret must not: that key's public
+key is in every signature chain, and whoever recovers the key can recompute
+everything derived from it.
+
+The seed must be the 32 bytes the KMS sends. A seed of any other length is
+refused the same way, so a truncated seed never produces a guessable secret.
+
+An agent that predates `GetSecret` has no such method and answers 404 with
+`Service not found: GetSecret`; see
+[Detecting an agent without v1](#detecting-an-agent-without-v1).
+
+A successful `GetSecret` therefore tells the application that its keys come from
+an app key seed. It tells a relying party nothing; see
+[Telling the format of a root](app-key-epochs.md#telling-the-format-of-a-root).
+
+Deriving from the seed removes the public parent. It does not change how the
+seed reaches the guest or where the KMS keeps its root.
+
+### Test vectors
+
+Generated with an app key seed of
+
+```text
+1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b
+```
+
+| domain | length | secret |
+|---|---|---|
+| `""` | 32 | `a4b8c89fffddf0aca5b77d6d76963949a18d084f0f594f4fc5acb4104c1e03d4` |
+| `storage-encryption` | 16 | `cd51e1aee9e86ce39634fc39757ba320` |
+| `storage-encryption` | 32 | `2ac0df1b075d893f10ce39795cfb67230716d7721e9b1f4302a14b3b981254af` |
+| `storage-encryption` | 64 | `4e20f5ac13fd94a38e85fc37cfba837be4eebb4e7e890751ad10df1f86f6a387c4d8690a095d3e03dae4cec4159e4253a508f468ff81855879f7d3efd8611911` |
+| `a/b/c` | 32 | `6f46a957751c047fc7a2cfa647a30258dfe4a3be8f5e7162a409d02e12ec4aae` |
+| `k\0:ey` | 32 | `02b7764dc9b8ddaf899bb09d826554f14b197fd152cfef36605af101301da64c` |
+
+The same vectors are asserted in `dstack/ra-tls/src/api_v1.rs`. They were also
+recomputed with an independent HKDF implementation.
+
 ## The signature chain
 
 `GetKey` returns a two-element `signature_chain` alongside the key.
@@ -357,6 +443,8 @@ quantum computer can recover an Ed25519 or secp256k1 private key from its public
 the chain exposes the app root public key as well. Under
 [key format v1](./app-key-epochs.md#key-formats) every key of the app derives from
 that root key; under v2 only the published key itself is at risk.
+For material that only ever needs to be secret, use
+[`GetSecret`](#secret-derivation) instead: it has no public key to publish.
 
 ### Link 0: the key claim
 
@@ -704,6 +792,8 @@ which is the authoritative description.
 | `report_data` longer than 64 bytes | Error |
 | `nonce` not exactly 32 bytes | Error naming the required length |
 | GPU attestation unavailable in this image | HTTP 501; `AttestGpu` has nothing to collect |
+| Secret `length` outside 16 to 64 | Error naming the range |
+| `GetSecret` under a root with no 32-byte app key seed | HTTP 501; nothing is derived |
 | `not_before` not earlier than `not_after` | Error |
 | Unknown method on a mounted surface | HTTP 404, `Service not found: <Method>` |
 | `/v1/...` on an agent that predates v1 | HTTP 404, no such mount |
@@ -717,6 +807,9 @@ not of the call: the request is well-formed, and no other request would succeed
 either. A client that reads 400 there retries with different arguments forever;
 one that reads 501 stops and falls back to whatever it does without a GPU. A
 malformed nonce is still the caller's fault and still a 400.
+
+The `GetSecret` row is a 501 for the same reason. The root has no app key seed
+whatever the caller asks for, so the caller should stop and not retry.
 
 ## Migration from the unversioned API
 
@@ -774,6 +867,7 @@ For readers porting from the unversioned API.
 | `GetKeyArgs.path` + `.purpose` | `GetKeyRequest.domain` | Merged; both KDF inputs now |
 | `GetKeyArgs.algorithm` (defaulted) | `GetKeyRequest.algorithm` | Required; no `k256` alias |
 | — | `GetKeyResponse.public_key` | Added |
+| — | `GetSecret` | Added; symmetric secrets, served under key format v2 only |
 | `GetQuote` | `Attest` | TDX-only channel subsumed |
 | `AppInfo.tcb_info` | — | Measurements are typed fields; the rest belongs to `Attest` |
 | `AppInfo.app_cert` | — | Dashboard artifact |
