@@ -316,7 +316,6 @@ wait-timeout = "0.2"
 which = "7.0.2"
 smallvec = "1.14.0"
 cmd_lib = "1.9.5"
-yaml-rust2 = "0.10.4"
 
 scopeguard = "1.2.0"
 tar = "0.4"

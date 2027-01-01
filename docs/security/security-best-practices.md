@@ -66,7 +66,7 @@ You only need to add the `APP_LAUNCH_TOKEN` environment variable to enable LAUNC
 
 ## Security semantics must not depend on `pre_launch_script` running first
 
-`pre_launch_script` runs from `app-compose.service`, which is ordered `After=docker.service`. Docker restores containers when the daemon starts, so on a reboot your application can already be running by the time the prelaunch script executes:
+`pre_launch_script` runs from `app-compose.service`, which is ordered `After=docker.service`. From guest OS 0.6.9, the guest keeps the app's compose containers stopped until that service starts them, but this is best effort: if it fails, the guest logs a warning and boots on. It also does not cover containers that the app creates outside its compose file. On older images, Docker restores containers when the daemon starts, so on a reboot your application can already be running by the time the prelaunch script executes:
 
 - **`restart: always`** — Docker restarts the container whenever the daemon starts, even if it was stopped cleanly beforehand. Every reboot takes this path. This is the restart policy used in several dstack examples.
 - **`restart: unless-stopped`** — a clean shutdown runs the `ExecStop` of `app-compose.service`, which stops the containers, so Docker does not restore them. But an unclean stop (host reset, guest crash, power loss) leaves them in the running state and Docker restores them on the next boot. The host decides when to reset a CVM, so it can force this path at will.
