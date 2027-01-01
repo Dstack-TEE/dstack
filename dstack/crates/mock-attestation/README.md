@@ -53,8 +53,8 @@ defaults to TDX:
 Valid values mirror the supported attestation modes: `dstack-tdx`,
 `dstack-gcp-tdx`, `dstack-amd-sev-snp`, `dstack-nitro-enclave`, and
 `dstack-aws-nitro-tpm`. The simulator exposes
-the production guest ABI for the selected platform (TSM configfs, vTPM, or an
-NSM CUSE character device); attester libraries contain no mock HTTP or
+the production guest ABI for the selected platform (TSM configfs, TDX
+guest device, vTPM, or an NSM CUSE character device); attester libraries contain no mock HTTP or
 environment-variable path. The guest only reads the
 seed from `.tee-simulator.json`; it never writes credentials or roots back into
 `/dstack/.host-shared`. CI retains the generated public roots and mounts them
