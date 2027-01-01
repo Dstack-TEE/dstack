@@ -152,4 +152,24 @@ node_timeout = "10m"
 EOF
 
 echo "Configuration file generated: $CONFIG_PATH"
+
+# Path MTU discovery depends on ICMP errors that some paths, such as nested
+# tunnels, never deliver. Large packets then vanish and the TLS handshake hangs.
+# 1 lets TCP lower its segment size once it detects such a black hole (RFC 4821).
+# The setting is per network namespace, so it must be set where the gateway runs.
+enable_mtu_probing() {
+    local knob=/proc/sys/net/ipv4/tcp_mtu_probing
+    local current
+    current=$(cat "$knob" 2>/dev/null) || current=""
+    # Keep a value the operator has already chosen.
+    if [ -n "$current" ] && [ "$current" != "0" ]; then
+        echo "TCP MTU probing already enabled: $current"
+    elif { echo 1 >"$knob"; } 2>/dev/null; then
+        echo "TCP MTU probing enabled"
+    else
+        echo "WARNING: cannot set net.ipv4.tcp_mtu_probing=1, set it on the host; clients behind a path MTU black hole may fail to connect" >&2
+    fi
+}
+enable_mtu_probing
+
 exec "$@"
