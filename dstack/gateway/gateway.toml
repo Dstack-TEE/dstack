@@ -168,9 +168,10 @@ backoff_max = "30s"
 [core.proxy.timeouts]
 # Timeout for establishing a connection to the target app.
 connect = "5s"
-# TLS-termination handshake timeout or SNI extraction timeout. Linux takes 3 to
-# 10 seconds to detect a path MTU black hole and retransmit in smaller segments;
-# a shorter limit closes the connection before either side can recover.
+# TLS-termination handshake timeout or SNI extraction timeout, applied to each
+# separately. Recovery from a path MTU black hole took 3 to 9 seconds in tests
+# with round trips up to 250 ms, and can take longer on slower paths. A limit
+# shorter than the recovery closes the connection first.
 handshake = "15s"
 
 # Timeout for top n hosts selection
