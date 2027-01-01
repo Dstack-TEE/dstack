@@ -482,20 +482,115 @@ test_accel_status() {
     python3 -c "import sys,json; a=json.loads(sys.argv[1]); sys.exit(0 if a.get('ktls_offload_failed',0) == 0 else 1)" "$accel"
 }
 
+# --- path MTU black hole ----------------------------------------------------
+#
+#   mtu-client ns -- mtu-router ns -- this ns (the gateway)
+#
+# The router silently drops packets over 1200 bytes coming from the gateway.
+
+GW_ADDR=192.0.2.1
+
+run_entrypoint() {
+  # Settings the entrypoint insists on; only its effect on the namespace matters.
+  ADMIN_API_TOKEN="$ADMIN_TOKEN" NODE_ID=0 "$HERE/entrypoint.sh" true
+}
+
+setup_black_hole() {
+  ip netns add mtu-router && ip netns add mtu-client || return 1
+  ip link add gw0 type veth peer name rgw0 netns mtu-router || return 1
+  ip -n mtu-router link add rcl0 type veth peer name cl0 netns mtu-client || return 1
+  ip addr add "$GW_ADDR/24" dev gw0
+  ip -n mtu-router addr add 192.0.2.254/24 dev rgw0
+  ip -n mtu-router addr add 198.51.100.254/24 dev rcl0
+  ip -n mtu-client addr add 198.51.100.1/24 dev cl0
+  ip link set gw0 up
+  ip -n mtu-router link set rgw0 up
+  ip -n mtu-router link set rcl0 up
+  ip -n mtu-client link set cl0 up
+  ip route add 198.51.100.0/24 via 192.0.2.254
+  ip -n mtu-client route add default via 198.51.100.254
+  ip netns exec mtu-router sysctl -qw net.ipv4.ip_forward=1
+  # Offloads hand the router packets larger than any that would be on the wire.
+  ethtool -K gw0 tso off gso off gro off >/dev/null
+  ip netns exec mtu-client ethtool -K cl0 tso off gso off gro off >/dev/null
+  ip netns exec mtu-router ethtool -K rgw0 gro off >/dev/null
+  ip netns exec mtu-router ethtool -K rcl0 gro off >/dev/null
+}
+
+drop_large_packets() {
+  ip netns exec mtu-router nft -f - <<'EOF'
+table ip mtu {
+  chain forward {
+    type filter hook forward priority 0;
+    meta l4proto icmp drop
+    iifname "rgw0" meta length > 1200 drop
+  }
+}
+EOF
+}
+
+client_fetch() {
+  local sni="$1" timeout="$2" start
+  start=$(date +%s%N)
+  ip netns exec mtu-client python3 "$PROXY_DIR/probe.py" fetch --host "$GW_ADDR" \
+    --port "$PROXY_PORT" --sni "$sni" --size 65536 --timeout "$timeout"
+  local rc=$?
+  echo "rc=$rc after $((($(date +%s%N) - start) / 1000000)) ms"
+  return $rc
+}
+client_stalls() { ! client_fetch "$@"; }
+
+entrypoint_with_read_only_sysctl() {
+  unshare -m sh -c 'mount --bind /proc/sys /proc/sys &&
+    mount -o remount,ro,bind /proc/sys && exec "$@"' sh \
+    env ADMIN_API_TOKEN="$ADMIN_TOKEN" NODE_ID=0 "$HERE/entrypoint.sh" echo started \
+    >"$WORK/logs/entrypoint-ro.log" 2>&1
+  grep -q "cannot set net.ipv4.tcp_mtu_probing" "$WORK/logs/entrypoint-ro.log" &&
+    grep -qx started "$WORK/logs/entrypoint-ro.log"
+}
+
+test_mtu_black_hole() {
+  group "a path that silently drops large packets"
+  setup_black_hole || { say "cannot build the test network"; exit 1; }
+  sysctl -qw net.ipv4.tcp_mtu_probing=0
+  start_gateway "mtu" splice=off ktls=off listen_addr=0.0.0.0 || { FAIL=$((FAIL+1)); return; }
+
+  check "healthy path / terminate" client_fetch "$SNI_TERMINATE" 2
+  check "healthy path / passthrough" client_fetch "$SNI_PASSTHROUGH" 2
+  check "a read-only sysctl does not stop the gateway" entrypoint_with_read_only_sysctl
+
+  drop_large_packets || { say "cannot install the packet filter"; exit 1; }
+  # Without the sysctl these must fail, or the path is not a black hole.
+  check "without MTU probing / terminate stalls" client_stalls "$SNI_TERMINATE" 12
+  check "without MTU probing / passthrough stalls" client_stalls "$SNI_PASSTHROUGH" 12
+
+  check "the entrypoint enables MTU probing" run_entrypoint
+  check "with MTU probing / terminate recovers" client_fetch "$SNI_TERMINATE" 20
+  check "with MTU probing / passthrough recovers" client_fetch "$SNI_PASSTHROUGH" 20
+
+  ip netns exec mtu-router nft delete table ip mtu
+  check "healthy path with MTU probing / terminate" client_fetch "$SNI_TERMINATE" 2
+  check "healthy path with MTU probing / passthrough" client_fetch "$SNI_PASSTHROUGH" 2
+}
+
 # --- run --------------------------------------------------------------------
 
 setup
 say "gateway:  $GATEWAY_BIN"
 say "work dir: $WORK"
 
-test_data_path
-test_half_close
-test_close_notify
-test_idle_timeout
-test_ktls_engages
-test_capability_fallbacks
-test_runtime_modes
-test_accel_status
+if [ "${GWTEST_MTU_BLACK_HOLE:-0}" = 1 ]; then
+  test_mtu_black_hole
+else
+  test_data_path
+  test_half_close
+  test_close_notify
+  test_idle_timeout
+  test_ktls_engages
+  test_capability_fallbacks
+  test_runtime_modes
+  test_accel_status
+fi
 
 printf '\n\033[1m%d passed, %d failed, %d skipped\033[0m\n' "$PASS" "$FAIL" "$SKIP"
 if [ $FAIL -gt 0 ]; then

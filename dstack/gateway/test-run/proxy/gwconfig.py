@@ -17,6 +17,7 @@ Usage: gwconfig.py DIR [key=value ...]
   idle=<duration>         timeouts.idle
   data_timeout=true|false timeouts.data_timeout_enabled
   workers=<n>
+  listen_addr=<ip>        address the proxy listens on
 """
 
 import sys
@@ -80,7 +81,7 @@ interface = "{o["wg_iface"]}"
 endpoint = "10.90.0.1:{o["wg_port"]}"
 [core.proxy]
 insecure_localhost_backend = true
-listen_addr = "127.0.0.1"
+listen_addr = "{o.get("listen_addr", "127.0.0.1")}"
 listen_port = {o["proxy_port"]}
 workers = {o.get("workers", "2")}
 max_connections_per_app = 0

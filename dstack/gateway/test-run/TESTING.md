@@ -11,7 +11,7 @@ needs root on the machine running them, and none of them leaves anything behind.
 | --- | --- | --- |
 | `e2e/` | certbot, ACME, DNS-01 and `dns-persist-01` | `e2e/run-e2e.sh` |
 | `cluster/` | WaveKV replication, node identity, partition recovery, admin RPCs | `cluster/run-cluster-tests.sh` |
-| `proxy-e2e/` | the proxy data path: splice, kTLS, half-close, idle reaping | `proxy-e2e/run-proxy-tests.sh` |
+| `proxy-e2e/` | the proxy data path: splice, kTLS, half-close, idle reaping, path MTU black holes | `proxy-e2e/run-proxy-tests.sh` |
 
 Each has a `--skip-build` flag that reuses the `dstack-gateway` binary already
 staged next to its compose file, and a `down` subcommand that tears everything
