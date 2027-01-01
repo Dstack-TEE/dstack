@@ -711,6 +711,23 @@ sysctl -w net.netfilter.nf_conntrack_max=524288
 
 **Sizing rule of thumb:** Set `nf_conntrack_max` to at least 4× your target concurrent connection count (each connection may use 2-3 conntrack entries across NAT/bridge layers).
 
+### TLS handshake hangs for clients behind a VPN or tunnel
+
+If a path drops large packets and also loses the ICMP "fragmentation needed"
+errors, TCP never learns the smaller MTU and the TLS handshake stalls. Linux can
+detect this and lower its segment size, but `net.ipv4.tcp_mtu_probing` is off by
+default.
+
+The gateway container turns it on for the network namespace it runs in. Set it on
+the host yourself when the host's TCP stack faces the client: the gateway runs
+directly on the host, sits behind a TCP proxy there, or its CVM uses user-mode
+networking.
+
+```bash
+echo "net.ipv4.tcp_mtu_probing = 1" | sudo tee /etc/sysctl.d/99-dstack-mtu-probing.conf
+sudo sysctl -p /etc/sysctl.d/99-dstack-mtu-probing.conf
+```
+
 ### Error: Operation not permitted when building guest image
 
 Ubuntu 23.10+ restricts unprivileged user namespaces:

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Two containers from one image. The suite restarts the gateway ~25 times with a
+# Three containers from one image. The suite restarts the gateway ~25 times with a
 # different config each round; that loop stays inside a container rather than
 # being handed to compose, which would turn every arm into a container create.
 
@@ -65,3 +65,15 @@ services:
       - WORK=/work/notls
       - KEEP_LOGS=1
       - GWTEST_ULP_UNAVAILABLE=1
+
+  # Same image, only the path MTU black hole arm. Privileged like the deployed
+  # gateway: the entrypoint writes a sysctl, and the arm builds a client and a
+  # router in network namespaces of their own.
+  proxy-tests-mtu:
+    <<: *suite
+    privileged: true
+    environment:
+      - DSTACK_AGENT_ADDRESS=unix:/var/run/dstack/dstack.sock
+      - WORK=/work/mtu
+      - KEEP_LOGS=1
+      - GWTEST_MTU_BLACK_HOLE=1

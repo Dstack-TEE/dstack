@@ -32,6 +32,7 @@ esac
 # build context.
 "$TEST_RUN_DIR/build-gateway-image.sh" "$SCRIPT_DIR" $SKIP_BUILD >/dev/null
 cp "$TEST_RUN_DIR/test_proxy.sh" "$SCRIPT_DIR/test_proxy.sh"
+cp "$TEST_RUN_DIR/../dstack-app/builder/entrypoint.sh" "$SCRIPT_DIR/entrypoint.sh"
 rm -rf "$SCRIPT_DIR/proxy" && cp -r "$TEST_RUN_DIR/proxy" "$SCRIPT_DIR/proxy"
 
 # Two runs share one compose project, one set of container names and one work
@@ -117,10 +118,14 @@ echo "[INFO] running the no-TLS-ULP arm" >&2
 NOTLS_RC=0
 compose run --rm proxy-tests-notls || NOTLS_RC=$?
 
+echo "[INFO] running the path MTU black hole arm" >&2
+MTU_RC=0
+compose run --rm proxy-tests-mtu || MTU_RC=$?
+
 # Readable by the host: the suite runs as root in the container and writes into
 # the bind-mounted work directory, so CI cannot collect what it cannot open.
 docker run --rm -v "$SCRIPT_DIR/run:/r" alpine:latest \
     chmod -R a+rX /r >/dev/null 2>&1 || true
 
-echo "[INFO] proxy-tests exit=$MAIN_RC  proxy-tests-notls exit=$NOTLS_RC" >&2
-[ "$MAIN_RC" -eq 0 ] && [ "$NOTLS_RC" -eq 0 ]
+echo "[INFO] proxy-tests exit=$MAIN_RC  proxy-tests-notls exit=$NOTLS_RC  proxy-tests-mtu exit=$MTU_RC" >&2
+[ "$MAIN_RC" -eq 0 ] && [ "$NOTLS_RC" -eq 0 ] && [ "$MTU_RC" -eq 0 ]
