@@ -65,6 +65,13 @@ ln -sfn nvidia-container-runtime-hook "$STAGE/usr/bin/nvidia-container-toolkit"
 install -Dm0644 "$ROOT/os/common/nvidia-container-toolkit/config.toml" \
   "$STAGE/etc/nvidia-container-runtime/config.toml"
 
+# Replaces the binaries of Debian's containerd package, whose 1.7 series is end
+# of life; docker.io depends on the package and its systemd unit is still used.
+containerd="$BUILD_DIR/downloads/containerd-$CONTAINERD_VERSION.tar.gz"
+fetch_sha256 "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-$CONTAINERD_VERSION-linux-amd64.tar.gz" "$CONTAINERD_SHA256" "$containerd"
+tar -C "$STAGE/usr" --no-same-owner -xzf "$containerd" \
+  bin/containerd bin/containerd-shim-runc-v2 bin/ctr
+
 nerd="$BUILD_DIR/downloads/nerdctl-$NERDCTL_VERSION.tar.gz"
 fetch_sha256 "https://github.com/containerd/nerdctl/releases/download/v$NERDCTL_VERSION/nerdctl-$NERDCTL_VERSION-linux-amd64.tar.gz" "$NERDCTL_SHA256" "$nerd"
 tar -xOf "$nerd" nerdctl > "$STAGE/usr/bin/nerdctl"; chmod 0755 "$STAGE/usr/bin/nerdctl"

@@ -70,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The instance ID is stable with `key_provider: none`.** The VMM stores the
   seed on the first launch and the guest keeps it, instead of picking a new one
   on every boot.
+- **The guest OS ships containerd 2.3 LTS** instead of Debian's 1.7, which is
+  end of life. Images pulled by the `nerdctl-compose` runner unpack up to 8
+  layers at a time; `docker pull` still unpacks one by one.
 
 ## [0.6.8] - 2026-12-10
 
