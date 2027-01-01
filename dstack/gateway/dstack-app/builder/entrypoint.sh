@@ -120,7 +120,7 @@ inbound_pp_enabled = ${INBOUND_PP_ENABLED:-false}
 
 [core.proxy.timeouts]
 connect = "${TIMEOUT_CONNECT:-5s}"
-handshake = "${TIMEOUT_HANDSHAKE:-5s}"
+handshake = "${TIMEOUT_HANDSHAKE:-15s}"
 cache_top_n = "${TIMEOUT_CACHE_TOP_N:-30s}"
 handshake_stale = "${TIMEOUT_HANDSHAKE_STALE:-30m}"
 dns_resolve = "${TIMEOUT_DNS_RESOLVE:-5s}"
