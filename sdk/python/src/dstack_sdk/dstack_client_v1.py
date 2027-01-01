@@ -26,7 +26,9 @@ from typing import Optional
 
 from pydantic import BaseModel
 from pydantic import BeforeValidator
+from pydantic import Field
 from pydantic import PlainSerializer
+from pydantic import ValidationError
 
 from .dstack_client_v0 import AsyncBaseClient
 from .dstack_client_v0 import BaseClient
@@ -112,6 +114,19 @@ class GetKeyResponseV1(BaseModel):
     # KMS root key epoch the key was derived from.
     root_epoch: _Uint32 = 0
     app_epoch: _Uint32 = 0
+
+
+class GetSecretResponseV1(BaseModel):
+    # As many bytes as were asked for. There is no public key and no chain.
+    # Left out of repr(), so printing or logging the response does not
+    # disclose it.
+    secret: HexBytes = Field(repr=False)
+    # KMS root and application key epochs the secret was derived from. Store
+    # them next to whatever the secret protects. Both are required, zero
+    # included: every agent that serves GetSecret names them, unlike GetKey,
+    # which also has to read agents older than the epoch fields.
+    root_epoch: _Uint32
+    app_epoch: _Uint32
 
 
 class GpuEvidenceBundleV1(BaseModel):
@@ -288,6 +303,73 @@ class AsyncDstackClientV1(AsyncBaseClient):
             raise ValueError("GetKey returned different epochs than requested")
         return response
 
+    async def get_secret(
+        self,
+        domain: str,
+        length: int,
+        root_epoch: Optional[int] = None,
+        app_epoch: Optional[int] = None,
+    ) -> GetSecretResponseV1:
+        """Derive a symmetric secret from ``(domain, length)``.
+
+        Use this, not ``get_key``, for material that must stay secret: it has
+        no public key and no signature chain to publish by accident. ``length``
+        is in bytes, from 16 to 64, and a shorter secret is not the beginning
+        of a longer one. The secret for a domain is unrelated to every key of
+        that domain.
+
+        The agent serves secrets only under a KMS root epoch of key format v2.
+        Under any other root the call fails with HTTP 501, and retrying does
+        not help. An agent that predates the method answers HTTP 404,
+        ``Service not found: GetSecret``.
+
+        The response reports the epochs used. Store them next to whatever the
+        secret protects and pass them back to reach it after a key rotation.
+        """
+        if type(length) is not int or not 16 <= length <= 64:
+            raise ValueError("length must be between 16 and 64 bytes")
+        data: Dict[str, Any] = {"domain": domain, "length": length}
+        if root_epoch is not None:
+            if type(root_epoch) is not int or not 0 <= root_epoch <= 0xFFFFFFFF:
+                raise ValueError("root_epoch must be a uint32")
+            data["root_epoch"] = root_epoch
+        if app_epoch is not None:
+            if type(app_epoch) is not int or not 0 <= app_epoch <= 0xFFFFFFFF:
+                raise ValueError("app_epoch must be a uint32")
+            data["app_epoch"] = app_epoch
+        result = await self._send_rpc_request("GetSecret", data)
+        if not isinstance(result, dict):
+            raise ValueError("malformed GetSecret response: expected a JSON object")
+        # Unlike GetKey, no agent that serves GetSecret omits the epochs: both
+        # are always on the wire, zero included.
+        for field in ("root_epoch", "app_epoch"):
+            if result.get(field) is None:
+                raise ValueError(f"GetSecret response names no {field}")
+        # pydantic repeats the rejected input in its message, and here the input
+        # holds the secret. Name the fields and nothing else, and raise outside
+        # the handler so pydantic's error is not chained to this one.
+        malformed: Optional[List[str]] = None
+        try:
+            response = GetSecretResponseV1(**result)
+        except ValidationError as error:
+            malformed = sorted(
+                {
+                    ".".join(str(part) for part in detail["loc"])
+                    for detail in error.errors(
+                        include_url=False, include_context=False, include_input=False
+                    )
+                }
+            )
+        if malformed is not None:
+            raise ValueError(f"malformed GetSecret response: {', '.join(malformed)}")
+        if (root_epoch is not None and response.root_epoch != root_epoch) or (
+            app_epoch is not None and response.app_epoch != app_epoch
+        ):
+            raise ValueError("GetSecret returned different epochs than requested")
+        if len(response.secret) != length:
+            raise ValueError("GetSecret returned a secret of the wrong length")
+        return response
+
     async def attest(
         self,
         report_data: bytes,
@@ -394,6 +476,17 @@ class DstackClientV1(BaseClient):
         app_epoch: Optional[int] = None,
     ) -> GetKeyResponseV1:
         """Derive an application key from ``(domain, algorithm)``."""
+        raise NotImplementedError
+
+    @call_async
+    def get_secret(
+        self,
+        domain: str,
+        length: int,
+        root_epoch: Optional[int] = None,
+        app_epoch: Optional[int] = None,
+    ) -> GetSecretResponseV1:
+        """Derive a symmetric secret from ``(domain, length)``."""
         raise NotImplementedError
 
     @call_async

@@ -52,7 +52,7 @@ it does not translate between them.
 
 | Client | Paths | Status |
 |---|---|---|
-| `DstackClient` (= `DstackClientV1`) | `/v1/<Method>` | **Current, and the default.** Six methods: `IssueCert`, `GetKey`, `Attest`, `AttestGpu`, `Info`, `Version` |
+| `DstackClient` (= `DstackClientV1`) | `/v1/<Method>` | **Current, and the default.** Seven methods: `IssueCert`, `GetKey`, `GetSecret`, `Attest`, `AttestGpu`, `Info`, `Version` |
 | `DstackClientV0` | `/GetKey`, equivalently `/v0/GetKey` | Retiring. Frozen at v0.5.11, served unchanged for pre-0.6 clients, never extended |
 
 ```go
@@ -567,6 +567,30 @@ key, err := client.GetKey(ctx, "backup-signing", "secp256k1")
 - Application signing keys
 - Encryption key seeds
 - Any scenario requiring consistent, reproducible keys
+
+#### `GetSecret(ctx context.Context, domain string, length uint32) (*GetSecretV1Response, error)`
+
+Derives a symmetric secret of `length` bytes (16 to 64) for `domain`. Use it,
+not `GetKey`, for anything that must stay secret: it has no public key and no
+signature chain to publish by accident. A shorter secret is not the beginning
+of a longer one, and the secret for a domain is unrelated to every key of that
+domain.
+
+**Returns:** `Secret`, and the `RootEpoch` and `AppEpoch` it was derived from.
+Store the epochs next to whatever the secret protects, and use
+`GetSecretAtEpochs` to reach it again after a key rotation.
+
+```go
+wrap, err := client.GetSecret(ctx, "storage-encryption", 32)
+```
+
+The agent serves secrets only under a KMS root epoch of key format v2. Under any
+other root the call fails with HTTP 501, and retrying does not help. An agent
+that predates the method answers HTTP 404, `Service not found: GetSecret`.
+
+A response always names both epochs, zero included, and the client rejects one
+that does not. Formatting the response with `fmt`, or passing it to `log/slog`,
+prints the length of the secret, never its bytes.
 
 #### `Attest(ctx context.Context, reportData []byte, includeBoottimeGpuEvidence bool) (*AttestV1Response, error)`
 

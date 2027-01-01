@@ -47,8 +47,22 @@ function httpError(statusCode: number, body: string): Error {
   return new Error(`HTTP ${statusCode}: ${serverErrorText(body)}`)
 }
 
-function parseError(body: string): Error {
+function parseError(body: string, secretResponse: boolean): Error {
+  // A body that does not parse can still be all of the answer but its last
+  // byte. Where the answer holds a secret, say how much came and not what.
+  if (secretResponse) {
+    return new Error(`failed to parse response: ${Buffer.byteLength(body)} bytes, not shown because the response holds a secret`)
+  }
   return new Error(`failed to parse response: ${truncate(body.trim())}`)
+}
+
+export interface SendRpcRequestOptions {
+  /**
+   * The successful response holds a secret, so a body that fails to parse is
+   * not quoted in the error. An error status is still reported with the
+   * server's message, which holds none.
+   */
+  secretResponse?: boolean
 }
 
 function isSuccess(statusCode: number): boolean {
@@ -64,7 +78,9 @@ export function validateTimeoutMs(timeoutMs?: number): void {
   }
 }
 
-export function send_rpc_request<T = any>(endpoint: string, path: string, payload: string, timeoutMs = 30_000): Promise<T> {
+export function send_rpc_request<T = any>(
+  endpoint: string, path: string, payload: string, timeoutMs = 30_000, options: SendRpcRequestOptions = {},
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const abortController = new AbortController()
     let isCompleted = false
@@ -94,7 +110,7 @@ export function send_rpc_request<T = any>(endpoint: string, path: string, payloa
       try {
         safeResolve(JSON.parse(body) as T)
       } catch (error) {
-        safeReject(parseError(body))
+        safeReject(parseError(body, options.secretResponse === true))
       }
     }
 

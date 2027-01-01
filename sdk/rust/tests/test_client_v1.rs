@@ -5,7 +5,9 @@
 //! `DstackClientV1` against the guest-agent simulator.
 
 use dstack_sdk::dstack_client_v0::GetKeyConfig as GetKeyConfigV0;
-use dstack_sdk::dstack_client_v1::{DstackClientV1, GetKeyConfig, IssueCertConfig};
+use dstack_sdk::dstack_client_v1::{
+    DstackClientV1, GetKeyConfig, GetSecretConfig, IssueCertConfig,
+};
 
 fn client() -> DstackClientV1 {
     DstackClientV1::new(None)
@@ -278,6 +280,195 @@ async fn v1_keys_differ_from_v0_keys_for_the_same_name() {
         .await
         .unwrap();
     assert_ne!(v1.key, hex::decode(&v0.key).unwrap());
+}
+
+/// The simulator's keys come from no KMS, so it has no app key seed and must
+/// refuse a secret. 501 tells a caller to stop, where a 400 would mean "fix the
+/// request".
+#[tokio::test]
+async fn get_secret_is_refused_without_an_app_key_seed() {
+    let err = client()
+        .get_secret(
+            GetSecretConfig::builder()
+                .domain("storage-encryption")
+                .length(32)
+                .build(),
+        )
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.starts_with("HTTP 501: "), "{message}");
+    assert!(message.contains("key format v2"), "{message}");
+}
+
+/// The second simulator has an app key seed, the root the vectors in
+/// `docs/guest-api-v1.md` were generated from, so a real agent has to answer
+/// with exactly those bytes, in the encoding this client decodes.
+#[tokio::test]
+async fn get_secret_derives_the_committed_vectors() {
+    let endpoint = std::env::var("DSTACK_SIMULATOR_V2_ENDPOINT")
+        .expect("DSTACK_SIMULATOR_V2_ENDPOINT must point at the simulator with an app key seed");
+    let client = DstackClientV1::new(Some(&endpoint));
+    for (length, expected) in [
+        (
+            32,
+            "2ac0df1b075d893f10ce39795cfb67230716d7721e9b1f4302a14b3b981254af",
+        ),
+        (16, "cd51e1aee9e86ce39634fc39757ba320"),
+    ] {
+        let response = client
+            .get_secret(
+                GetSecretConfig::builder()
+                    .domain("storage-encryption")
+                    .length(length)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hex::encode(&response.secret), expected);
+        assert_eq!((response.root_epoch, response.app_epoch), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn get_secret_rejects_a_length_out_of_range_before_the_round_trip() {
+    // No agent listens here: the check must fail first.
+    let client = DstackClientV1::new(Some("http://127.0.0.1:1"));
+    for length in [0, 15, 65] {
+        let err = client
+            .get_secret(
+                GetSecretConfig::builder()
+                    .domain("d")
+                    .length(length)
+                    .build(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("length must be between 16 and 64 bytes, got {length}")
+        );
+    }
+}
+
+/// A fake agent that answers every request with `body`, whatever was asked.
+fn agent_answering(body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    endpoint
+}
+
+fn secret_request(length: u32, root: Option<u32>, app: Option<u32>) -> GetSecretConfig {
+    GetSecretConfig::builder()
+        .domain("d")
+        .length(length)
+        .maybe_root_epoch(root)
+        .maybe_app_epoch(app)
+        .build()
+}
+
+/// A stub agent stands in for one with an app key seed: it answers every
+/// request with a 32-byte secret under root epoch 1 and app epoch 2.
+#[tokio::test]
+async fn get_secret_checks_the_epochs_and_the_length_of_the_answer() {
+    let endpoint = agent_answering(format!(
+        r#"{{"secret":"{}","root_epoch":1,"app_epoch":2}}"#,
+        "aa".repeat(32)
+    ));
+    let client = DstackClientV1::new(Some(&endpoint));
+    let request = secret_request;
+
+    let secret = client
+        .get_secret(request(32, Some(1), Some(2)))
+        .await
+        .unwrap();
+    assert_eq!(secret.secret, vec![0xaa; 32]);
+    assert_eq!((secret.root_epoch, secret.app_epoch), (1, 2));
+
+    for (root, app) in [(Some(0), None), (None, Some(1))] {
+        let err = client.get_secret(request(32, root, app)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("different epochs than requested"),
+            "{err:#}"
+        );
+    }
+    let err = client
+        .get_secret(request(16, None, None))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("wrong length"), "{err:#}");
+
+    // `Debug` names the length and never the bytes: 0xaa is 170.
+    let debug = format!("{secret:?}");
+    assert!(debug.contains("<32 bytes redacted>"), "{debug}");
+    assert!(!debug.contains("170") && !debug.contains("aa"), "{debug}");
+}
+
+/// Both epochs are part of every `GetSecret` answer, zero included. A response
+/// without one is refused even when the caller named no epoch, and the error
+/// does not repeat the secret.
+#[tokio::test]
+async fn get_secret_needs_both_epochs_in_the_answer() {
+    let secret = "ab".repeat(32);
+    for (epochs, missing) in [
+        ("", "root_epoch"),
+        (r#","app_epoch":0"#, "root_epoch"),
+        (r#","root_epoch":0"#, "app_epoch"),
+        (r#","root_epoch":null,"app_epoch":0"#, "root_epoch"),
+    ] {
+        let endpoint = agent_answering(format!(r#"{{"secret":"{secret}"{epochs}}}"#));
+        let client = DstackClientV1::new(Some(&endpoint));
+        for (root, app) in [(None, None), (Some(0), Some(0))] {
+            let err = client
+                .get_secret(secret_request(32, root, app))
+                .await
+                .unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains(&format!("names no {missing}")),
+                "{epochs}: {message}"
+            );
+            assert!(!message.contains(&secret), "{message}");
+        }
+    }
+}
+
+/// Epoch zero is a value: an answer that names it explicitly is accepted, with
+/// and without a request for it.
+#[tokio::test]
+async fn get_secret_accepts_an_explicit_epoch_zero() {
+    let endpoint = agent_answering(format!(
+        r#"{{"secret":"{}","root_epoch":0,"app_epoch":0}}"#,
+        "ab".repeat(32)
+    ));
+    let client = DstackClientV1::new(Some(&endpoint));
+    for (root, app) in [(None, None), (Some(0), Some(0)), (Some(0), None)] {
+        let secret = client
+            .get_secret(secret_request(32, root, app))
+            .await
+            .unwrap();
+        assert_eq!((secret.root_epoch, secret.app_epoch), (0, 0));
+    }
+    let err = client
+        .get_secret(secret_request(32, Some(1), None))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("different epochs than requested"),
+        "{err:#}"
+    );
 }
 
 #[tokio::test]

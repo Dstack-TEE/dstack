@@ -8,7 +8,8 @@
 // (/var/run/dstack.sock), selected by URL path, and this package mirrors both:
 //
 //   - [DstackClient] (an alias for [DstackClientV1]) speaks /v1/<Method> and is
-//     the current API: IssueCert, GetKey, Attest, AttestGpu, Info, and Version.
+//     the current API: IssueCert, GetKey, GetSecret, Attest, AttestGpu, Info,
+//     and Version.
 //   - [DstackClientV0] is the frozen v0.5.11 surface, kept compiling for
 //     pre-0.6 applications and never extended.
 //

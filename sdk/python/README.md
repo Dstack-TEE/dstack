@@ -78,7 +78,7 @@ and answer HTTP 404.
 
 ## Client
 
-`DstackClient` speaks `dstack.guest.v1` at `/v1/<Method>`. Six methods, and
+`DstackClient` speaks `dstack.guest.v1` at `/v1/<Method>`. Seven methods, and
 deliberately no more — v1 serves only what genuinely needs the TEE. In the
 examples below, `client = DstackClient()`.
 
@@ -109,6 +109,36 @@ characters and produce a chain that silently never verifies.
 
 Derived keys are a function of the KMS root, so they are not suitable for
 holding assets; see [Blockchain helpers](#blockchain-helpers).
+
+### `get_secret()`
+
+Derives a deterministic symmetric secret: an encryption key, a MAC key, or a
+seed.
+
+```python
+wrap = client.get_secret('storage-encryption', 32)
+print(wrap.secret)                      # 32 raw bytes
+print(wrap.root_epoch, wrap.app_epoch)  # the epochs actually used
+```
+
+Use it, not `get_key()`, for anything that must stay secret. A secret has no
+public key and no signature chain, so there is nothing to publish by accident.
+
+**Parameters:**
+- `domain`: Any string, flat like a key domain. The secret for a domain is unrelated to every key of that domain.
+- `length`: 16 to 64 bytes. **Required.** A shorter secret is not the beginning of a longer one.
+- `root_epoch`, `app_epoch`: Optional. Pass the epochs an earlier response reported to reach that secret again after a key rotation.
+
+**Returns:** `GetSecretResponseV1` with `secret: bytes`, `root_epoch` and
+`app_epoch`.
+
+The agent serves secrets only under a KMS root epoch of key format v2. Under any
+other root the call fails with HTTP 501, and retrying does not help. An agent
+that predates the method answers HTTP 404, `Service not found: GetSecret`.
+
+A response always names both epochs, zero included, and the client rejects one
+that does not. `repr()` of the response leaves the secret out, and an error
+about a malformed response names the field without repeating its content.
 
 ### `attest()`
 

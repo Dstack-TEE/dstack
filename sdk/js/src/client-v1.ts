@@ -5,7 +5,7 @@
 // The `dstack.guest.v1` surface: the recommended client, and what the
 // unsuffixed `DstackClient` names since 0.6.0.
 
-import { validateTimeoutMs, send_rpc_request } from './send-rpc-request'
+import { validateTimeoutMs, send_rpc_request, type SendRpcRequestOptions } from './send-rpc-request'
 import {
   to_hex, throwOnRpcError, resolveDstackEndpoint,
   decode_hex, from_hex, require_string, to_list,
@@ -69,6 +69,24 @@ export interface GetKeyResponseV1 {
   /** Two links: the app root key over the v1 key claim, then the KMS root key. */
   signature_chain: Uint8Array[]
   /** KMS root key epoch the key was derived from. */
+  root_epoch: number
+  app_epoch: number
+}
+
+/**
+ * A derived symmetric secret.
+ *
+ * `console.log`, `util.inspect` and `JSON.stringify` of the response show the
+ * length of the secret and never its bytes, so a stray log line does not
+ * disclose it. Read `secret` to use it; a copy made with spread has no such
+ * protection.
+ */
+export interface GetSecretResponseV1 {
+  __name__: Readonly<'GetSecretResponseV1'>
+
+  /** The derived secret, as many bytes as were asked for. It has no public key and no chain. */
+  secret: Uint8Array
+  /** KMS root and application key epochs the secret was derived from. Store them next to whatever the secret protects. */
   root_epoch: number
   app_epoch: number
 }
@@ -245,6 +263,34 @@ function to_uint32(value: unknown, field: string): number {
 }
 
 /**
+ * Read a numeric field that is always on the wire, zero included.
+ *
+ * `GetSecret`'s epochs are the case: no agent that serves the method omits
+ * them, so a response without one did not come from a working agent, and a
+ * silent zero would have the caller store the wrong epoch next to its data.
+ */
+function require_uint32(value: unknown, field: string): number {
+  if (value === undefined || value === null) {
+    throw new Error(`the agent returned no ${field}`)
+  }
+  return to_uint32(value, field)
+}
+
+/**
+ * Keep a secret out of `console.log`, `util.inspect` and `JSON.stringify`.
+ *
+ * Node prints every byte of a `Uint8Array` it finds in an object, and JSON
+ * loggers serialize it index by index. Both hooks are non-enumerable, so they
+ * do not show up as fields of the response.
+ */
+function redact_secret_when_printed<T extends { secret: Uint8Array }>(response: T): T {
+  const printed = () => ({ ...response, secret: `<${response.secret.length} bytes redacted>` })
+  Object.defineProperty(response, Symbol.for('nodejs.util.inspect.custom'), { value: printed })
+  Object.defineProperty(response, 'toJSON', { value: printed })
+  return response
+}
+
+/**
  * Decode the bundles a v1 RPC returned.
  *
  * Shared by `attest` and `attestGpu` so both hand back the same object shape,
@@ -269,8 +315,8 @@ function to_gpu_evidence_bundles(
 /**
  * Client for `dstack.guest.v1`, served at `/v1/<Method>` by dstack 0.6.0 and later.
  *
- * Six methods, no more: v1 serves only what needs the TEE -- deriving keys from
- * the app root key, and attesting. `sign`, `verify`, `getQuote`, `gpuInfo` and
+ * Seven methods, no more: v1 serves only what needs the TEE -- deriving keys
+ * and secrets from the app root, and attesting. `sign`, `verify`, `getQuote`, `gpuInfo` and
  * `emitEvent` are absent by design, not by oversight; see `docs/guest-api-v1.md`.
  *
  * A v1 key is NOT the v0 key of the same name. v1 derives under its own HKDF
@@ -292,8 +338,10 @@ export class DstackClientV1 {
     this.timeoutMs = options.timeoutMs
   }
 
-  protected request<T = any>(endpoint: string, path: string, payload: string): Promise<T> {
-    return send_rpc_request<T>(endpoint, path, payload, this.timeoutMs)
+  protected request<T = any>(
+    endpoint: string, path: string, payload: string, options: SendRpcRequestOptions = {},
+  ): Promise<T> {
+    return send_rpc_request<T>(endpoint, path, payload, this.timeoutMs, options)
   }
 
   /**
@@ -392,6 +440,61 @@ export class DstackClientV1 {
       app_epoch: responseAppEpoch,
       __name__: 'GetKeyResponseV1' as const,
     })
+  }
+
+  /**
+   * Derive a symmetric secret from `(domain, length)`.
+   *
+   * Use this, not {@link getKey}, for material that must stay secret: it has no
+   * public key and no signature chain to publish by accident. A shorter secret
+   * is not the beginning of a longer one, and the secret for a domain is
+   * unrelated to every key of that domain.
+   *
+   * The agent serves secrets only under a KMS root epoch of key format v2.
+   * Under any other root the call fails with `HTTP 501`, and retrying does not
+   * help. An agent that predates the method answers `HTTP 404`,
+   * `Service not found: GetSecret`.
+   *
+   * @param domain Caller-chosen domain-separation string. May be empty.
+   * @param length Length of the secret in bytes, from 16 to 64. No default.
+   * @param rootEpoch KMS root key epoch to derive from; unset is the current one.
+   * @param appEpoch Application key epoch to derive from; unset is the current one.
+   */
+  async getSecret(domain: string, length: number, rootEpoch?: number, appEpoch?: number): Promise<GetSecretResponseV1> {
+    if (!Number.isInteger(length) || length < 16 || length > 64) {
+      throw new Error('length must be between 16 and 64 bytes')
+    }
+    if (rootEpoch !== undefined && (!Number.isInteger(rootEpoch) || rootEpoch < 0 || rootEpoch > 0xffffffff)) {
+      throw new Error('rootEpoch must be a uint32')
+    }
+    if (appEpoch !== undefined && (!Number.isInteger(appEpoch) || appEpoch < 0 || appEpoch > 0xffffffff)) {
+      throw new Error('appEpoch must be a uint32')
+    }
+    const payload = JSON.stringify({ domain, length, root_epoch: rootEpoch, app_epoch: appEpoch })
+    const result = await this.request<{
+      secret: string,
+      root_epoch?: unknown,
+      app_epoch?: unknown,
+    }>(this.endpoint, '/v1/GetSecret', payload, { secretResponse: true })
+    throwOnRpcError(result)
+    // Unlike GetKey, no agent that serves GetSecret omits the epochs: both are
+    // always on the wire, zero included.
+    const responseRootEpoch = require_uint32(result.root_epoch, 'root_epoch')
+    const responseAppEpoch = require_uint32(result.app_epoch, 'app_epoch')
+    if ((rootEpoch !== undefined && responseRootEpoch !== rootEpoch) ||
+        (appEpoch !== undefined && responseAppEpoch !== appEpoch)) {
+      throw new Error('GetSecret returned different epochs than requested')
+    }
+    const secret = from_hex(result.secret, 'secret')
+    if (secret.length !== length) {
+      throw new Error('GetSecret returned a secret of the wrong length')
+    }
+    return Object.freeze(redact_secret_when_printed({
+      secret,
+      root_epoch: responseRootEpoch,
+      app_epoch: responseAppEpoch,
+      __name__: 'GetSecretResponseV1' as const,
+    }))
   }
 
   /**

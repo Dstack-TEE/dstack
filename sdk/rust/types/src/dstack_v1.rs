@@ -174,6 +174,77 @@ pub struct GetKeyResponse {
     pub app_epoch: u32,
 }
 
+/// Configuration for a `GetSecret` request.
+///
+/// ```
+/// # use dstack_sdk_types::dstack_v1::GetSecretConfig;
+/// let current = GetSecretConfig::builder()
+///     .domain("storage-encryption")
+///     .length(32)
+///     .build();
+/// // The secret the data was encrypted under, by the epochs stored with it.
+/// let stored = GetSecretConfig::builder()
+///     .domain("storage-encryption")
+///     .length(32)
+///     .root_epoch(3)
+///     .app_epoch(0)
+///     .build();
+/// ```
+#[derive(Debug, Clone, bon::Builder, Serialize, Deserialize)]
+#[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
+#[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
+pub struct GetSecretConfig {
+    /// A caller-chosen domain-separation string, as for [`GetKeyConfig`]. The
+    /// secret for a domain is unrelated to every key of that domain.
+    #[builder(into)]
+    pub domain: String,
+    /// Length of the secret in bytes, from 16 to 64. There is no default. A
+    /// shorter secret is not the beginning of a longer one.
+    pub length: u32,
+    /// KMS root key epoch to derive from; unset is the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_epoch: Option<u32>,
+    /// Application key epoch to derive from; unset is the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_epoch: Option<u32>,
+}
+
+/// A derived symmetric secret. It has no public key and no signature chain.
+///
+/// `Debug` prints the length of the secret and never its bytes, so a stray
+/// `{:?}` in a log line or a panic message does not disclose it.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "borsh", derive(BorshSerialize, BorshDeserialize))]
+#[cfg_attr(feature = "borsh_schema", derive(BorshSchema))]
+pub struct GetSecretResponse {
+    /// The secret, as many bytes as were asked for.
+    #[serde(with = "hex::serde")]
+    pub secret: Vec<u8>,
+    /// KMS root and application key epochs the secret was derived from. Store
+    /// them next to whatever the secret protects, and name them to reach it
+    /// again after a key rotation.
+    ///
+    /// Both are required on the wire, zero included: every agent that serves
+    /// `GetSecret` names them, so a response without one is malformed. That is
+    /// unlike [`GetKeyResponse`], which also has to read agents older than the
+    /// epoch fields.
+    pub root_epoch: u32,
+    pub app_epoch: u32,
+}
+
+impl core::fmt::Debug for GetSecretResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GetSecretResponse")
+            .field(
+                "secret",
+                &format_args!("<{} bytes redacted>", self.secret.len()),
+            )
+            .field("root_epoch", &self.root_epoch)
+            .field("app_epoch", &self.app_epoch)
+            .finish()
+    }
+}
+
 /// The value an attestation binds to: bytes, and only bytes.
 ///
 /// A newtype rather than a bare `Vec<u8>` so [`AttestConfig`]'s builder can
@@ -423,6 +494,31 @@ mod tests {
         let err = serde_json::from_str::<GetKeyResponse>(json)
             .expect_err("a non-hex element fails the whole field");
         assert!(err.to_string().contains("Invalid character"), "{err}");
+    }
+
+    #[test]
+    fn a_secret_response_needs_both_epochs_and_accepts_zero() {
+        let decoded: GetSecretResponse =
+            serde_json::from_str(r#"{"secret":"aabb","root_epoch":0,"app_epoch":0}"#)
+                .expect("epoch zero is a value, not an omission");
+        assert_eq!((decoded.root_epoch, decoded.app_epoch), (0, 0));
+
+        for (json, field) in [
+            (r#"{"secret":"aabb","app_epoch":0}"#, "root_epoch"),
+            (r#"{"secret":"aabb","root_epoch":0}"#, "app_epoch"),
+            (r#"{"secret":"aabb"}"#, "root_epoch"),
+        ] {
+            let err = serde_json::from_str::<GetSecretResponse>(json)
+                .expect_err("a secret response without an epoch is malformed");
+            let message = err.to_string();
+            assert!(message.contains(field), "{message}");
+            assert!(!message.contains("aabb"), "{message}");
+        }
+        // GetKey still reads an agent older than the epoch fields.
+        let key: GetKeyResponse =
+            serde_json::from_str(r#"{"key":"01","public_key":"02","signature_chain":[]}"#)
+                .expect("deserializes");
+        assert_eq!((key.root_epoch, key.app_epoch), (0, 0));
     }
 
     #[test]
