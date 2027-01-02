@@ -140,12 +140,13 @@ const CreateVmDialogComponent = {
 
             <div class="form-group">
               <label for="storageFs">Storage Filesystem
-                <span class="help-icon" title="ZFS: strong integrity guarantees. ext4: lower overhead for databases.">?</span>
+                <span class="help-icon" title="ZFS: strong integrity guarantees. ext4: lower overhead for databases. bcachefs: checksummed copy-on-write, no swap support.">?</span>
               </label>
               <select id="storageFs" v-model="form.storage_fs">
                 <option value="">Default (ZFS)</option>
                 <option value="zfs">ZFS</option>
                 <option value="ext4">ext4</option>
+                <option value="bcachefs">bcachefs</option>
               </select>
             </div>
 
